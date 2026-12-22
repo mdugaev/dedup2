@@ -6,6 +6,7 @@
 """
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -110,7 +111,6 @@ class TestDedup(unittest.TestCase):
     def setUpClass(cls):
         build_fixtures()
         server.STORE = server.Store(os.path.join(FIX, "init.db"))
-        server.CKPT = server.Checkpoints(os.path.join(FIX, "init_ckpt.db"))
         cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
@@ -127,7 +127,7 @@ class TestDedup(unittest.TestCase):
         if os.path.exists(db):
             os.remove(db)
         server.STORE = server.Store(db)
-        server.CKPT = server.Checkpoints(db)
+        self.db = db
 
     # ---- HTTP-помощники ----
 
@@ -147,6 +147,16 @@ class TestDedup(unittest.TestCase):
         end = time.time() + timeout
         while time.time() < end:
             code, task = self.req("GET", "/api/task/" + t["id"])
+            self.assertEqual(code, 200)
+            if task["state"] != "running":
+                return task
+            time.sleep(0.05)
+        self.fail("задача не завершилась за %s с" % timeout)
+
+    def wait_task(self, tid, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, task = self.req("GET", "/api/task/" + tid)
             self.assertEqual(code, 200)
             if task["state"] != "running":
                 return task
@@ -412,13 +422,59 @@ class TestDedup(unittest.TestCase):
     # ---- пауза/продолжение хэширования ----
 
     def test_checkpoint_store(self):
-        server.CKPT.save("t1", "scan_file", {"done": {"a": "h"}})
-        self.assertEqual(server.CKPT.get("t1"), {"done": {"a": "h"}})
-        server.CKPT.save("t2", "scan_file", {"done": {}})
-        server.CKPT.delete("t1")
-        self.assertIsNone(server.CKPT.get("t1"))
-        server.CKPT.delete_base("scan_file")
-        self.assertIsNone(server.CKPT.get("t2"))
+        server.STORE.save_paused("file", "scan_file", {"hash_mb": 1},
+                                 {"ckpt": {"done": {"a": "h"}}, "scan_result": None})
+        rec = server.STORE.get_paused("file")
+        self.assertEqual(rec["kind"], "scan_file")
+        self.assertEqual(rec["payload"]["ckpt"], {"done": {"a": "h"}})
+        server.STORE.delete_paused("file")
+        self.assertIsNone(server.STORE.get_paused("file"))
+
+    def test_settings_roundtrip(self):
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 2.5, "use_date": False,
+                             "use_hash": False, "hash_mb": 7})
+        # «перезапуск»: новый Store к тому же файлу
+        server.STORE = server.Store(self.db)
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(st["settings"]["file"],
+                         {"min_size_mb": 2.5, "use_date": False,
+                          "use_hash": False, "hash_mb": 7})
+
+    def test_completed_persist(self):
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        rec = server.STORE.get_completed("file")
+        self.assertIsNotNone(rec)
+        self.assertEqual(len(rec["data"]["scan"]["groups"]), 2)
+        # восстановление в память после «рестарта»
+        with server._LAST_LOCK:
+            server.LAST_RESULTS["file"] = {"scan": None, "verify": None, "params": None}
+        server.STORE = server.Store(self.db)
+        server.load_persisted()
+        with server._LAST_LOCK:
+            self.assertIsNotNone(server.LAST_RESULTS["file"]["scan"])
+        code, data = self.req("GET", "/api/last?tab=file")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["scan"]["group_count"], 2)
+
+    def test_completed_limit(self):
+        old = server.COMPLETED_LIMIT
+        try:
+            server.COMPLETED_LIMIT = 10
+            self.assertFalse(server.STORE.save_completed("file", {"x": "y" * 100}))
+        finally:
+            server.COMPLETED_LIMIT = old
+
+    def test_hash_prefix_larger_than_file(self):
+        self.add_source(os.path.join(FIX, "files"))
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                                    "use_hash": True, "hash_mb": 5})
+        self.assertEqual(task["state"], "done")
+        expect = hashlib.sha256(b"R" * TWO_MB).hexdigest()
+        rep = self.by_name(task["result"]["groups"], "report.pdf")
+        self.assertEqual(rep["hash"], expect)
 
     def test_scan_files_pause_resume_unit(self):
         class StubPause:
@@ -437,8 +493,9 @@ class TestDedup(unittest.TestCase):
                               use_hash=True, hash_mb=server.ONE_MB)
         ckpt = cm.exception.ckpt
         self.assertEqual(len(ckpt["done"]["0"]), 2)  # 2 файла уже посчитаны
-        server.CKPT.save("unit-1", "scan_file", ckpt)
-        loaded = server.CKPT.get("unit-1")
+        server.STORE.save_paused("file", "scan_file", {},
+                                 {"ckpt": ckpt, "scan_result": None})
+        loaded = server.STORE.get_paused("file")["payload"]["ckpt"]
         st2 = {"files_seen": 0, "dirs_seen": 0, "message": "",
                "pause": threading.Event()}
         res2 = server.scan_files(src, [], 0, False, st2, threading.Event(),
@@ -447,7 +504,7 @@ class TestDedup(unittest.TestCase):
         fresh = server.scan_files(src, [], 0, False, st3, threading.Event(),
                                   use_hash=True, hash_mb=server.ONE_MB)
         self.assertEqual(res2["groups"], fresh["groups"])
-        server.CKPT.delete("unit-1")
+        server.STORE.delete_paused("file")
 
     def test_verify_pause_resume_unit(self):
         class StubPause:
@@ -468,15 +525,16 @@ class TestDedup(unittest.TestCase):
         ckpt = cm.exception.ckpt
         total = sum(len(v) for v in ckpt["done"].values())
         self.assertEqual(total, 1)
-        server.CKPT.save("unit-2", "verify_file", ckpt)
+        server.STORE.save_paused("file", "verify_file", {},
+                                 {"ckpt": ckpt, "scan_result": scan})
         st2 = {"files_seen": 0, "dirs_seen": 0, "message": "",
                "pause": threading.Event()}
         res2 = server.verify_files(scan, st2, threading.Event(), server.ONE_MB,
-                                   resume=server.CKPT.get("unit-2"))
+                                   resume=server.STORE.get_paused("file")["payload"]["ckpt"])
         st3 = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": None}
         fresh = server.verify_files(scan, st3, threading.Event(), server.ONE_MB)
         self.assertEqual(res2["groups"], fresh["groups"])
-        server.CKPT.delete("unit-2")
+        server.STORE.delete_paused("file")
 
     def test_pause_resume_api(self):
         gate = threading.Event()
@@ -513,7 +571,7 @@ class TestDedup(unittest.TestCase):
                     break
                 time.sleep(0.02)
             self.assertEqual(task["state"], "paused")
-            self.assertIsNotNone(server.CKPT.get(tid))
+            self.assertIsNotNone(server.STORE.get_paused("file"))
             # Продолжение: воркер подхватывает чекпоинт и дихэширует остаток
             code, _ = self.req("POST", "/api/task/%s/resume" % tid)
             self.assertEqual(code, 200)
@@ -527,7 +585,7 @@ class TestDedup(unittest.TestCase):
             self.assertTrue(task["result"]["hash_mode"])
             self.assertEqual({g["name"]: g["count"] for g in task["result"]["groups"]},
                              {"report.pdf": 3, "x.dat": 2, "log.txt": 2})
-            self.assertIsNone(server.CKPT.get(tid))
+            self.assertIsNone(server.STORE.get_paused("file"))
         finally:
             server.fast_file_hash = orig
 
@@ -539,6 +597,78 @@ class TestDedup(unittest.TestCase):
         code, _ = self.req("POST", "/api/task/%s/pause" % t["id"])
         self.assertEqual(code, 409)  # фаза обхода: пауза недоступна (или задача уже готова)
         self.req("POST", "/api/task/%s" % t["id"])  # отменить/завершить
+
+    def test_state_exposes_tasks(self):
+        self.add_source(os.path.join(FIX, "files"))
+        code, t = self.req("POST", "/api/scan",
+                           {"kind": "file", "min_size_mb": 1, "use_date": False})
+        self.assertEqual(code, 200)
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(st["tasks"]["file"]["id"], t["id"])
+        self.assertIn(st["tasks"]["file"]["state"], ("running", "done"))
+
+    def test_new_scan_invalidates_draft(self):
+        server.STORE.save_paused(
+            "file", "scan_file",
+            {"min_size_mb": 1, "use_date": False, "use_hash": True, "hash_mb": 1},
+            {"ckpt": {"done": {}, "errors": {}, "walk_groups": []}, "scan_result": None})
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False})
+        self.assertIsNone(server.STORE.get_paused("file"))
+
+    def test_draft_resume_after_restart(self):
+        gate = threading.Event()
+        orig = server.fast_file_hash
+
+        def gated_hash(path, prefix=server.ONE_MB):
+            gate.wait(10)
+            return orig(path, prefix)
+
+        server.fast_file_hash = gated_hash
+        try:
+            self.add_source(os.path.join(FIX, "files"))
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1, "use_date": False,
+                                "use_hash": True, "hash_mb": 1})
+            self.assertEqual(code, 200)
+            end = time.time() + 10
+            task = None
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + t["id"])
+                if task["phase"] == "hash":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["phase"], "hash")
+            code, _ = self.req("POST", "/api/task/%s/pause" % t["id"])
+            self.assertEqual(code, 200)
+            gate.set()
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + t["id"])
+                if task["state"] == "paused":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["state"], "paused")
+        finally:
+            server.fast_file_hash = orig
+
+        # «перезапуск контейнера»: новый Store к тому же файлу БД
+        server.STORE = server.Store(self.db)
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertIn("file", st["drafts"])
+        self.assertEqual(st["drafts"]["file"]["kind"], "scan_file")
+        self.assertGreaterEqual(st["drafts"]["file"]["done"], 1)
+
+        code, t = self.req("POST", "/api/draft/file/resume")
+        self.assertEqual(code, 200)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertTrue(task["result"]["hash_mode"])
+        self.assertEqual({g["name"]: g["count"] for g in task["result"]["groups"]},
+                         {"report.pdf": 3, "x.dat": 2, "log.txt": 2})
+        self.assertIsNone(server.STORE.get_paused("file"))
 
     # ---- каталоги ----
 

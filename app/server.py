@@ -36,6 +36,7 @@ ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
 TASKS_LIMIT = 50            # сколько задач храним в памяти
+COMPLETED_LIMIT = 100 * ONE_MB  # порог сохранения результата вкладки в БД
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -50,61 +51,13 @@ class Cancelled(Exception):
 
 
 class Paused(Exception):
-    """Задача приостановлена; ckpt — сохранённое состояние для продолжения."""
+    """Задача приостановлена; ckpt — состояние для продолжения;
+    scan_result нужен для возобновления расширенной проверки."""
 
-    def __init__(self, ckpt):
+    def __init__(self, ckpt, scan_result=None):
         super().__init__("paused")
         self.ckpt = ckpt
-
-
-class Checkpoints:
-    """Чекпоинты пауз хэширования в sqlite (тот же файл БД; при недоступности — в памяти)."""
-
-    def __init__(self, path):
-        self._lock = threading.Lock()
-        self.persistent = True
-        try:
-            d = os.path.dirname(path)
-            if d:
-                os.makedirs(d, exist_ok=True)
-            self._conn = sqlite3.connect(path, check_same_thread=False)
-            with self._conn:
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS checkpoints "
-                    "(id TEXT PRIMARY KEY, base TEXT, data TEXT)")
-        except (OSError, sqlite3.Error) as e:
-            log("ВНИМАНИЕ: база чекпоинтов %s недоступна (%s) — паузы не сохранятся между перезапусками" % (path, e))
-            self.persistent = False
-            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
-            with self._conn:
-                self._conn.execute(
-                    "CREATE TABLE checkpoints (id TEXT PRIMARY KEY, base TEXT, data TEXT)")
-
-    def save(self, tid, base, data):
-        with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO checkpoints (id, base, data) VALUES (?,?,?)",
-                (tid, base, json.dumps(data)))
-            self._conn.commit()
-
-    def get(self, tid):
-        with self._lock:
-            r = self._conn.execute(
-                "SELECT data FROM checkpoints WHERE id = ?", (tid,)).fetchone()
-            return json.loads(r[0]) if r else None
-
-    def delete(self, tid):
-        with self._lock:
-            self._conn.execute("DELETE FROM checkpoints WHERE id = ?", (tid,))
-            self._conn.commit()
-
-    def delete_base(self, base):
-        with self._lock:
-            self._conn.execute("DELETE FROM checkpoints WHERE base = ?", (base,))
-            self._conn.commit()
-
-
-CKPT = None  # инициализируется в main()
+        self.scan_result = scan_result
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +106,13 @@ class Store:
                     "CREATE TABLE IF NOT EXISTS sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS excludes (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
+                    "params TEXT, payload TEXT, created REAL)")
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS completed_jobs (tab TEXT PRIMARY KEY, created REAL, body TEXT)")
         except (OSError, sqlite3.Error) as e:
             log("ВНИМАНИЕ: база %s недоступна (%s) — настройки не будут сохраняться" % (path, e))
             self.persistent = False
@@ -160,6 +120,10 @@ class Store:
             with self._conn:
                 self._conn.execute("CREATE TABLE sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
                 self._conn.execute("CREATE TABLE excludes (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
+                self._conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+                self._conn.execute("CREATE TABLE paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
+                                   "params TEXT, payload TEXT, created REAL)")
+                self._conn.execute("CREATE TABLE completed_jobs (tab TEXT PRIMARY KEY, created REAL, body TEXT)")
 
     def list(self, table):
         with self._lock:
@@ -179,6 +143,60 @@ class Store:
             cur = self._conn.execute("DELETE FROM %s WHERE path = ?" % table, (path,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # ---- настройки, черновики пауз, сохранённые результаты ----
+
+    def _exec(self, sql, args=()):
+        with self._lock:
+            self._conn.execute(sql, args)
+            self._conn.commit()
+
+    def save_setting(self, tab, obj):
+        self._exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)",
+                   (tab, json.dumps(obj)))
+
+    def get_setting(self, tab):
+        with self._lock:
+            r = self._conn.execute("SELECT value FROM settings WHERE key = ?",
+                                   (tab,)).fetchone()
+            return json.loads(r[0]) if r else None
+
+    def save_paused(self, tab, kind, params, payload):
+        self._exec(
+            "INSERT OR REPLACE INTO paused_jobs (tab, kind, params, payload, created) "
+            "VALUES (?,?,?,?,?)",
+            (tab, kind, json.dumps(params), json.dumps(payload), time.time()))
+
+    def get_paused(self, tab):
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT kind, params, payload, created FROM paused_jobs WHERE tab = ?",
+                (tab,)).fetchone()
+            if not r:
+                return None
+            return {"kind": r[0], "params": json.loads(r[1]),
+                    "payload": json.loads(r[2]), "created": r[3]}
+
+    def delete_paused(self, tab):
+        self._exec("DELETE FROM paused_jobs WHERE tab = ?", (tab,))
+
+    def save_completed(self, tab, obj):
+        body = json.dumps(obj, ensure_ascii=False)
+        if len(body.encode("utf-8")) > COMPLETED_LIMIT:
+            log("результат вкладки %s превышает %d МБ — не сохранён"
+                % (tab, COMPLETED_LIMIT // ONE_MB))
+            return False
+        self._exec("INSERT OR REPLACE INTO completed_jobs (tab, created, body) VALUES (?,?,?)",
+                   (tab, time.time(), body))
+        return True
+
+    def get_completed(self, tab):
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT created, body FROM completed_jobs WHERE tab = ?", (tab,)).fetchone()
+            if not r:
+                return None
+            return {"created": r[0], "data": json.loads(r[1])}
 
 
 STORE = None  # инициализируется в main()
@@ -339,7 +357,9 @@ def scan_files(sources, excludes, min_bytes, use_date, st, cancel,
 
     # фаза хэширования кандидатов (с поддержкой паузы/продолжения)
     st["phase"] = "hash"
+    st["total"] = sum(len(fs) for _gk, fs in cands)
     done = resume["done"] if resume else {}
+    st["hashed"] = sum(len(v) for v in done.values())
     errors = resume["errors"] if resume else {}
     result_groups = []
     for gi, (gkey, files) in enumerate(cands):
@@ -362,6 +382,7 @@ def scan_files(sources, excludes, min_bytes, use_date, st, cancel,
                     gerr.append({"path": f["path"], "error": str(e)})
                     continue
                 gdone[f["path"]] = h
+                st["hashed"] += 1
             by_hash.setdefault(h, []).append(f)
         for h, bucket in sorted(by_hash.items()):
             if len(bucket) < 2:
@@ -505,7 +526,9 @@ def scan_dirs(sources, excludes, min_bytes, use_date, st, cancel,
 
     # фаза хэширования кандидатов (с поддержкой паузы/продолжения)
     st["phase"] = "hash"
+    st["total"] = sum(m.get("files", 0) for _gk, kept in cands for m in kept)
     done = resume["done"] if resume else {}
+    st["hashed"] = sum(len(v) for v in done.values())
     errors = resume["errors"] if resume else {}
     result_groups = []
     for gi, (gkey, kept) in enumerate(cands):
@@ -526,6 +549,7 @@ def scan_dirs(sources, excludes, min_bytes, use_date, st, cancel,
                     gerr.append({"path": m["path"], "error": str(e)})
                     continue
                 gdone[m["path"]] = h
+                st["hashed"] += 1
             by_hash.setdefault(h, []).append(m)
         for h, bucket in sorted(by_hash.items()):
             if len(bucket) < 2:
@@ -554,7 +578,9 @@ def scan_dirs(sources, excludes, min_bytes, use_date, st, cancel,
 
 def verify_files(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
     out_groups = []
+    st["total"] = sum(len(g.get("all_files") or g["files"]) for g in scan_result["groups"])
     done = resume["done"] if resume else {}
+    st["hashed"] = sum(len(v) for v in done.values())
     errors = resume["errors"] if resume else {}
     for gi, g in enumerate(scan_result["groups"]):
         by_hash = {}
@@ -564,7 +590,7 @@ def verify_files(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
             if cancel.is_set():
                 raise Cancelled()
             if st.get("pause") is not None and st["pause"].is_set():
-                raise Paused({"done": done, "errors": errors})
+                raise Paused({"done": done, "errors": errors}, scan_result)
             h = gdone.get(f["path"])
             if h is None:
                 st["files_seen"] += 1
@@ -575,6 +601,7 @@ def verify_files(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
                     gerrors.append({"path": f["path"], "error": str(e)})
                     continue
                 gdone[f["path"]] = h
+                st["hashed"] += 1
             by_hash.setdefault(h, []).append(f["path"])
         out_groups.append({
             "name": g["name"], "size": g["size"], "count": g["count"],
@@ -588,7 +615,9 @@ def verify_files(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
 
 def verify_dirs(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
     out_groups = []
+    st["total"] = sum(m.get("files", 0) for g in scan_result["groups"] for m in g["members"])
     done = resume["done"] if resume else {}
+    st["hashed"] = sum(len(v) for v in done.values())
     errors = resume["errors"] if resume else {}
     for gi, g in enumerate(scan_result["groups"]):
         by_hash = {}
@@ -598,7 +627,7 @@ def verify_dirs(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
             if cancel.is_set():
                 raise Cancelled()
             if st.get("pause") is not None and st["pause"].is_set():
-                raise Paused({"done": done, "errors": errors})
+                raise Paused({"done": done, "errors": errors}, scan_result)
             h = gdone.get(m["path"])
             if h is None:
                 st["message"] = m["path"]
@@ -608,6 +637,7 @@ def verify_dirs(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
                     gerrors.append({"path": m["path"], "error": str(e)})
                     continue
                 gdone[m["path"]] = h
+                st["hashed"] += 1
             by_hash.setdefault(h, []).append(m["path"])
         out_groups.append({
             "name": g["name"], "size": g["size"], "count": g["count"],
@@ -656,6 +686,15 @@ LAST_RESULTS = {"file": {"scan": None, "verify": None, "params": None},
 _LAST_LOCK = threading.Lock()
 
 
+def load_persisted():
+    """Восстановить последние результаты вкладок из БД после перезапуска."""
+    with _LAST_LOCK:
+        for tab in ("file", "dir"):
+            rec = STORE.get_completed(tab)
+            if rec:
+                LAST_RESULTS[tab] = rec["data"]
+
+
 def create_task(kind, verify_of=None):
     global _task_seq
     with _TASKS_LOCK:
@@ -678,7 +717,7 @@ def create_task(kind, verify_of=None):
 
 
 def public_task(t):
-    return {k: v for k, v in t.items() if k not in ("cancel", "pause", "fn")}
+    return {k: v for k, v in t.items() if k not in ("cancel", "pause", "fn", "resume")}
 
 
 def _worker(fn, task):
@@ -692,9 +731,15 @@ def _worker(fn, task):
         if slot == "scan" and task["result"].get("hash_mode"):
             with _LAST_LOCK:
                 LAST_RESULTS[base]["verify"] = synthetic_verify(task["result"])
-        CKPT.delete(task["id"])
+        with _LAST_LOCK:
+            snap = {"scan": LAST_RESULTS[base]["scan"], "verify": LAST_RESULTS[base]["verify"],
+                    "params": LAST_RESULTS[base]["params"]}
+        STORE.save_completed(base, snap)
+        STORE.delete_paused(base)
     except Paused as p:
-        CKPT.save(task["id"], task["kind"], p.ckpt)
+        base = task["kind"].split("_", 1)[1]
+        STORE.save_paused(base, task["kind"], task.get("params") or {},
+                          {"ckpt": p.ckpt, "scan_result": p.scan_result})
         task["state"] = "paused"
     except Cancelled:
         task["state"] = "cancelled"
@@ -810,10 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "db_persistent": STORE.persistent})
 
         if p == "/api/state":
-            return self._json(200, {"sources": STORE.list("sources"),
-                                    "excludes": STORE.list("excludes"),
-                                    "db_persistent": STORE.persistent,
-                                    "version": VERSION})
+            return self._json(200, self._state())
 
         if p == "/api/browse":
             return self._browse(qs.get("path", [None])[0])
@@ -821,6 +863,11 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/export":
             if method == "GET":
                 return self._export(qs.get("format", ["csv"])[0])
+            return self._err(405, "метод не поддерживается")
+
+        if p == "/api/last":
+            if method == "GET":
+                return self._last(qs.get("tab", [""])[0])
             return self._err(405, "метод не поддерживается")
 
         if p in ("/api/sources", "/api/excludes"):
@@ -893,15 +940,113 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True})
             if t["state"] != "paused":
                 return self._err(409, "задача не на паузе")
+            base = t["kind"].split("_", 1)[1]
+            rec = STORE.get_paused(base)
+            if rec is None:
+                return self._err(409, "черновик задачи утрачен — запустите заново")
+            t["resume"] = rec["payload"].get("ckpt")
+            t["params"] = rec["params"]
             t["pause"].clear()
             t["state"] = "running"
             t["finished"] = None
             start_thread(t["fn"], t)
             return self._json(200, {"ok": True})
 
+        m = re.fullmatch(r"/api/draft/(file|dir)/(resume|delete)", p)
+        if m and method == "POST":
+            tab, act = m.group(1), m.group(2)
+            rec = STORE.get_paused(tab)
+            if rec is None:
+                return self._err(404, "черновик не найден")
+            if act == "delete":
+                STORE.delete_paused(tab)
+                return self._json(200, {"ok": True})
+            kind = rec["kind"]
+            params = rec["params"]
+            payload = rec["payload"]
+            sources = STORE.list("sources")
+            if not sources:
+                return self._err(400, "источники поиска пусты — удалите черновик")
+            missing = [s for s in sources if not os.path.isdir(s)]
+            if missing:
+                return self._err(400, "источники недоступны: " + ", ".join(missing))
+            excludes = STORE.list("excludes")
+            try:
+                min_bytes = int(float(params.get("min_size_mb", 0)) * ONE_MB)
+                hash_bytes = int(params.get("hash_mb", 1)) * ONE_MB
+                use_date = bool(params.get("use_date"))
+            except (TypeError, ValueError):
+                return self._err(400, "параметры черновика повреждены")
+            ck = payload.get("ckpt")
+            if kind.startswith("scan_"):
+                t = create_task(kind)
+
+                def fn(t, kind=kind, min_bytes=min_bytes, hash_bytes=hash_bytes,
+                       use_date=use_date, ck=ck):
+                    t["phase"] = "walk"
+                    if kind == "scan_file":
+                        return scan_files(sources, excludes, min_bytes, use_date,
+                                          t, t["cancel"], use_hash=True,
+                                          hash_mb=hash_bytes, resume=ck)
+                    return scan_dirs(sources, excludes, min_bytes, use_date,
+                                     t, t["cancel"], use_hash=True,
+                                     hash_mb=hash_bytes, resume=ck)
+            else:
+                scan_result = payload.get("scan_result")
+                if scan_result is None:
+                    return self._err(400, "черновик проверки повреждён")
+                t = create_task(kind)
+
+                def fn(t, kind=kind, scan_result=scan_result, hash_bytes=hash_bytes, ck=ck):
+                    t["phase"] = "hash"
+                    if kind == "verify_file":
+                        return verify_files(scan_result, t, t["cancel"], hash_bytes, resume=ck)
+                    return verify_dirs(scan_result, t, t["cancel"], hash_bytes, resume=ck)
+            t["params"] = params
+            t["fn"] = fn
+            STORE.delete_paused(tab)
+            start_thread(fn, t)
+            return self._json(200, {"id": t["id"]})
+
         return self._err(404, "не найдено")
 
     # ---- обработчики API ----
+
+    def _state(self):
+        tasks = {}
+        with _TASKS_LOCK:
+            for tid, t in TASKS.items():
+                base = t["kind"].split("_", 1)[1]
+                cur = tasks.get(base)
+                if cur is None or t["created"] > cur["created"]:
+                    tasks[base] = {"id": tid, "state": t["state"], "kind": t["kind"],
+                                   "created": t["created"]}
+        drafts = {}
+        saved = {}
+        for tab in ("file", "dir"):
+            rec = STORE.get_paused(tab)
+            if rec:
+                done_n = sum(len(v) for v in rec["payload"].get("ckpt", {}).get("done", {}).values())
+                drafts[tab] = {"kind": rec["kind"], "params": rec["params"],
+                               "created": rec["created"], "done": done_n}
+            cred = STORE.get_completed(tab)
+            if cred:
+                saved[tab] = {"params": cred["data"].get("params"), "created": cred["created"]}
+        return {"sources": STORE.list("sources"),
+                "excludes": STORE.list("excludes"),
+                "db_persistent": STORE.persistent,
+                "version": VERSION,
+                "settings": {k: STORE.get_setting(k) for k in ("file", "dir")},
+                "tasks": tasks, "drafts": drafts, "saved": saved}
+
+    def _last(self, tab):
+        if tab not in ("file", "dir"):
+            return self._err(400, "tab должен быть file или dir")
+        with _LAST_LOCK:
+            slot = LAST_RESULTS[tab]
+        if not slot["scan"]:
+            return self._err(404, "сохранённого результата нет")
+        return self._json(200, slot)
 
     def _browse(self, raw):
         try:
@@ -1032,17 +1177,19 @@ class Handler(BaseHTTPRequestHandler):
         excludes = STORE.list("excludes")
         min_bytes = int(min_mb * ONE_MB)
 
+        params = {"min_size_mb": min_mb, "use_date": use_date,
+                  "use_hash": use_hash, "hash_mb": hash_mb}
         with _LAST_LOCK:
-            LAST_RESULTS[kind] = {"scan": None, "verify": None,
-                                  "params": {"min_size_mb": min_mb, "use_date": use_date,
-                                             "use_hash": use_hash, "hash_mb": hash_mb}}
+            LAST_RESULTS[kind] = {"scan": None, "verify": None, "params": params}
+        STORE.save_setting(kind, params)
+        STORE.delete_paused(kind)  # новый поиск сбрасывает черновик этой вкладки
 
         task = create_task("scan_" + kind)
-        CKPT.delete_base(task["kind"])  # новый поиск сбрасывает чекпоинты этой вкладки
+        task["params"] = params
 
         def fn(t):
             t["phase"] = "walk"
-            ck = CKPT.get(t["id"])
+            ck = t.get("resume")
             if kind == "file":
                 return scan_files(sources, excludes, min_bytes, use_date, t, t["cancel"],
                                   use_hash=use_hash, hash_mb=hash_bytes, resume=ck)
@@ -1080,12 +1227,13 @@ class Handler(BaseHTTPRequestHandler):
             LAST_RESULTS[base_kind]["verify"] = None
             LAST_RESULTS[base_kind]["params"] = dict(LAST_RESULTS[base_kind]["params"] or {},
                                                      hash_mb=hash_mb)
+        params = {"hash_mb": hash_mb}
         vt = create_task("verify_" + base_kind, verify_of=scan_id)
-        CKPT.delete_base(vt["kind"])
+        vt["params"] = params
 
         def fn(task):
             task["phase"] = "hash"
-            ck = CKPT.get(task["id"])
+            ck = task.get("resume")
             if base_kind == "file":
                 return verify_files(scan_result, task, task["cancel"], hash_bytes, resume=ck)
             return verify_dirs(scan_result, task, task["cancel"], hash_bytes, resume=ck)
@@ -1101,11 +1249,11 @@ class Handler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def main():
-    global STORE, CKPT
+    global STORE
     drop_privileges()
     db_path = os.environ.get("DB_PATH") or "/config/dedup.db"
     STORE = Store(db_path)
-    CKPT = Checkpoints(db_path)
+    load_persisted()
     port = int(os.environ.get("PORT") or 9000)
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     httpd.daemon_threads = True

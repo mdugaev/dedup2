@@ -45,9 +45,9 @@ const state = {
   // по каждому виду: текущая задача и результат
   jobs: {
     file: { taskId: null, verifyId: null, scanResult: null, verifyResult: null,
-            timer: null, active: false, paused: false, phase: "" },
+            timer: null, active: false, paused: false, stopping: false, phase: "" },
     dir:  { taskId: null, verifyId: null, scanResult: null, verifyResult: null,
-            timer: null, active: false, paused: false, phase: "" },
+            timer: null, active: false, paused: false, stopping: false, phase: "" },
   },
   picker: { target: null, path: null },
 };
@@ -60,11 +60,129 @@ function anyActive() {
 // Источники и исключения
 // ---------------------------------------------------------------------------
 
-async function loadLists() {
+async function loadState() {
   const st = await api("/api/state");
   renderList("sources", st.sources);
   renderList("excludes", st.excludes);
   $("db-warn").hidden = !!st.db_persistent;
+  applySettings(st.settings);
+  for (const kind of ["file", "dir"]) {
+    renderDraft(kind, st.tasks[kind] ? null : st.drafts[kind]);
+  }
+  for (const kind of ["file", "dir"]) {
+    if (st.saved[kind] && !st.tasks[kind]) await loadSaved(kind, st.saved[kind]);
+  }
+  for (const kind of ["file", "dir"]) {
+    if (st.tasks[kind]) await reconnect(kind, st.tasks[kind]);
+  }
+  lockUI();
+}
+
+function applySettings(settings) {
+  const shared = settings.file || settings.dir;
+  for (const kind of ["file", "dir"]) {
+    const s = settings[kind] || shared;
+    if (s && s.min_size_mb !== undefined) $(kind + "-min").value = s.min_size_mb;
+  }
+  if (shared) {
+    $("use-date").checked = !!shared.use_date;
+    $("use-hash").checked = !!shared.use_hash;
+    if (shared.hash_mb !== undefined) $("hash-mb").value = shared.hash_mb;
+  }
+}
+
+// Переподключение к задаче, которая жила без вкладки (перезагрузка страницы)
+async function reconnect(kind, info) {
+  const job = state.jobs[kind];
+  let t;
+  try { t = await api("/api/task/" + info.id); } catch (e) { return; }
+  if (info.state === "done" && t.result) {
+    if (t.kind.startsWith("scan_")) {
+      job.scanResult = t.result;
+      job.scanResultTaskId = t.id;
+    } else {
+      job.verifyResult = t.result;
+      job.verifyId = t.id;
+    }
+    renderResults(kind);
+    return;
+  }
+  if (t.kind.startsWith("scan_")) job.taskId = t.id; else job.verifyId = t.id;
+  job.active = true;
+  job.paused = info.state === "paused";
+  job.phase = t.phase || "walk";
+  updateScanButton(kind);
+  updateSlot(kind);
+  lockUI();
+  if (job.paused) {
+    showProgress(kind, true, "Пауза: прогресс сохранён. «Продолжить» — с этого места.");
+    $(kind + "-progress").querySelector(".bar").hidden = true;
+  } else {
+    poll(kind);
+  }
+}
+
+// Баннер приостановленной задачи (черновик переживает перезапуск контейнера)
+function renderDraft(kind, info) {
+  const old = document.querySelector("#" + kind + "-results").previousElementSibling;
+  if (old && old.classList.contains("draftbox")) old.remove();
+  if (!info) return;
+  const div = document.createElement("div");
+  div.className = "warnbox draftbox";
+  const params = info.params || {};
+  const what = info.kind.startsWith("scan_") ? "поиск с хэшем" : "расширенная проверка";
+  const span = document.createElement("span");
+  span.textContent = `⏸ Приостановлена ${what} (хэш первых ${params.hash_mb || 1} МБ)` +
+    (info.done ? `, записей с хэшем: ${info.done}` : "") +
+    `. Черновик переживает перезапуск контейнера.`;
+  const bResume = document.createElement("button");
+  bResume.className = "btn small";
+  bResume.textContent = "Продолжить";
+  bResume.onclick = async () => {
+    try {
+      const t = await api("/api/draft/" + kind + "/resume", "POST");
+      const job = state.jobs[kind];
+      if (info.kind.startsWith("scan_")) job.taskId = t.id; else job.verifyId = t.id;
+      job.active = true;
+      job.paused = false;
+      job.phase = "hash";
+      renderDraft(kind, null);
+      showProgress(kind, true, "продолжаю…");
+      $(kind + "-progress").querySelector(".bar").hidden = false;
+      setBar(kind, null);
+      updateScanButton(kind);
+      lockUI();
+      poll(kind);
+    } catch (e) { alert("Не удалось продолжить: " + e.message); }
+  };
+  const bDelete = document.createElement("button");
+  bDelete.className = "btn small";
+  bDelete.textContent = "Удалить черновик";
+  bDelete.onclick = async () => {
+    try {
+      await api("/api/draft/" + kind + "/delete", "POST");
+      renderDraft(kind, null);
+    } catch (e) { alert(e.message); }
+  };
+  div.appendChild(span);
+  div.appendChild(bResume);
+  div.appendChild(bDelete);
+  $("tab-" + kind).insertBefore(div, $("tab-" + kind).querySelector(".controls"));
+}
+
+// Сохранённый до перезапуска сервера результат
+async function loadSaved(kind, saved) {
+  let data;
+  try { data = await api("/api/last?tab=" + kind); } catch (e) { return; }
+  const job = state.jobs[kind];
+  job.scanResult = data.scan;
+  job.verifyResult = data.verify;
+  renderResults(kind);
+  const note = document.createElement("div");
+  note.className = "hint";
+  note.textContent = "Показан результат, сохранённый до перезапуска сервера (" +
+    new Date(saved.created * 1000).toLocaleString("ru-RU") + "). Экспорт доступен.";
+  $(kind + "-results").prepend(note);
 }
 
 function renderList(kind, paths) {
@@ -87,7 +205,7 @@ function renderList(kind, paths) {
       try {
         await api("/api/" + (kind === "sources" ? "sources" : "excludes") +
                   "?path=" + encodeURIComponent(p), "DELETE");
-        await loadLists();
+        await loadState();
       } catch (e) { alert("Не удалось удалить: " + e.message); }
     };
     li.appendChild(span);
@@ -171,7 +289,7 @@ function initPicker() {
       await api("/api/" + (state.picker.target === "sources" ? "sources" : "excludes"),
                 "POST", { path: path });
       closePicker();
-      await loadLists();
+      await loadState();
     } catch (e) {
       $("picker-error").textContent = e.message;
       $("picker-error").hidden = false;
@@ -204,9 +322,28 @@ function showProgress(kind, on, text) {
 }
 
 function progressText(t) {
+  if (t.total) {
+    const done = t.hashed || 0;
+    const pct = Math.round(done * 100 / t.total);
+    return `хэширование: ${done} из ${t.total} (${pct}%)` +
+           (t.message ? " · " + t.message : "");
+  }
   const phase = t.phase === "hash" ? "хэширование" : "обход";
   return `${phase}: просмотрено ${t.files_seen} записей, каталогов ${t.dirs_seen}` +
          (t.message ? " · " + t.message : "");
+}
+
+// Полоса прогресса: в фазе хэширования — процент «X из Y», иначе — бегунок
+function setBar(kind, t) {
+  const fill = $(kind + "-progress").querySelector(".bar-fill");
+  if (t && t.total) {
+    const pct = Math.min(100, Math.round((t.hashed || 0) * 100 / t.total));
+    fill.classList.remove("indet");
+    fill.style.width = pct + "%";
+  } else {
+    fill.classList.add("indet");
+    fill.style.width = "";
+  }
 }
 
 // Слот в панели прогресса: одна кнопка, меняющая название и действие
@@ -215,9 +352,14 @@ function updateSlot(kind) {
   const job = state.jobs[kind];
   const btn = $(kind + "-slot");
   if (!job.active) return;
+  btn.disabled = false;
   if (job.paused) {
     btn.textContent = "Продолжить";
     btn.onclick = () => resumeTask(kind);
+  } else if (job.stopping) {
+    btn.textContent = "Останавливаю…";
+    btn.disabled = true;
+    btn.onclick = null;
   } else if (job.phase === "hash") {
     btn.textContent = "Пауза";
     btn.onclick = () => pauseTask(kind);
@@ -243,7 +385,7 @@ function updateScanButton(kind) {
 function lockUI() {
   const locked = anyActive();
   $("use-date").disabled = locked;
-  $("hash-mb").disabled = locked || !$("use-hash").checked;
+  $("hash-mb").disabled = locked;
   $("file-min").disabled = locked;
   $("dir-min").disabled = locked;
   $("btn-add-source").disabled = locked;
@@ -268,12 +410,15 @@ async function startScan(kind) {
   job.scanResult = null;
   job.verifyResult = null;
   job.paused = false;
+  job.stopping = false;
   job.phase = "walk";
   job.active = true;
   renderResults(kind);
+  renderDraft(kind, null);  // новый поиск сбрасывает черновик вкладки
   updateScanButton(kind);
   lockUI();
   showProgress(kind, true, "запуск…");
+  setBar(kind, null);
   updateSlot(kind);
   try {
     const t = await api("/api/scan", "POST", {
@@ -297,16 +442,15 @@ async function startScan(kind) {
 async function startVerify(kind) {
   const job = state.jobs[kind];
   if (job.timer || !job.scanResult) return;
-  let hashMb = 1;
-  if ($("use-hash").checked) {
-    hashMb = parseInt($("hash-mb").value, 10);
-    if (!hashMb || hashMb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return; }
-  }
+  const hashMb = parseInt($("hash-mb").value, 10);
+  if (!hashMb || hashMb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return; }
   job.active = true;
+  job.stopping = false;
   job.phase = "hash";
   updateScanButton(kind);
   lockUI();
   showProgress(kind, true, "запуск расширенной проверки…");
+  setBar(kind, null);
   updateSlot(kind);
   try {
     const t = await api("/api/verify", "POST",
@@ -326,9 +470,16 @@ async function pauseTask(kind) {
   const job = state.jobs[kind];
   const id = job.verifyId || job.taskId;
   if (!id) return;
+  job.stopping = true;
+  updateSlot(kind);
+  showProgress(kind, true, "останавливаю хэширование… текущий файл будет досчитан");
   try {
     await api("/api/task/" + id + "/pause", "POST");
-  } catch (e) { /* задача могла завершиться — poll обработает состояние */ }
+  } catch (e) {
+    // задача могла завершиться — poll обработает состояние
+    job.stopping = false;
+    updateSlot(kind);
+  }
 }
 
 async function resumeTask(kind) {
@@ -336,8 +487,11 @@ async function resumeTask(kind) {
   const id = job.verifyId || job.taskId;
   if (!id) return;
   job.paused = false;
+  job.stopping = false;
   updateScanButton(kind);
   updateSlot(kind);
+  showProgress(kind, true, "продолжаю…");
+  $(kind + "-progress").querySelector(".bar").hidden = false;
   try {
     await api("/api/task/" + id + "/resume", "POST");
     poll(kind);
@@ -369,14 +523,17 @@ function poll(kind) {
     if (t.state === "running") {
       job.phase = t.phase;
       showProgress(kind, true, progressText(t));
+      setBar(kind, t);
       updateSlot(kind);
       return;
     }
     if (t.state === "paused") {
       clearInterval(job.timer); job.timer = null;
       job.paused = true;
+      job.stopping = false;
       showProgress(kind, true,
         "Пауза: хэширование остановлено, прогресс сохранён. «Продолжить» — с этого места.");
+      $(kind + "-progress").querySelector(".bar").hidden = true;
       updateScanButton(kind);
       updateSlot(kind);
       return;
@@ -384,6 +541,7 @@ function poll(kind) {
     clearInterval(job.timer); job.timer = null;
     job.active = false;
     job.paused = false;
+    job.stopping = false;
     job.phase = "";
     showProgress(kind, false);
     updateScanButton(kind);
@@ -588,11 +746,10 @@ function init() {
         !confirm("Нынешний черновик контрольных сумм будет удалён. Запустить заново?")) return;
     startScan("dir");
   };
-  $("use-hash").onchange = lockUI;
   $("export-csv").onclick = () => { window.location = "/api/export?format=csv"; };
   $("export-json").onclick = () => { window.location = "/api/export?format=json"; };
   lockUI();
-  loadLists().catch((e) => alert("Не удалось загрузить состояние: " + e.message));
+  loadState().catch((e) => alert("Не удалось загрузить состояние: " + e.message));
 }
 
 document.addEventListener("DOMContentLoaded", init);
