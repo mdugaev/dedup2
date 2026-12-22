@@ -101,6 +101,16 @@ class Store:
             if d:
                 os.makedirs(d, exist_ok=True)
             self._conn = sqlite3.connect(path, check_same_thread=False)
+            # производительность: WAL + synchronous=NORMAL убирают fsync
+            # на каждый коммит (обход 3000+ файлов с commit на вставку
+            # занимал минуты на медленных дисках); при падении процесса
+            # записанные транзакции не теряются, при потере питания —
+            # последние транзакции могут не дойти до диска
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error as e:
+                log("ВНИМАНИЕ: не удалось включить WAL: %s" % e)
             with self._conn:
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")

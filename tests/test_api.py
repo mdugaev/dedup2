@@ -1362,6 +1362,10 @@ class TestDedup(unittest.TestCase):
         db = os.path.join(FIX, "uv.db")
         s = server.Store(db)
         self.assertEqual(s.q("PRAGMA user_version")[0][0], 1)
+        # производительность: WAL + synchronous=NORMAL (fsync не на
+        # каждый коммит — обход тысяч файлов не должен занимать минуты)
+        self.assertEqual(s.q("PRAGMA journal_mode")[0][0].lower(), "wal")
+        self.assertEqual(s.q("PRAGMA synchronous")[0][0], 1)
 
     # ---- регрессии ревью (стражи resume, dsig×исключения, C2 между
     # корзинами, sweep_dir с корнем, keep-alive после 405) ----
