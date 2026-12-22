@@ -1,0 +1,2 @@
+# Keep desktop-shell behavior reproducible. Add product dependencies below.
+pywebview==6.2.1

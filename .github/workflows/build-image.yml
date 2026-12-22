@@ -1,0 +1,25 @@
+name: build-image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Сборка образа (linux/amd64 — совместимо с Synology)
+        run: docker build --platform linux/amd64 -t dedup:ci .
+
+      - name: Сохранение в tar
+        run: docker save -o dedup-image.tar dedup:ci
+
+      - name: Загрузка артефакта
+        uses: actions/upload-artifact@v4
+        with:
+          name: dedup-image
+          path: dedup-image.tar
+          if-no-files-found: error

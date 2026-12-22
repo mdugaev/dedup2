@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Поиск дубликатов</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>Поиск дубликатов</h1>
+  <div class="sub">файлы и каталоги · быстрый поиск → расширенная проверка по хэшу первых 1 МБ</div>
+</header>
+
+<main>
+  <!-- Общие источники и исключения -->
+  <section class="card">
+    <h2>Источники и исключения</h2>
+    <div class="cols">
+      <div class="col">
+        <h3>Источники поиска
+          <button class="btn small" id="btn-add-source">+ Добавить папку</button>
+        </h3>
+        <ul class="pathlist" id="sources-list"></ul>
+        <div class="hint" id="sources-empty">Источники не заданы — добавьте папки, в которых искать.</div>
+      </div>
+      <div class="col">
+        <h3>Исключения
+          <button class="btn small" id="btn-add-exclude">+ Добавить папку</button>
+        </h3>
+        <ul class="pathlist" id="excludes-list"></ul>
+        <div class="hint" id="excludes-empty">Исключения не заданы.</div>
+      </div>
+    </div>
+    <label class="checkline">
+      <input type="checkbox" id="use-date" checked>
+      Учитывать дату изменения (до секунды)
+    </label>
+    <div class="hint" id="db-warn" hidden>Внимание: настройки не сохраняются (База данных недоступна для записи).</div>
+  </section>
+
+  <!-- Вкладки -->
+  <nav class="tabs">
+    <button class="tab active" data-tab="file">Дубликаты файлов</button>
+    <button class="tab" data-tab="dir">Дубликаты каталогов</button>
+  </nav>
+
+  <!-- Вкладка: файлы -->
+  <section class="card tabpanel" id="tab-file">
+    <div class="controls">
+      <label>Мин. размер, МБ (строго больше)
+        <input type="number" id="file-min" value="1" min="0" step="0.1">
+      </label>
+      <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
+    </div>
+    <div class="progress" id="file-progress" hidden>
+      <div class="bar"><div class="bar-fill indet"></div></div>
+      <div class="ptext"><span id="file-ptext"></span>
+        <button class="btn small" id="file-cancel">Отменить</button></div>
+    </div>
+    <div class="results" id="file-results"></div>
+  </section>
+
+  <!-- Вкладка: каталоги -->
+  <section class="card tabpanel" id="tab-dir" hidden>
+    <div class="controls">
+      <label>Мин. размер, МБ (строго больше)
+        <input type="number" id="dir-min" value="1" min="0" step="0.1">
+      </label>
+      <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
+    </div>
+    <div class="progress" id="dir-progress" hidden>
+      <div class="bar"><div class="bar-fill indet"></div></div>
+      <div class="ptext"><span id="dir-ptext"></span>
+        <button class="btn small" id="dir-cancel">Отменить</button></div>
+    </div>
+    <div class="results" id="dir-results"></div>
+  </section>
+</main>
+
+<!-- Пикер папок -->
+<div class="modal" id="picker" hidden>
+  <div class="modal-box">
+    <h3 id="picker-title">Выбор папки</h3>
+    <div class="picker-path">
+      <input type="text" id="picker-input" placeholder="/volume1/...">
+      <button class="btn small" id="picker-open">Открыть</button>
+    </div>
+    <ul class="pathlist picker-dirs" id="picker-dirs"></ul>
+    <div class="error" id="picker-error" hidden></div>
+    <div class="modal-actions">
+      <button class="btn" id="picker-up">↑ Вверх</button>
+      <span class="spacer"></span>
+      <button class="btn" id="picker-cancel">Отмена</button>
+      <button class="btn primary" id="picker-select">Выбрать эту папку</button>
+    </div>
+  </div>
+</div>
+
+<footer class="foot">Расширенная проверка: SHA-256 от первых 1 МБ каждого файла — это не полная побайтовая идентичность.</footer>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,47 @@
+{
+  "project-memory": {
+    "depends": [],
+    "scope": "new project only; six memory files, fill placeholders and adapt README"
+  },
+  "desktop-launchers": {
+    "depends": [],
+    "scope": "standard Python 3.10+ pywebview desktop only; app.py and tests supplied by product"
+  },
+  "python-core": {
+    "depends": [],
+    "scope": "Python project with explicit root/storage"
+  },
+  "atomic-io": {
+    "depends": [
+      "python-core"
+    ],
+    "scope": "single regular file replacement; not transactional multi-file data"
+  },
+  "settings-store": {
+    "depends": [
+      "atomic-io"
+    ],
+    "scope": "single-process versioned JSON settings"
+  },
+  "window-state": {
+    "depends": [
+      "settings-store"
+    ],
+    "scope": "stable normal-window geometry, native work-area verification required"
+  },
+  "desktop-shell": {
+    "depends": [
+      "python-core",
+      "window-state"
+    ],
+    "scope": "pywebview 6.2.1 file-based GUI, no local server"
+  },
+  "web-ui": {
+    "depends": [],
+    "scope": "HTML/CSS desktop UI; canonical visual tokens and base controls"
+  },
+  "project-ignore": {
+    "depends": [],
+    "scope": "new project ignore baseline; merge missing rules manually in existing projects"
+  }
+}

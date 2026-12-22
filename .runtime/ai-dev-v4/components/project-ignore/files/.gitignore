@@ -1,0 +1,14 @@
+.venv/
+.runtime/
+data/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+!.env.example
+.ai-dev/
+start-opencode.command
+start-opencode-splash.command
+start-opencode-v4-splash.command
+start-opencode-v3-splash.command

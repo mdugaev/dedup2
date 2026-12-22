@@ -1,0 +1,9 @@
+.venv/
+.runtime/
+.tmp/
+tests/
+__pycache__/
+**/__pycache__/
+README.md
+docker-compose.yml
+start-opencode-v4-splash.command

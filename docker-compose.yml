@@ -1,0 +1,15 @@
+# Второстепенный способ запуска (если захотите не через GUI «Docker», а вручную).
+# Основной способ — вариант B1: tar-артефакт из GitHub Actions → Docker GUI на Synology.
+# Права (PUID/PGID) задаются в самой вкладке «Контейнер» при создании через GUI;
+# в compose-файле формата v3 ключ «user» не поддерживается.
+version: "3.0"
+services:
+  dedup:
+    image: dedup:ci
+    container_name: dedup
+    ports:
+      - "9000:9000"
+    volumes:
+      - /volume1/dedup/config:/config
+      # раскомментируйте и укажите свои папки-источники:
+      # - /volume1/media:/data/media:ro
