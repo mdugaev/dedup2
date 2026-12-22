@@ -2415,6 +2415,37 @@ class TestDedup(unittest.TestCase):
             gate.set()
             server.fast_file_hash = orig
 
+    def test_m4_cancel_midfile_no_state(self):
+        # NEW-2 (ревью): отмена между блоками чтения — исключение
+        # проходит насквозь, частичный хэш не записывается
+        h = os.path.join(FIX, "m4c")
+        try:
+            p = os.path.join(h, "big.bin")
+            mk(p, b"C" * (2 * ONE_MB + 100))
+            self.add_source(h)
+            self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                 "use_date": False})
+            # прямой вызов: check на втором блоке — Cancelled насквозь
+            calls = [0]
+
+            def boom():
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise server.Cancelled()
+
+            with self.assertRaises(server.Cancelled):
+                server.fast_file_hash(p, 3 * server.ONE_MB, check=boom)
+            self.assertEqual(calls[0], 2)
+            # ensure_file_hash: отмена до первого блока — хэш не записан
+            cancel = threading.Event()
+            cancel.set()
+            st = {"files_seen": 0, "message": ""}
+            with self.assertRaises(server.Cancelled):
+                server.ensure_file_hash(p, 1, st, cancel)
+            self.assertIsNone(server.STORE.get_file(p)["hash"])
+        finally:
+            shutil.rmtree(h)
+
     def test_m3_unknown_identity_separate_copies(self):
         # M3: строки индекса без отпечатка (старые записи до H2) —
         # оценка считает их отдельными копиями: freed == wasted
