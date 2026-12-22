@@ -1329,8 +1329,8 @@ class TestDedup(unittest.TestCase):
         with server.STORE._lock, server.STORE._conn:
             server.STORE._conn.executemany(
                 "INSERT OR REPLACE INTO files (path, name, size, mtime, "
-                "mtime_ns, updated) VALUES (?,?,?,?,?,?)",
-                [(p, os.path.basename(p), 1, T, T * 10 ** 9, 0.0)
+                "mtime_ns, updated, parent_path) VALUES (?,?,?,?,?,?,?)",
+                [(p, os.path.basename(p), 1, T, T * 10 ** 9, 0.0, d)
                  for p in paths])
         total = len(server.STORE.q("SELECT path FROM files"))
         server.STORE.sweep_dir(d, paths, [])  # все встречены — не удаляем ничего
@@ -1345,12 +1345,13 @@ class TestDedup(unittest.TestCase):
         chain = d
         rows = []
         for i in range(1200):
+            parent = chain
             chain = os.path.join(chain, "l%d" % i)
-            rows.append((chain, "l%d" % i, T, "[]", 0.0))
+            rows.append((chain, "l%d" % i, T, "[]", 0.0, parent))
         with server.STORE._lock, server.STORE._conn:
             server.STORE._conn.executemany(
-                "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, updated) "
-                "VALUES (?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, "
+                "updated, parent_path) VALUES (?,?,?,?,?,?)", rows)
         server.STORE.sweep_dir(d, [], [])
         left = len(server.STORE.q(
             "SELECT path FROM dirs WHERE path = ? OR path LIKE ?",
@@ -1420,13 +1421,14 @@ class TestDedup(unittest.TestCase):
         with server.STORE._lock, server.STORE._conn:
             server.STORE._conn.executemany(
                 "INSERT OR REPLACE INTO files (path, name, size, mtime, "
-                "mtime_ns, updated) VALUES (?,?,?,?,?,?)",
-                [("/old1.bin", "old1.bin", 1, T, T * 10 ** 9, 0.0),
-                 ("/old2.bin", "old2.bin", 1, T, T * 10 ** 9, 0.0),
-                 ("/deep/a.bin", "a.bin", 1, T, T * 10 ** 9, 0.0)])
+                "mtime_ns, updated, parent_path) VALUES (?,?,?,?,?,?,?)",
+                [("/old1.bin", "old1.bin", 1, T, T * 10 ** 9, 0.0, "/"),
+                 ("/old2.bin", "old2.bin", 1, T, T * 10 ** 9, 0.0, "/"),
+                 ("/deep/a.bin", "a.bin", 1, T, T * 10 ** 9, 0.0, "/deep")])
             server.STORE._conn.execute(
                 "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, "
-                "updated) VALUES (?,?,?,?,?)", ("/olddir", "olddir", T, "[]", 0.0))
+                "updated, parent_path) VALUES (?,?,?,?,?,?)",
+                ("/olddir", "olddir", T, "[]", 0.0, "/"))
         removed = server.STORE.sweep_dir("/", [], [])
         self.assertEqual(removed, 2)
         files = sorted(r[0] for r in server.STORE.q("SELECT path FROM files"))
@@ -2256,6 +2258,226 @@ class TestDedup(unittest.TestCase):
         # последний результат — прежний (тот же объект), не результат обновления
         self.assertIs(last_before, server.LAST_RESULTS["file"]["scan"])
         self.assertIs(params_before, server.LAST_RESULTS["file"]["params"])
+
+
+    # ---- регрессии аудита, батч 3 (H9, M3, M4, M7, L2) ----
+
+    def test_h9_migration_backfill(self):
+        # H9: строки до появления parent_path получают ключ при
+        # «перезапуске» — иначе равенственные выборки их не видят
+        db = os.path.join(FIX, "h9m.db")
+        s = server.Store(db)
+        s.upsert_file(os.path.join(FIX, "h9m", "x", "f.bin"), "f.bin",
+                      10, T, T * 10 ** 9, 0.0)
+        s.upsert_dir(os.path.join(FIX, "h9m", "x"), "x", T, "[]", 0.0)
+        # имитация БД старой схемы: ключ стёрт
+        with s._lock, s._conn:
+            s._conn.execute("UPDATE files SET parent_path = NULL")
+            s._conn.execute("UPDATE dirs SET parent_path = NULL")
+        s2 = server.Store(db)  # «перезапуск» — миграция и backfill
+        self.assertEqual(
+            s2.q("SELECT parent_path FROM files WHERE path = ?",
+                 (os.path.join(FIX, "h9m", "x", "f.bin"),))[0][0],
+            os.path.join(FIX, "h9m", "x"))
+        # равенственная зачистка по ключу работает после backfill
+        self.assertEqual(s2.sweep_dir(os.path.join(FIX, "h9m", "x"), [], []), 1)
+        self.assertEqual(s2.q("SELECT COUNT(*) FROM files")[0][0], 0)
+
+    def test_h9_children_by_index(self):
+        # H9: непосредственные дети ищутся по индексу parent_path,
+        # без префиксного сканирования (EXPLAIN QUERY PLAN)
+        files = os.path.join(FIX, "files")
+        self.add_source(files)
+        self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                             "use_date": False})
+        for table, idx in (("files", "ix_files_parent"),
+                           ("dirs", "ix_dirs_parent")):
+            plan = " ".join(str(r) for r in server.STORE.q(
+                "EXPLAIN QUERY PLAN SELECT path FROM %s WHERE parent_path = ?"
+                % table, ("/x",)))
+            self.assertIn(idx, plan, plan)
+
+    def test_h9_walk_scales_to_4k_dirs(self):
+        # H9: бенчмарк аудита — 4000 каталогов × 1 файл. До parent_path
+        # повторный обход деградировал квадратично (3,2 с на 4k в быстрой
+        # облачной машине). Порог щадящий: ловим только раздувание.
+        root = os.path.join(FIX, "h9bench")
+        try:
+            for i in range(4000):
+                d = os.path.join(root, "d%04d" % i)
+                os.makedirs(d, exist_ok=True)
+                mk(os.path.join(d, "f.bin"), b"x")
+            st1 = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            t0 = time.time()
+            server.walk_index([root], [], st1, threading.Event())
+            t1 = time.time()
+            st2 = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            server.walk_index([root], [], st2, threading.Event())
+            t2 = time.time()
+            self.assertEqual(st2["files_seen"], 4000)
+            self.assertEqual(len(server.STORE.q("SELECT path FROM files")),
+                             4000)
+            print("H9 bench: обход %.2fs, повторный %.2fs (4000 каталогов)"
+                  % (t1 - t0, t2 - t1))
+            self.assertLess(t2 - t1, 30)
+        finally:
+            shutil.rmtree(root)
+
+
+    def test_m3_hardlinks_freed_estimate(self):
+        # M3: жёсткие ссылки — одно физическое содержимое под разными
+        # именами: логический «лишний объём» не равен освобождаемому
+        h = os.path.join(FIX, "m3")
+        try:
+            a = os.path.join(h, "a", "f.bin")
+            b = os.path.join(h, "b", "f.bin")
+            mk(a, b"R" * ONE_MB)
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            os.link(a, b)
+            os.utime(b, (T, T))
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 1)
+            self.assertEqual(res["wasted_bytes"], ONE_MB)  # логически 2 копии
+            self.assertEqual(res["freed_bytes"], 0)        # один inode
+            # отдельная копия освобождает объём
+            c = os.path.join(h, "c", "f.bin")
+            mk(c, b"R" * ONE_MB)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False, "walk": True})
+            res = task["result"]
+            self.assertEqual(res["group_count"], 1)
+            self.assertEqual(res["wasted_bytes"], 2 * ONE_MB)
+            self.assertEqual(res["freed_bytes"], ONE_MB)  # 2 inode, 1 лишний
+        finally:
+            shutil.rmtree(h)
+
+    def test_m4_pause_stops_mid_directory(self):
+        # M4: пауза срабатывает между файлами каталога-кандидата —
+        # каталог со сотнями файлов не хэшируется после «Остановить»
+        gate = threading.Event()
+        orig = server.fast_file_hash
+        calls = []
+
+        def gated_hash(path, prefix=server.ONE_MB):
+            calls.append(path)
+            gate.wait(10)
+            return orig(path, prefix)
+
+        server.fast_file_hash = gated_hash
+        h = os.path.join(FIX, "m4")
+        try:
+            for p in ("p1", "p2"):
+                for i in range(100):
+                    mk(os.path.join(h, p, "data", "f%03d.bin" % i),
+                       b"x" * 4096)
+            self.add_source(h)
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "dir", "min_size_mb": 0,
+                                "use_date": False, "use_hash": True,
+                                "hash_mb": 1})
+            self.assertEqual(code, 200)
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + t["id"])
+                if task["phase"] == "hash":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["phase"], "hash")
+            end = time.time() + 10
+            while time.time() < end and len(calls) < 1:
+                time.sleep(0.02)
+            self.assertTrue(calls)  # воркер вошёл в хэширование файлов
+            code, _ = self.req("POST", "/api/task/%s/pause" % t["id"])
+            self.assertEqual(code, 200)
+            gate.set()
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "paused", task.get("error"))
+            self.assertLess(len(calls), 10,
+                            "после паузы досохранено %d файлов" % len(calls))
+            # продолжение достраивает подпись из кэша файлов
+            code, _ = self.req("POST", "/api/task/%s/resume" % t["id"])
+            self.assertEqual(code, 200)
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1)
+            self.assertEqual(task["result"]["groups"][0]["count"], 2)
+        finally:
+            gate.set()
+            server.fast_file_hash = orig
+
+
+    def test_m7_csv_basis_verified_stale(self):
+        # M7: CSV объясняет основание совпадения и свежесть: без хэша
+        # «name+size» (слабее, чем кажется), verified_at — время проверки,
+        # stale — результат прежнего поиска после обновления индекса
+        h = os.path.join(FIX, "m7")
+        try:
+            for sub in ("a", "b"):
+                mk(os.path.join(h, sub, "m7f.bin"), b"Z" * ONE_MB)
+            for d in ("d1", "d2"):
+                mk(os.path.join(h, d, "inner.bin"), b"Q" * ONE_MB)
+            self.add_source(h)
+
+            def csv_rows(kind, group):
+                code, _hdr, raw = self.raw_get("/api/export?format=csv")
+                self.assertEqual(code, 200)
+                rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+                head = rows[0]
+                out = [dict(zip(head, r)) for r in rows[1:]
+                       if len(r) == len(head)
+                       and r[head.index("kind")] == kind
+                       and r[head.index("group_name")] == group]
+                self.assertTrue(out, "нет строк %s/%s" % (kind, group))
+                return out
+
+            # быстрый режим: хэша нет — basis явный, verified_at пуст
+            self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                 "use_date": False})
+            rows = csv_rows("file", "m7f.bin")
+            self.assertTrue(all(r["basis"] == "name+size" for r in rows), rows)
+            self.assertTrue(all(r["verified"] == "no" for r in rows))
+            self.assertTrue(all(r["verified_at"] == "" for r in rows))
+            self.assertTrue(all(r["stale"] == "no" for r in rows))
+
+            # хэш-режим: basis дополняется хэшем, verified_at заполнен
+            self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                 "use_date": False, "use_hash": True,
+                                 "hash_mb": 1})
+            rows = csv_rows("file", "m7f.bin")
+            self.assertTrue(all(r["basis"] == "name+size+hash" for r in rows))
+            self.assertTrue(all(r["verified"] == "yes" for r in rows))
+            for r in rows:
+                self.assertRegex(r["verified_at"],
+                                 r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+
+            # каталоги с игнором имён: размер + подпись вложенных
+            self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                 "use_date": False, "ignore_names": True})
+            rows = csv_rows("dir", "d1")
+            self.assertTrue(all(r["basis"] == "size+names+sizes(sig)"
+                                for r in rows), rows)
+
+            # refresh_only: результат остаётся прежним, помечается stale
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 0,
+                                "use_date": False, "walk": True,
+                                "refresh_only": True})
+            self.assertEqual(code, 200)
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+            rows = csv_rows("file", "m7f.bin")
+            self.assertTrue(all(r["stale"] == "yes" for r in rows))
+            # новый поиск сбрасывает пометку
+            self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                 "use_date": False})
+            rows = csv_rows("file", "m7f.bin")
+            self.assertTrue(all(r["stale"] == "no" for r in rows))
+        finally:
+            shutil.rmtree(h)
 
 
 if __name__ == "__main__":

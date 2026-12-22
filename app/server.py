@@ -92,6 +92,13 @@ def drop_privileges():
 # хранилище настроек (SQLite; при недоступности — в памяти)
 # ---------------------------------------------------------------------------
 
+def _parent_of(path):
+    """H9: ключ родителя для индексируемого поиска детей; root — NULL
+    (дети корня имеют parent_path "/")."""
+    p = os.path.dirname(path)
+    return p if p != path else None
+
+
 class Store:
     def __init__(self, path):
         self._lock = threading.Lock()
@@ -148,12 +155,14 @@ class Store:
                                    "params TEXT, payload TEXT, created REAL)")
                 self._conn.execute("CREATE TABLE files (path TEXT PRIMARY KEY, name TEXT, "
                                    "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL, "
-                                   "ctime_ns INTEGER, ino INTEGER, dev INTEGER)")
+                                   "ctime_ns INTEGER, ino INTEGER, dev INTEGER, parent_path TEXT)")
                 self._conn.execute("CREATE INDEX ix_files_name ON files (name, size)")
+                self._conn.execute("CREATE INDEX ix_files_parent ON files (parent_path)")
                 self._conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
                                    "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                                   "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER)")
+                                   "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER, parent_path TEXT)")
                 self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
+                self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
                 self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
         self._ensure_schema()
 
@@ -196,6 +205,29 @@ class Store:
             if "read_ok" not in dcols:
                 self._conn.execute("ALTER TABLE dirs ADD COLUMN read_ok INTEGER")
                 self._conn.commit()
+            # H9: индексируемый ключ родителя — дети выбираются равенством,
+            # без префиксного сканирования всего индекса путей (линейный
+            # рост времени обхода с числом каталогов). Root «/» хранит
+            # parent_path = NULL; дети корня — parent_path = '/'.
+            if "parent_path" not in dcols:
+                self._conn.execute("ALTER TABLE dirs ADD COLUMN parent_path TEXT")
+            if "parent_path" not in fcols:
+                self._conn.execute("ALTER TABLE files ADD COLUMN parent_path TEXT")
+                self._conn.commit()
+            if self._conn.execute(
+                    "SELECT COUNT(*) FROM files WHERE parent_path IS NULL "
+                    "AND path != '/'").fetchone()[0] or \
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM dirs WHERE parent_path IS NULL "
+                        "AND path != '/'").fetchone()[0]:
+                self._backfill_parent_path()
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_files_parent "
+                "ON files (parent_path)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_dirs_parent "
+                "ON dirs (parent_path)")
+            self._conn.commit()
             ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
             if ver < 1:  # M9: версия схемы (текущая — 2)
                 self._conn.execute("PRAGMA user_version = 1")
@@ -289,8 +321,10 @@ class Store:
                 return False  # без изменений — хэш сохраняем
             self._conn.execute(
                 "INSERT OR REPLACE INTO files (path, name, size, mtime, "
-                "mtime_ns, updated, ctime_ns, ino, dev) VALUES (?,?,?,?,?,?,?,?,?)",
-                (path, name, size, mtime, mtime_ns, now, ctime_ns, ino, dev))
+                "mtime_ns, updated, ctime_ns, ino, dev, parent_path) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (path, name, size, mtime, mtime_ns, now, ctime_ns, ino, dev,
+                 _parent_of(path)))
             self._conn.commit()  # M1: каждая мутация долговечна сама по себе
             return row is not None
 
@@ -335,8 +369,9 @@ class Store:
             if row and row[0] == mtime and row[1] == meta:
                 return False  # состав не изменился — хэш и агрегаты сохраняем
             self._conn.execute(
-                "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, updated) "
-                "VALUES (?,?,?,?,?)", (path, name, mtime, meta, now))
+                "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, updated, "
+                "parent_path) VALUES (?,?,?,?,?,?)",
+                (path, name, mtime, meta, now, _parent_of(path)))
             self._conn.commit()
             return True
 
@@ -351,6 +386,18 @@ class Store:
             self._conn.execute("UPDATE dirs SET nsig = ? WHERE path = ?",
                                (nsig, path))
             self._conn.commit()
+
+    def _backfill_parent_path(self):
+        """H9: одноразовое заполнение parent_path из path для строк,
+        созданных до появления столбца. Root «/» остаётся NULL."""
+        for table in ("files", "dirs"):
+            for (path,) in self._conn.execute(
+                    "SELECT path FROM %s WHERE parent_path IS NULL" % table
+            ).fetchall():
+                self._conn.execute(
+                    "UPDATE %s SET parent_path = ? WHERE path = ?" % table,
+                    (_parent_of(path), path))
+        self._conn.commit()
 
     def _backfill_nsig(self):
         """Одноразовый (гейт user_version) расчёт dirs.nsig для строк,
@@ -444,15 +491,11 @@ class Store:
                     break  # предка нет в индексе — выше цепочки ничего нет
                 r = self._conn.execute(
                     "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM files "
-                    "WHERE substr(path, 1, length(?)+1) = ? || '/' "
-                    "AND instr(substr(path, length(?)+2), '/') = 0",
-                    (p, p, p)).fetchone()
+                    "WHERE parent_path = ?", (p,)).fetchone()
                 s, c = r
                 r = self._conn.execute(
-                    "SELECT COALESCE(SUM(size), 0), COALESCE(SUM(count), 0) FROM dirs "
-                    "WHERE substr(path, 1, length(?)+1) = ? || '/' "
-                    "AND instr(substr(path, length(?)+2), '/') = 0",
-                    (p, p, p)).fetchone()
+                    "SELECT COALESCE(SUM(size), 0), COALESCE(SUM(count), 0) "
+                    "FROM dirs WHERE parent_path = ?", (p,)).fetchone()
                 s += r[0]
                 c += r[1]
                 self._conn.execute(
@@ -498,20 +541,23 @@ class Store:
                                (ok, path))
             self._conn.commit()
 
+    def _drop_subtree_locked(self, root):
+        """H9: удалить из индекса запись каталога root и всё её содержимое
+        по индексирующему ключу parent_path (вместо префиксного сканирования
+        всего индекса путей на каждый уровень). Вызывать под _lock."""
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            self._conn.execute("DELETE FROM files WHERE parent_path = ?", (cur,))
+            kids = [r[0] for r in self._conn.execute(
+                "SELECT path FROM dirs WHERE parent_path = ?", (cur,)).fetchall()]
+            stack.extend(kids)
+            self._conn.execute("DELETE FROM dirs WHERE path = ?", (cur,))
+
     def drop_path(self, path):
         """Удалить запись и всё содержимое (рекурсивно) из индекса."""
         with self._lock:
-            self._conn.execute(
-                "DELETE FROM files WHERE path = ? OR "
-                "substr(path, 1, length(?)+1) = ? || '/'", (path, path, path))
-            stack = [path]
-            while stack:
-                cur = stack.pop()
-                kids = [r[0] for r in self._conn.execute(
-                    "SELECT path FROM dirs WHERE substr(path, 1, length(?)+1) = ? || '/'",
-                    (cur, cur)).fetchall()]
-                stack.extend(kids)
-                self._conn.execute("DELETE FROM dirs WHERE path = ?", (cur,))
+            self._drop_subtree_locked(path)
             self._conn.commit()
 
     def sweep_dir(self, dirpath, seen_files, seen_dirs):
@@ -520,62 +566,34 @@ class Store:
         прочитанных каталогов). Удалённые подкаталоги чистятся вместе
         со всем своим содержимым.
 
-        Непосредственный ребёнок: префикс «dirpath/» и остаток пути без
-        «/». Раньше здесь был только префикс — он матчил всё поддерево,
-        и каждый обход пересоздавал строки ниже непосредственных детей,
-        обнуляя накопленные хэши (кэш хэшей не переживал «Обновить
-        индекс»); инвалидация предков при этом делается отдельно
-        (invalidate_ancestors при замене строки каталога).
+        Непосредственный ребёнок: parent_path равен каталогу (H9 —
+        индексный ключ, без префиксного сканирования всего индекса
+        путей). Инвариант: строка файла существует только под
+        проиндексированным родителем (sync_parent в сверке доиндексирует
+        родителя), поэтому равенства на каждом уровне достаточно.
 
         M6: дети выбираются и сравниваются в Python — без «NOT IN (?,…)?»
         из десятков тысяч параметров (лимит SQLite 32766); drop_subtree
         итеративен (глубокая вложенность не переполняет стек)."""
         with self._lock:
-            def drop_subtree(gp):
-                stack = [gp]
-                while stack:
-                    cur = stack.pop()
-                    self._conn.execute(
-                        "DELETE FROM files WHERE path = ? OR "
-                        "substr(path, 1, length(?)+1) = ? || '/'", (cur, cur, cur))
-                    kids = [r[0] for r in self._conn.execute(
-                        "SELECT path FROM dirs WHERE substr(path, 1, length(?)+1) = ? || '/'",
-                        (cur, cur)).fetchall()]
-                    stack.extend(kids)
-                    self._conn.execute("DELETE FROM dirs WHERE path = ?", (cur,))
-
-            # ревью: источник «/» — непосредственные дети лежат в корне,
-            # префикс «//» не матчит ни один путь
-            if dirpath == "/":
-                sel_f = ("SELECT path FROM files "
-                         "WHERE instr(substr(path, 2), '/') = 0")
-                sel_d = ("SELECT path FROM dirs WHERE path != '/' AND "
-                         "instr(substr(path, 2), '/') = 0")
-                args_f = args_d = ()
-            else:
-                sel_f = ("SELECT path FROM files WHERE "
-                         "substr(path, 1, length(?)+1) = ? || '/' "
-                         "AND instr(substr(path, length(?)+2), '/') = 0")
-                sel_d = ("SELECT path FROM dirs WHERE path != ? AND "
-                         "substr(path, 1, length(?)+1) = ? || '/' "
-                         "AND instr(substr(path, length(?)+2), '/') = 0")
-                args_f = (dirpath, dirpath, dirpath)
-                args_d = (dirpath, dirpath, dirpath, dirpath)
+            sel_f = "SELECT path FROM files WHERE parent_path = ?"
+            sel_d = "SELECT path FROM dirs WHERE parent_path = ?"
+            args = (dirpath,)
 
             # файлы: непосредственные дети, не встретившиеся в обходе
             keep_f = set(seen_files)
-            removed = 0
-            for (p,) in self._conn.execute(sel_f, args_f).fetchall():
-                if p not in keep_f:
-                    self._conn.execute("DELETE FROM files WHERE path = ?", (p,))
-                    removed += 1
+            gone = [(p,) for (p,) in
+                    self._conn.execute(sel_f, args).fetchall()
+                    if p not in keep_f]
+            if gone:
+                self._conn.executemany("DELETE FROM files WHERE path = ?", gone)
             # каталоги: то же; отсутствующие удаляются вместе с поддеревом
             keep_d = set(seen_dirs)
-            for (gp,) in self._conn.execute(sel_d, args_d).fetchall():
+            for (gp,) in self._conn.execute(sel_d, args).fetchall():
                 if gp not in keep_d:
-                    drop_subtree(gp)
+                    self._drop_subtree_locked(gp)
             self._conn.commit()
-            return removed
+            return len(gone)
 
     def clear_index(self):
         with self._lock:
@@ -833,9 +851,11 @@ def walk_index(sources, excludes, st, cancel, local=False):
 
 
 def query_file_groups(min_bytes, use_date, excludes=(), sources=None):
-    """Кандидаты на дубликаты из индекса: (gkey, [(path, size, mtime, hash, hash_mb)]).
-    Исключения фильтруются и на уже проиндексированных путях; sources —
-    область поиска (H4): члены вне активных источников не предлагаются."""
+    """Кандидаты на дубликаты из индекса: (gkey, [(path, size, mtime,
+    hash, hash_mb, ino, dev)]). Исключения фильтруются и на уже
+    проиндексированных путях; sources — область поиска (H4): члены вне
+    активных источников не предлагаются. ino/dev — идентичность для M3
+    (жёсткие ссылки: одно физическое содержимое под разными именами)."""
     excluded = make_excluder(excludes)
     covered = make_cover(sources) if sources is not None else None
     if use_date:
@@ -849,7 +869,7 @@ def query_file_groups(min_bytes, use_date, excludes=(), sources=None):
     cands = []
     for name, size, mtime, _c in rows:
         members = STORE.q(
-            "SELECT path, size, mtime, hash, hash_mb FROM files "
+            "SELECT path, size, mtime, hash, hash_mb, ino, dev FROM files "
             "WHERE name = ? AND size = ? ORDER BY path", (name, size))
         members = [m for m in members if not excluded(m[0])]
         if covered is not None:
@@ -1049,6 +1069,15 @@ def ensure_dir_hash(path, mb, st, cancel, excluded=None):
             if kind == "d":
                 stack.append(full)
             else:
+                # M4: пауза и отмена — на каждый вложенный файл: каталог с
+                # тысячами файлов не должен хэшироваться до конца после
+                # «Остановить хэширование». Накопленные хэши файлов уже
+                # долговечны (files.hash) — при возобновлении подпись
+                # каталога достраивается из кэша без перечитывания.
+                if cancel.is_set():
+                    raise Cancelled()
+                if st.get("pause") is not None and st["pause"].is_set():
+                    raise Paused(None)  # payload поднимет hash_groups
                 rel = full[len(base) + 1:]
                 # M12: длина имени в начале строки — представление
                 # однозначно даже при \t и \n в именах
@@ -1164,6 +1193,10 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
             if h is None:
                 try:
                     h = ensure(path, mb, st, cancel)
+                except Paused:
+                    # M4: пауза из глубины хэширования каталога —
+                    # поднимаем с текущим полным чекпоинтом
+                    raise Paused({"done": done, "errors": errors})
                 except OSError as e:
                     errors[path] = str(e)
                     continue
@@ -1188,6 +1221,22 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
     return out, errors
 
 
+def _file_freed(members, size):
+    """M3: оценка физически освобождаемого объёма группы файлов.
+    Имена одного inode (dev, ino) — жёсткие ссылки: удаление всех, кроме
+    одного, освобождает 0. Члены без идентичности (строки до миграции H2)
+    считаются отдельными копиями — оценка, а не обещание (identity_known)."""
+    ids = set()
+    unknown = 0
+    for m in members:
+        ino, dev = m[5], m[6]
+        if ino is None or dev is None:
+            unknown += 1
+        else:
+            ids.add((dev, ino))
+    return size * max(0, len(ids) + unknown - 1)
+
+
 def build_result(kind, cands, hashed, hash_mb, inaccessible, indexed, errors=None):
     """Сборка результата вкладки из кандидатов (hashed=None — быстрый режим).
     errors — полный список ошибок хэширования «путь → сообщение»,
@@ -1201,7 +1250,8 @@ def build_result(kind, cands, hashed, hash_mb, inaccessible, indexed, errors=Non
                 groups.append({"name": gkey[0], "size": gkey[1], "date": gkey[2],
                                "count": len(files), "files": files[:MAX_GROUP_FILES],
                                "all_files": files,
-                               "truncated": len(files) > MAX_GROUP_FILES})
+                               "truncated": len(files) > MAX_GROUP_FILES,
+                               "freed_bytes": _file_freed(members, gkey[1])})
             else:
                 members_l = [{"path": m[0], "size": m[1], "files": m[2], "mtime": m[3]}
                              for m in members]
@@ -1215,7 +1265,8 @@ def build_result(kind, cands, hashed, hash_mb, inaccessible, indexed, errors=Non
                                "count": len(files), "files": files[:MAX_GROUP_FILES],
                                "all_files": files,
                                "truncated": len(files) > MAX_GROUP_FILES,
-                               "hash": h, "errors": gerr})
+                               "hash": h, "errors": gerr,
+                               "freed_bytes": _file_freed(bucket, gkey[1])})
             else:
                 members_l = [{"path": m[0], "size": m[1], "files": m[2], "mtime": m[3]}
                              for m in bucket]
@@ -1226,7 +1277,8 @@ def build_result(kind, cands, hashed, hash_mb, inaccessible, indexed, errors=Non
         groups.sort(key=lambda g: (-(g["size"] * (g["count"] - 1)), g["name"]))
         res = {"kind": "file", "groups": groups, "group_count": len(groups),
                "files_total": sum(g["count"] for g in groups),
-               "wasted_bytes": sum(g["size"] * (g["count"] - 1) for g in groups)}
+               "wasted_bytes": sum(g["size"] * (g["count"] - 1) for g in groups),
+               "freed_bytes": sum(g["freed_bytes"] for g in groups)}
     else:
         groups.sort(key=lambda g: (-g["size"], g["name"]))
         res = {"kind": "dir", "groups": groups, "group_count": len(groups),
@@ -1289,6 +1341,9 @@ def _mark_incomplete(kind, res, hash_mode):
     if kind == "file":
         res["files_total"] = sum(g["count"] for g in keep)
         res["wasted_bytes"] = sum(g["size"] * (g["count"] - 1) for g in keep)
+        # M3: оценка физически освобождаемого объёма — по оставшимся
+        # группам (неполные перенесены в incomplete_groups)
+        res["freed_bytes"] = sum(g.get("freed_bytes", 0) for g in keep)
     else:
         res["dirs_total"] = sum(g["count"] for g in keep)
     res["incomplete_groups"] = inc
@@ -1404,20 +1459,25 @@ def _subtree_sig_disk(path, excluded):
 
 def _subtree_sig_index(path):
     """H2: сигнатура всего поддерева из индекса — тот же формат, что у
-    _subtree_sig_disk. None — записи каталога нет в индексе."""
+    _subtree_sig_disk. H9: обход по индексирующему ключу parent_path
+    (вместо префиксного сканирования всего индекса). None — записи
+    каталога нет в индексе."""
     if STORE.get_dir(path) is None:
         return None
     base = path.rstrip("/")
     out = []
-    for (pth, mtime) in STORE.q(
-            "SELECT path, mtime FROM dirs WHERE path != ? AND "
-            "substr(path, 1, length(?)+1) = ? || '/'", (path, path, path)):
-        out.append((pth[len(base) + 1:], "d", 0, mtime, 0))
-    for (pth, size, mtime_ns, ctime_ns) in STORE.q(
-            "SELECT path, size, mtime_ns, ctime_ns FROM files WHERE "
-            "substr(path, 1, length(?)+1) = ? || '/'", (path, path)):
-        out.append((pth[len(base) + 1:], "f", size, mtime_ns or 0,
-                    ctime_ns or 0))
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        for (pth, mtime) in STORE.q(
+                "SELECT path, mtime FROM dirs WHERE parent_path = ?", (cur,)):
+            out.append((pth[len(base) + 1:], "d", 0, mtime, 0))
+            stack.append(pth)
+        for (pth, size, mtime_ns, ctime_ns) in STORE.q(
+                "SELECT path, size, mtime_ns, ctime_ns FROM files "
+                "WHERE parent_path = ?", (cur,)):
+            out.append((pth[len(base) + 1:], "f", size, mtime_ns or 0,
+                        ctime_ns or 0))
     out.sort()
     return out
 
@@ -1469,10 +1529,13 @@ def verify_index(tab, groups, mb, use_date=False):
     out = []
 
     def sync_parent(p):
-        """Локальный обход родителя файла + агрегаты предков, если родитель
-        есть в индексе (иначе обход не нужен — корень="/" обходимо весь диск)."""
+        """Локальный обход родителя файла + агрегаты предков. Инвариант H9:
+        строка файла существует только под проиндексированным родителем —
+        если родителя в индексе нет, обход его создаёт (иначе равенственные
+        удаления по parent_path файл пропустили бы). Корень "/" не обходим:
+        такие пути вне пользовательских источников."""
         parent = os.path.dirname(p)
-        if parent and parent != "/" and STORE.get_dir(parent):
+        if parent and parent != "/":
             walk_index([parent], [], st, cancel, local=True)
             STORE.refresh_agg_chain(parent)
 
@@ -1637,9 +1700,14 @@ _TASKS_LOCK = threading.Lock()
 _task_seq = 0
 
 # последние результаты по каждому виду (для экспорта):
-#   {"file"|"dir": {"scan": результат|None, "verify": результат|None, "params": dict|None}}
-LAST_RESULTS = {"file": {"scan": None, "verify": None, "params": None},
-                "dir":  {"scan": None, "verify": None, "params": None}}
+#   {"file"|"dir": {"scan": результат|None, "verify": результат|None,
+#                   "params": dict|None, "stale": bool}}
+#   stale=True — после refresh_only: результат прежнего поиска, индекс уже
+#   другой (M6/M7)
+LAST_RESULTS = {"file": {"scan": None, "verify": None, "params": None,
+                         "stale": False},
+                "dir":  {"scan": None, "verify": None, "params": None,
+                         "stale": False}}
 _LAST_LOCK = threading.Lock()
 
 # L1: дефолты общих настроек (используются и при выдаче /api/state,
@@ -1701,12 +1769,29 @@ def _worker(fn, task):
         task["result"] = fn(task)
         task["state"] = "done"
         base = task["kind"].split("_", 1)[1]
+        # M8 (частично): история задач для клиента — метаданные (poll только
+        # активной задачи, /api/state — метаданные). Полные результаты
+        # завершённых задач истории освобождаем: в памяти остаются последний
+        # результат вкладки (LAST_RESULTS) и текущая задача. Полная схема M8
+        # (пагинация, виртуализация, стриминг) — отдельная работа.
+        with _TASKS_LOCK:
+            for tid, t in TASKS.items():
+                if tid != task["id"] and t["kind"] == task["kind"] \
+                        and t.get("result") is not None:
+                    t["result"] = None
         if not task.get("refresh_only"):
             # M6: служебное обновление индекса не затирает последний результат
             with _LAST_LOCK:
                 LAST_RESULTS[base]["scan"] = task["result"]
                 LAST_RESULTS[base]["params"] = task.get("params")
+                LAST_RESULTS[base]["stale"] = False
             STORE.delete_paused(base)
+        else:
+            # M6/M7: refresh_only только обновил индекс — прежний результат
+            # остаётся, но помечается устаревшим (данные могли измениться)
+            with _LAST_LOCK:
+                if LAST_RESULTS[base].get("scan"):
+                    LAST_RESULTS[base]["stale"] = True
     except Paused as p:
         base = task["kind"].split("_", 1)[1]
         STORE.save_paused(base, task["kind"], task.get("params") or {},
@@ -1955,7 +2040,7 @@ class Handler(BaseHTTPRequestHandler):
             with _LAST_LOCK:
                 for k in LAST_RESULTS:
                     LAST_RESULTS[k] = {"scan": None, "verify": None,
-                                       "params": None}
+                                       "params": None, "stale": False}
             return self._json(200, {"ok": True})
 
         m = re.fullmatch(r"/api/task/([\w-]+)", p)
@@ -2183,13 +2268,51 @@ class Handler(BaseHTTPRequestHandler):
                   "group_date", "min_size_mb", "use_date", "use_hash", "hash_mb",
                   "verified", "member_path", "member_size_bytes", "member_files_count",
                   "member_mtime", "hash", "hash_prefix_mb", "match_count", "note",
-                  "ignore_names"]
+                  "ignore_names", "basis", "verified_at", "stale"]
+
+    @staticmethod
+    def _csv_basis(kind, params, has_hash):
+        """M7: основание совпадения группы — явные компоненты вместо совета
+        «группируйте по хэшу»: префиксный хэш может совпасть у разных
+        групп, без хэша совпадение слабее, чем кажется по size."""
+        parts = []
+        if kind == "dir" and params.get("ignore_names"):
+            parts.append("size")
+            parts.append("date" if params.get("use_date") else "names+sizes(sig)")
+        else:
+            parts.append("name")
+            parts.append("size")
+            if params.get("use_date"):
+                parts.append("date")
+        if has_hash:
+            parts.append("hash")
+        return "+".join(parts)
+
+    def _csv_verified_at(self, kind, paths):
+        """M7: время проверки группы — максимум времени последней записи
+        members (обновление индекса или пересчёт хэша). Пусто — группа
+        не проверена (быстрый режим без хэша)."""
+        if not paths:
+            return ""
+        table = "files" if kind == "file" else "dirs"
+        best = None
+        for i in range(0, len(paths), 500):
+            chunk = paths[i:i + 500]
+            q = ("SELECT MAX(updated) FROM %s WHERE path IN (%s)"
+                 % (table, ",".join("?" * len(chunk))))
+            (u,) = STORE.q(q, chunk)[0]
+            if u is not None and (best is None or u > best):
+                best = u
+        if best is None:
+            return ""
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(best))
 
     def _export(self, fmt):
         if fmt not in ("csv", "json"):
             return self._err(400, "format должен быть csv или json")
         with _LAST_LOCK:
-            snap = {k: {"scan": v["scan"], "params": v["params"]}
+            snap = {k: {"scan": v["scan"], "params": v["params"],
+                        "stale": v.get("stale", False)}
                     for k, v in LAST_RESULTS.items() if v["scan"]}
         if not snap:
             return self._err(400, "нет результатов для экспорта — сначала выполните поиск")
@@ -2209,6 +2332,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not slot:
                     continue
                 params = slot["params"] or {}
+                stale = "yes" if slot.get("stale") else "no"
                 for gi, g in enumerate(slot["scan"]["groups"]):
                     h = g.get("hash", "")
                     prefix_mb = params.get("hash_mb", "") if (params.get("use_hash") and h) else ""
@@ -2223,14 +2347,19 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         entries = [(m["path"], m["size"], m["files"], m["mtime"])
                                    for m in g["members"]]
+                    basis = self._csv_basis(kind, params, bool(h))
+                    verified_at = (self._csv_verified_at(kind, [e[0] for e in entries])
+                                   if h else "")
                     for path, size, cnt, mtime in entries:
                         w.writerow(base + [path, size, cnt, mtime, h, prefix_mb,
                                            g["count"], "",
-                                           params.get("ignore_names", "")])
+                                           params.get("ignore_names", ""),
+                                           basis, verified_at, stale])
                     for e in g.get("errors", []):
                         w.writerow(base + [e["path"], "", "", "", "", "", "",
                                            e["error"],
-                                           params.get("ignore_names", "")])
+                                           params.get("ignore_names", ""),
+                                           basis, verified_at, stale])
             body = ("\ufeff" + buf.getvalue()).encode("utf-8")
             ctype = "text/csv; charset=utf-8"
             fname = "dedup-export-%s.csv" % ts
@@ -2303,7 +2432,7 @@ class Handler(BaseHTTPRequestHandler):
             # результат — он остаётся и помечается устаревшим на клиенте
             if not refresh_only:
                 LAST_RESULTS[kind] = {"scan": None, "verify": None,
-                                      "params": params}
+                                      "params": params, "stale": False}
         # M2: глобальные настройки — общий ключ, порог — по вкладке;
         # «Игнорировать имена папок» хранится только в настройке вкладки dir
         # M6: служебное обновление не сохраняет настройки пользователя

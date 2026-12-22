@@ -266,11 +266,18 @@ function closePicker() {
 
 async function browsePicker(path) {
   $("picker-error").hidden = true;
+  $("picker-trunc").hidden = true;
+  // L2: подтверждение разрешено только после успешного открытия пути,
+  // показанного в списке — иначе можно выбрать старый путь
+  $("picker-select").disabled = true;
   let data;
   try {
     data = await api("/api/browse?path=" + encodeURIComponent(path || "/"));
   } catch (e) {
+    // L2: ошибка открытия видна (ранее ставилась в скрытый блок),
+    // состояние выбора не обновляется
     $("picker-error").textContent = e.message;
+    $("picker-error").hidden = false;
     $("picker-dirs").innerHTML = "";
     $("picker-input").value = path || "/";
     return;
@@ -295,8 +302,23 @@ async function browsePicker(path) {
     li.appendChild(a);
     ul.appendChild(li);
   }
+  // L2: сервер ограничивает список — усечение видно пользователю
+  if (data.truncated) {
+    $("picker-trunc").textContent =
+      "Показаны только первые " + data.dirs.length +
+      " каталогов — уточните путь через поле выше";
+    $("picker-trunc").hidden = false;
+  }
   $("picker-up").disabled = !data.parent;
   $("picker-up").dataset.parent = data.parent || "";
+  syncPickerSelect();
+}
+
+// L2: «Выбрать эту папку» активна, когда путь в поле — тот, что успешно
+// открыт и показан в списке
+function syncPickerSelect() {
+  const p = state.picker.path;
+  $("picker-select").disabled = !(p && $("picker-input").value.trim() === p);
 }
 
 function initPicker() {
@@ -307,6 +329,7 @@ function initPicker() {
   $("picker-input").onkeydown = (ev) => {
     if (ev.key === "Enter") browsePicker($("picker-input").value);
   };
+  $("picker-input").oninput = syncPickerSelect;
   $("picker-up").onclick = () => {
     const parent = $("picker-up").dataset.parent;
     if (parent) browsePicker(parent);
@@ -749,6 +772,9 @@ function renderResults(kind) {
   if (res.kind === "file") {
     sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · файлов: <b>${res.files_total}</b>` +
                     ` · лишний объём: <b>${fmtSize(res.wasted_bytes)}</b>` +
+                    // M3: hardlink-имена одного inode место не занимают —
+                    // физически освободится может меньше logical объёма
+                    ` · освободится (оценка): <b>${fmtSize(res.freed_bytes || 0)}</b>` +
                     (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : "");
   } else {
     sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · каталогов: <b>${res.dirs_total}</b>` +
