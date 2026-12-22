@@ -57,6 +57,9 @@ function anyActive() {
 }
 
 function hashField() {
+  // L1: N проверяется только в хэш-режиме — в быстром режиме значение
+  // поля ни на что не влияет, невалидное значение не должно мешать
+  if (!$("use-hash").checked) return 1;
   const mb = parseInt($("hash-mb").value, 10);
   if (!mb || mb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return null; }
   return mb;
@@ -499,15 +502,21 @@ async function checkRelevance(kind) {
   if (anyActive()) { alert("Дождитесь завершения текущей задачи — индекс изменяется"); return; }
   const mb = hashField();
   if (mb === null) return;
-  const groups = (job.scanResult.groups || []).map((g) => ({
-    name: g.name,
-    paths: kind === "file"
-      ? (g.all_files || g.files).map((f) => f.path)
-      : (g.members || []).map((m) => m.path),
-  }));
+  const groups = (job.scanResult.groups || [])
+    .concat(job.scanResult.incomplete_groups || [])  // C1: неполные — тоже сверяем
+    .map((g) => ({
+      name: g.name,
+      size: g.size,
+      date: g.date !== undefined ? g.date : null,
+      hash: g.hash || null,  // C2: исходный хэш — для переоценки членства
+      paths: kind === "file"
+        ? (g.all_files || g.files).map((f) => f.path)
+        : (g.members || []).map((m) => m.path),
+    }));
   try {
     const rep = await api("/api/index/verify", "POST",
-                          { tab: kind, groups: groups, hash_mb: mb });
+                          { tab: kind, groups: groups, hash_mb: mb,
+                            use_date: $("use-date").checked });
     renderRelevance(kind, rep);
   } catch (e) { alert("Не удалось проверить: " + e.message); }
 }
@@ -530,11 +539,16 @@ function renderRelevance(kind, rep) {
                    (s.error ? " — " + s.error : ""));
       }
     }
+    // C2: вердикт по группе — переоценка членства после сверки
+    lines.push(`«${g.name}»: ${g.still_duplicate === true ? "всё ещё дубликаты" :
+                               g.still_duplicate === false ? "больше не дубликаты" :
+                               "неизвестно (менее двух подтверждённых)"}`);
   }
   const head = document.createElement("div");
   head.textContent = `Сверка с диском: совпадает ${counts.ok}, изменилось ${counts.changed}, ` +
-    `удалено ${counts.deleted}, новых ${counts.new}, ошибок ${n_err}. ` +
-    "Индекс обновлён по изменившимся записям.";
+    `удалено ${counts.deleted}, новых ${counts.new}, ` +
+    `нет доступа ${counts.inaccessible || 0}, тип изменён ${counts.changed_type || 0}, ` +
+    `ошибок ${n_err}. Индекс обновлён по изменившимся записям.`;
   div.appendChild(head);
   if (lines.length) {
     const ul = document.createElement("ul");
@@ -713,12 +727,44 @@ function renderResults(kind) {
   }
   box.appendChild(sum);
 
+  // H7: ошибки хэширования видны и тогда, когда групп нет
+  const errKeys = Object.keys(res.errors || {});
+  if (errKeys.length) {
+    const e = document.createElement("div");
+    e.className = "errlines";
+    e.textContent = "Ошибки хэширования: " + errKeys.length + " — " +
+      errKeys.slice(0, 50).map((p) => p + " (" + res.errors[p] + ")").join("; ") +
+      (errKeys.length > 50 ? "; …" : "");
+    box.appendChild(e);
+  }
+  // C1: недоступные каталоги обхода — их содержимое не проиндексировано
+  if ((res.inaccessible || []).length) {
+    const d = document.createElement("div");
+    d.className = "warnbox";
+    d.textContent = "Непрочитанные каталоги (содержимое не проиндексировано): " +
+      res.inaccessible.slice(0, 50).map((x) => x.path).join(", ") +
+      (res.inaccessible.length > 50 ? "; …" : "");
+    box.appendChild(d);
+  }
+  // C1: группы из неполно прочитанных поддеревьев — не подтверждённые дубликаты
+  const inc = res.incomplete_groups || [];
+  if (inc.length) {
+    const d = document.createElement("div");
+    d.className = "warnbox";
+    d.textContent = "Неподтверждённые группы (член в неполно прочитанном " +
+      "поддереве — состав дубликатов может быть неполным): " +
+      inc.map((g) => g.name).slice(0, 50).join(", ") +
+      (inc.length > 50 ? "; …" : "");
+    box.appendChild(d);
+  }
+
   for (const g of res.groups) {
     const div = document.createElement("div");
     div.className = "group";
     const head = document.createElement("div");
     head.className = "ghead";
     head.innerHTML = `<b>${esc(g.name)}</b> · ${fmtSize(g.size)} × ${g.count}` +
+                     (g.incomplete ? ` · <span class="hint" title="Член группы лежит в неполно прочитанном поддереве">не подтверждена: неполное поддерево</span>` : "") +
                      (g.date ? " · " + fmtDate(g.date) : "") +
                      (g.hash ? ` · <span class="hint" title="${esc(g.hash)}">хэш ${esc(g.hash.slice(0, 12))}…</span>` : "");
     div.appendChild(head);

@@ -27,6 +27,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import traceback
@@ -123,13 +124,14 @@ class Store:
                     "params TEXT, payload TEXT, created REAL)")
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, name TEXT, "
-                    "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL)")
+                    "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL, "
+                    "ctime_ns INTEGER, ino INTEGER, dev INTEGER)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS ix_files_name ON files (name, size)")
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS dirs (path TEXT PRIMARY KEY, name TEXT, "
                     "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                    "hash TEXT, hash_mb INTEGER, updated REAL)")
+                    "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS ix_dirs_name ON dirs (name, size)")
                 self._conn.execute(
@@ -145,11 +147,12 @@ class Store:
                 self._conn.execute("CREATE TABLE paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
                                    "params TEXT, payload TEXT, created REAL)")
                 self._conn.execute("CREATE TABLE files (path TEXT PRIMARY KEY, name TEXT, "
-                                   "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL)")
+                                   "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL, "
+                                   "ctime_ns INTEGER, ino INTEGER, dev INTEGER)")
                 self._conn.execute("CREATE INDEX ix_files_name ON files (name, size)")
                 self._conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
                                    "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                                   "hash TEXT, hash_mb INTEGER, updated REAL)")
+                                   "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER)")
                 self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
                 self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
         self._ensure_schema()
@@ -174,6 +177,24 @@ class Store:
             fcols = [r[1] for r in self._conn.execute("PRAGMA table_info(files)")]
             if "mtime_ns" not in fcols:
                 self._conn.execute("ALTER TABLE files ADD COLUMN mtime_ns INTEGER")
+                self._conn.commit()
+            # H2/M3: отпечаток состояния файла — ctime и идентичность
+            # (ino, dev). Старые строки: NULL → при первом обходе/хэшировании
+            # проставятся, хэши с неподтверждённым отпечатком пересчитаются.
+            if "ctime_ns" not in fcols:
+                self._conn.execute("ALTER TABLE files ADD COLUMN ctime_ns INTEGER")
+                self._conn.commit()
+            if "ino" not in fcols:
+                self._conn.execute("ALTER TABLE files ADD COLUMN ino INTEGER")
+                self._conn.commit()
+            if "dev" not in fcols:
+                self._conn.execute("ALTER TABLE files ADD COLUMN dev INTEGER")
+                self._conn.commit()
+            # C1: полнота чтения поддерева каталога (1 — полностью,
+            # 0 — есть непрочитанное; NULL — неизвестно, считается неполным)
+            dcols = [r[1] for r in self._conn.execute("PRAGMA table_info(dirs)")]
+            if "read_ok" not in dcols:
+                self._conn.execute("ALTER TABLE dirs ADD COLUMN read_ok INTEGER")
                 self._conn.commit()
             ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
             if ver < 1:  # M9: версия схемы (текущая — 2)
@@ -250,24 +271,38 @@ class Store:
 
     # ---- индекс проиндексированных файлов и каталогов ----
 
-    def upsert_file(self, path, name, size, mtime, mtime_ns, now):
+    def upsert_file(self, path, name, size, mtime, mtime_ns, now,
+                    ctime_ns=None, ino=None, dev=None):
         """True — существующая строка заменена (состояние изменилось): хэш
         строки обнуляется, хэши каталогов-предков нужно инвалидировать
-        (H6: время сравнивается с точностью до наносекунд). Новая вставка —
+        (H6: время сравнивается с точностью до наносекунд; H2: отпечаток
+        включает ctime/ino/dev — замена содержимого с сохранёнными датой,
+        размером и inode-переиспользованием видна). Новая вставка —
         False: meta родителя обновляет сам обход."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT size, mtime, mtime_ns FROM files WHERE path = ?",
-                (path,)).fetchone()
+                "SELECT size, mtime, mtime_ns, ctime_ns, ino, dev FROM files "
+                "WHERE path = ?", (path,)).fetchone()
             if row is not None and row[0] == size and row[1] == mtime \
-                    and row[2] == mtime_ns:
+                    and row[2] == mtime_ns and row[3] == ctime_ns \
+                    and row[4] == ino and row[5] == dev:
                 return False  # без изменений — хэш сохраняем
             self._conn.execute(
                 "INSERT OR REPLACE INTO files (path, name, size, mtime, "
-                "mtime_ns, updated) VALUES (?,?,?,?,?,?)",
-                (path, name, size, mtime, mtime_ns, now))
+                "mtime_ns, updated, ctime_ns, ino, dev) VALUES (?,?,?,?,?,?,?,?,?)",
+                (path, name, size, mtime, mtime_ns, now, ctime_ns, ino, dev))
             self._conn.commit()  # M1: каждая мутация долговечна сама по себе
             return row is not None
+
+    def fill_identity(self, path, ctime_ns, ino, dev):
+        """Дописать идентичность файла (H2) НЕ трогая хэш — для строк,
+        созданных до появления столбцов, когда хэш пересчитан по текущему
+        состоянию и его нужно закрепить отпечатком."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE files SET ctime_ns = ?, ino = ?, dev = ? WHERE path = ?",
+                (ctime_ns, ino, dev, path))
+            self._conn.commit()
 
     def delete_file(self, path):
         with self._lock:
@@ -284,10 +319,12 @@ class Store:
     def get_file(self, path):
         with self._lock:
             r = self._conn.execute(
-                "SELECT name, size, mtime, mtime_ns, hash, hash_mb FROM files "
-                "WHERE path = ?", (path,)).fetchone()
+                "SELECT name, size, mtime, mtime_ns, hash, hash_mb, "
+                "ctime_ns, ino, dev FROM files WHERE path = ?",
+                (path,)).fetchone()
             return {"name": r[0], "size": r[1], "mtime": r[2],
-                    "mtime_ns": r[3], "hash": r[4], "hash_mb": r[5]} if r else None
+                    "mtime_ns": r[3], "hash": r[4], "hash_mb": r[5],
+                    "ctime_ns": r[6], "ino": r[7], "dev": r[8]} if r else None
 
     def upsert_dir(self, path, name, mtime, meta, now):
         """True — строка каталога заменена (состав/время изменились):
@@ -411,11 +448,20 @@ class Store:
     def get_dir(self, path):
         with self._lock:
             r = self._conn.execute(
-                "SELECT name, size, count, mtime, meta, hash, hash_mb FROM dirs "
-                "WHERE path = ?", (path,)).fetchone()
+                "SELECT name, size, count, mtime, meta, hash, hash_mb, read_ok "
+                "FROM dirs WHERE path = ?", (path,)).fetchone()
             return {"name": r[0], "size": r[1], "count": r[2], "mtime": r[3],
                     "meta": json.loads(r[4]) if r[4] else [],
-                    "hash": r[5], "hash_mb": r[6]} if r else None
+                    "hash": r[5], "hash_mb": r[6], "read_ok": r[7]} if r else None
+
+    def set_dir_read_ok(self, path, ok):
+        """C1: полнота чтения поддерева (1 — полностью, 0 — есть
+        непрочитанное). Обход выставляет при post-order: предок получает 0,
+        если хоть один потомок не прочитан."""
+        with self._lock:
+            self._conn.execute("UPDATE dirs SET read_ok = ? WHERE path = ?",
+                               (ok, path))
+            self._conn.commit()
 
     def drop_path(self, path):
         """Удалить запись и всё содержимое (рекурсивно) из индекса."""
@@ -648,7 +694,9 @@ def walk_index(sources, excludes, st, cancel, local=False):
                 elif ent.is_file(follow_symlinks=False):
                     info = ent.stat(follow_symlinks=False)
                     own_files.append((ent.path, ent.name, info.st_size,
-                                      int(info.st_mtime), info.st_mtime_ns))
+                                      int(info.st_mtime), info.st_mtime_ns,
+                                      info.st_ctime_ns, info.st_ino,
+                                      info.st_dev))
                     meta.append([ent.name, "f", info.st_size, int(info.st_mtime)])
                     st["files_seen"] += 1
             except OSError:
@@ -669,14 +717,18 @@ def walk_index(sources, excludes, st, cancel, local=False):
                                        json.dumps(meta, ensure_ascii=False), now)
             if changed:
                 STORE.invalidate_ancestors(d)
-        for pth, name, size, mtime, mtime_ns in own_files:
-            if STORE.upsert_file(pth, name, size, mtime, mtime_ns, now):
+        for pth, name, size, mtime, mtime_ns, ctime_ns, ino, dev in own_files:
+            if STORE.upsert_file(pth, name, size, mtime, mtime_ns, now,
+                                 ctime_ns, ino, dev):
                 STORE.invalidate_ancestors(pth)
         if read_ok:
             STORE.sweep_dir(d, [f[0] for f in own_files], set(kids))
     for d in postorder:  # дети раньше родителей (postorder уже правильный)
         if not dread[d]:
-            continue  # H4: недоступный каталог — запись и агрегаты не трогаем
+            # H4: запись и агрегаты недоступного каталога не трогаем;
+            # C1: помечаем поддерево неполным (предки унаследуют отметку)
+            STORE.set_dir_read_ok(d, 0)
+            continue
         s, c = own[d]
         for k in children[d]:
             kd = STORE.get_dir(k)
@@ -713,6 +765,15 @@ def walk_index(sources, excludes, st, cancel, local=False):
         STORE.set_dir_nsig(d, hashlib.sha256(
             "\n".join(nls).encode("utf-8")).hexdigest())
         nlines[d] = nls
+        # C1: полнота поддерева — 0, если любой непосредственный потомок
+        # не прочитан полностью (дети уже обработаны: postorder)
+        ok = 1
+        for k in children[d]:
+            kr = STORE.q("SELECT read_ok FROM dirs WHERE path = ?", (k,))
+            if not kr or kr[0][0] != 1:
+                ok = 0
+                break
+        STORE.set_dir_read_ok(d, ok)
     if not local:
         STORE.set_meta("indexed_sources", sorted(sources))
         STORE.set_meta("last_walk", now)
@@ -830,23 +891,72 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     return out
 
 
+def _fp_of_stat(info):
+    """H2: отпечаток состояния файла — размер, время (с наносекундами),
+    ctime и идентичность (ino, dev). Замена содержимого с сохранёнными
+    датой и размером видна по ctime; перезапись новым inode — по ino."""
+    return (info.st_size, int(info.st_mtime), info.st_mtime_ns,
+            info.st_ctime_ns, info.st_ino, info.st_dev)
+
+
+def _row_fp(row):
+    return (row["size"], row["mtime"], row["mtime_ns"], row["ctime_ns"],
+            row["ino"], row["dev"])
+
+
+def _stat_error(path, e):
+    """M5: классификация OSError stat/чтения — исчезновение, отказ доступа
+    и прочие сбои ввода-вывода дают разные сообщения для списка ошибок."""
+    if e.errno == errno.ENOENT:
+        return OSError("файл исчез: " + path)
+    if e.errno in (errno.EACCES, errno.EPERM):
+        return OSError("нет доступа к файлу: " + path)
+    return OSError("ошибка ввода-вывода файла (%s): %s" % (e.errno, path))
+
+
 def ensure_file_hash(path, mb, st, cancel):
     """Хэш первых mb МБ из индекса; пересчёт только если хэш отсутствует
     или посчитан при другом N (сравнивать хэши с разным N нельзя).
+    H1/H2: кэшированный хэш доверяется только если отпечаток файла
+    (размер, mtime/ms, ctime, ino, dev) совпадает с записью индекса;
+    при расхождении запись обновляется, а кандидат помечается устаревшим
+    (ошибкой — нужен повторный поиск: он был сформирован из старого
+    состояния). Устаревшая запись без идентичности (старая БД) —
+    отпечаток дописывается, хэш пересчитывается.
     H6: stat до чтения и после — файл изменился в процессе хэширования,
     хэш не записывается (он соответствовал бы смешанному состоянию)."""
     row = STORE.get_file(path)
     if row is None:
         raise OSError("файл отсутствует в индексе: " + path)
+    try:
+        before = os.stat(path, follow_symlinks=False)
+    except OSError as e:
+        raise _stat_error(path, e)
+    known = (row["ctime_ns"] is not None and row["ino"] is not None
+             and row["dev"] is not None)
     if row["hash"] and row["hash_mb"] == mb:
-        return row["hash"]
+        if known and _row_fp(row) == _fp_of_stat(before):
+            return row["hash"]
+        if known:
+            # H1: запись индекса устарела — обновить (хэш обнуляется),
+            # предков инвалидировать и потребовать повторный поиск
+            fp = _fp_of_stat(before)
+            if STORE.upsert_file(path, row["name"], fp[0], fp[1], fp[2],
+                                 time.time(), fp[3], fp[4], fp[5]):
+                STORE.invalidate_ancestors(path)
+            raise OSError("файл изменился с момента индексации "
+                          "(запись обновлена): " + path)
+        STORE.fill_identity(path, before.st_ctime_ns, before.st_ino,
+                            before.st_dev)
     st["files_seen"] += 1
     st["message"] = path
-    before = os.stat(path, follow_symlinks=False)
     h = fast_file_hash(path, mb * ONE_MB)
     after = os.stat(path, follow_symlinks=False)
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise OSError("файл изменён во время хэширования: " + path)
+    if not known:
+        STORE.fill_identity(path, before.st_ctime_ns, before.st_ino,
+                            before.st_dev)
     STORE.set_file_hash(path, h, mb, time.time())
     return h
 
@@ -912,10 +1022,17 @@ def _dir_state_stamp(path):
 
 
 def _ckpt_stamp(kind, path):
-    """Состояние пути на момент хэширования — для чекпоинта (H1)."""
+    """Состояние пути на момент хэширования — для чекпоинта (H1).
+    Файл: полный отпечаток (размер, mtime_ns, ctime_ns, ino, dev) — H2:
+    замена содержимого с сохранёнными датой и размером меняет ctime,
+    чекпоинт старой формы ([size, mtime_ns]) при этом тоже отбрасывается,
+    пока отпечаток не сойдётся."""
     if kind == "file":
         row = STORE.get_file(path)
-        return None if row is None else [row["size"], row["mtime_ns"]]
+        if row is None:
+            return None
+        return [row["size"], row["mtime_ns"], row["ctime_ns"],
+                row["ino"], row["dev"]]
     return _dir_state_stamp(path)
 
 
@@ -929,15 +1046,25 @@ def _clean_ckpt_done(raw, kind):
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
-        if not isinstance(k, str) or not isinstance(v, list) or len(v) != 2:
+        if not isinstance(k, str) or not isinstance(v, list) \
+                or len(v) not in (2, 5):
             continue
-        h, stamp = v
+        h, stamp = v[0], v[1]
         if not isinstance(h, str):
             continue
         if kind == "file":
-            row = STORE.get_file(k)
-            if row is None or [row["size"], row["mtime_ns"]] != stamp:
+            if not isinstance(stamp, list):
                 continue
+            row = STORE.get_file(k)
+            if row is None:
+                continue
+            full = [row["size"], row["mtime_ns"], row["ctime_ns"],
+                    row["ino"], row["dev"]]
+            if len(stamp) == 5:
+                if stamp != full:
+                    continue
+            elif [row["size"], row["mtime_ns"]] != stamp:
+                continue  # штамп старого формата: размер+mtime_ns
         elif _dir_state_stamp(k) != stamp:
             continue
         out[k] = v
@@ -949,7 +1076,9 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
     Чекпоунт ключуется по пути файла и хранит состояние пути на момент
     хэширования (H1): при продолжении записи, чьё состояние в индексе
     изменилось, отбрасываются и хэшируются заново.
-    Возвращает [(gkey, hash, bucket, gerr)]."""
+    Возвращает ([(gkey, hash, bucket, gerr)], errors): errors — полный
+    список ошибок хэширования «путь → сообщение», независимый от корзин
+    (H7: ошибки видны и когда подтверждённых групп нет)."""
     st["phase"] = "hash"
     st["total"] = sum(len(ms) for _gk, ms in cands)
     all_paths = {m[0] for _gk, ms in cands for m in ms}
@@ -995,11 +1124,13 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
             # их на все корзины — лишний объём и ложная привязка)
             out.append((gkey, h, bucket, gerr if first else []))
             first = False
-    return out
+    return out, errors
 
 
-def build_result(kind, cands, hashed, hash_mb, inaccessible, indexed):
-    """Сборка результата вкладки из кандидатов (hashed=None — быстрый режим)."""
+def build_result(kind, cands, hashed, hash_mb, inaccessible, indexed, errors=None):
+    """Сборка результата вкладки из кандидатов (hashed=None — быстрый режим).
+    errors — полный список ошибок хэширования «путь → сообщение»,
+    независимый от групп (H7: виден и при пустом списке групп)."""
     use_date = any(gk[2] is not None for gk, _ms in cands)
     groups = []
     if hashed is None:
@@ -1044,7 +1175,62 @@ def build_result(kind, cands, hashed, hash_mb, inaccessible, indexed):
         res["prefix_mb"] = hash_mb
     res["inaccessible"] = inaccessible
     res["indexed"] = indexed
+    res["errors"] = errors or {}
+    res["incomplete_groups"] = []  # заполняет _mark_incomplete (C1)
     return res
+
+
+def _member_incomplete(path, sources):
+    """C1: член находится в неполно прочитанном поддереве? Предок-каталог
+    без записи или с read_ok != 1 (NULL = неизвестно) делает подтверждение
+    невозможным — в поддереве могут быть ещё члены. Подъём останавливается
+    на корне источника: каталоги выше него вне области индексации."""
+    d = os.path.dirname(path.rstrip("/")) or "/"
+    seen = set()
+    while d and d not in seen:
+        seen.add(d)
+        row = STORE.get_dir(d)
+        if d in sources:
+            # корень источника: выше — вне области индексации
+            return row is None or row["read_ok"] != 1
+        if row is None or row["read_ok"] != 1:
+            return True
+        if d == "/":
+            return False
+        nxt = os.path.dirname(d.rstrip("/")) or "/"
+        if nxt == d:
+            return False
+        d = nxt
+    return True
+
+
+def _mark_incomplete(kind, res, hash_mode):
+    """C1: группа с членом из неполно прочитанного поддерева не считается
+    подтверждённым дубликатом. В хэш-режиме такие группы переносятся в
+    incomplete_groups (не учитываются в итогах); в быстром режиме —
+    помечаются меткой incomplete (кандидаты, не подтверждение)."""
+    sources = set(STORE.list("sources"))
+    keep = []
+    inc = []
+    for g in res.get("groups", []):
+        if kind == "file":
+            paths = [f["path"] for f in (g.get("all_files") or g["files"])]
+        else:
+            paths = [m["path"] for m in g.get("members", [])]
+        bad = any(_member_incomplete(p, sources) for p in paths)
+        g["incomplete"] = bad
+        if bad and hash_mode:
+            inc.append(g)
+        else:
+            keep.append(g)
+    res["groups"] = keep
+    res["group_count"] = len(keep)
+    if kind == "file":
+        res["files_total"] = sum(g["count"] for g in keep)
+        res["wasted_bytes"] = sum(g["size"] * (g["count"] - 1) for g in keep)
+    else:
+        res["dirs_total"] = sum(g["count"] for g in keep)
+    res["incomplete_groups"] = inc
 
 
 def _dir_post_containment(hashed):
@@ -1092,13 +1278,17 @@ def scan_task(t):
         cands = query_dir_groups(min_bytes, use_date, excludes, hash_mode=use_hash,
                                  ignore_names=ignore_names)
     if use_hash:
-        hashed = hash_groups(kind, cands, hash_mb, t, t["cancel"],
-                             resume=t.get("resume"),
-                             excluded=make_excluder(excludes))
+        hashed, errors = hash_groups(kind, cands, hash_mb, t, t["cancel"],
+                                     resume=t.get("resume"),
+                                     excluded=make_excluder(excludes))
         if kind == "dir":
             hashed = _dir_post_containment(hashed)
-        return build_result(kind, cands, hashed, hash_mb, inaccessible, indexed)
-    return build_result(kind, cands, None, hash_mb, inaccessible, indexed)
+        res = build_result(kind, cands, hashed, hash_mb, inaccessible, indexed,
+                           errors=errors)
+    else:
+        res = build_result(kind, cands, None, hash_mb, inaccessible, indexed)
+    _mark_incomplete(kind, res, use_hash)
+    return res
 
 
 def _subtree_sig_disk(path, excluded):
@@ -1136,10 +1326,11 @@ def _subtree_sig_disk(path, excluded):
                     cmt = int(os.stat(ent.path).st_mtime)
                 except OSError:
                     cmt = 0
-                out.append((rel, "d", 0, cmt))
+                out.append((rel, "d", 0, cmt, 0))
             elif ent.is_file(follow_symlinks=False):
                 info = ent.stat(follow_symlinks=False)
-                out.append((rel, "f", info.st_size, info.st_mtime_ns))
+                out.append((rel, "f", info.st_size, info.st_mtime_ns,
+                            info.st_ctime_ns))
         except OSError:
             continue
     out.sort()
@@ -1156,22 +1347,51 @@ def _subtree_sig_index(path):
     for (pth, mtime) in STORE.q(
             "SELECT path, mtime FROM dirs WHERE path != ? AND "
             "substr(path, 1, length(?)+1) = ? || '/'", (path, path, path)):
-        out.append((pth[len(base) + 1:], "d", 0, mtime))
-    for (pth, size, mtime_ns) in STORE.q(
-            "SELECT path, size, mtime_ns FROM files WHERE "
+        out.append((pth[len(base) + 1:], "d", 0, mtime, 0))
+    for (pth, size, mtime_ns, ctime_ns) in STORE.q(
+            "SELECT path, size, mtime_ns, ctime_ns FROM files WHERE "
             "substr(path, 1, length(?)+1) = ? || '/'", (path, path)):
-        out.append((pth[len(base) + 1:], "f", size, mtime_ns or 0))
+        out.append((pth[len(base) + 1:], "f", size, mtime_ns or 0,
+                    ctime_ns or 0))
     out.sort()
     return out
 
 
-def verify_index(tab, groups, mb):
-    """Точечная сверка найденных групп с диском: статусы ok/changed/deleted/new
-    и обновление индекса по изменившимся записям (хэш — при текущем N).
+def _current_hash(p, tab, mb, st, cancel, excluded):
+    """Текущий подтверждённый хэш N МБ (None — недостоим: нет записи или
+    чтение не удалось). При отсутствии хэша или хэше при другом N —
+    принудительный пересчёт: хэши с разным N сравнивать нельзя (C2)."""
+    row = STORE.get_file(p) if tab == "file" else STORE.get_dir(p)
+    if row is None:
+        return None
+    if row["hash"] and row["hash_mb"] == mb:
+        return row["hash"]
+    try:
+        if tab == "file":
+            return ensure_file_hash(p, mb, st, cancel)
+        return ensure_dir_hash(p, mb, st, cancel, excluded)
+    except OSError:
+        return None
+
+
+def verify_index(tab, groups, mb, use_date=False):
+    """Точечная сверка найденных групп с диском и переоценка членства (C2):
+    после обновления статусов каждый член получает текущий хэш при N МБ
+    (пересчёт принудителен — хэши при разном N и устаревшие хэши
+    недопустимы) и переукладывается в корзины по хэшу. Вердикт группы:
+    still_duplicate — true (≥2 членов с одинаковым хэшем), false (≥2
+    члена, хэши попарно различны), null (<2 подтверждённых — неизвестно);
+    left — члены, вышедшие из группы (для true — не попавшие в выигравшую
+    корзину; для false — все; для null — неподтверждённые).
+    Статусы членов (M5): ok / changed / new / deleted (ENOENT — запись
+    удаляется), inaccessible (EACCES/EPERM — запись НЕ удаляется: файл
+    существует, починит следующий полный обход), error (прочие сбои
+    ввода-вывода), changed_type (файл стал каталогом/симлинком и наоборот
+    — запись удаляется).
     Каталоги сверяются рекурсивно по всему поддереву (H2): changed/ok
-    определяется сравнением сигнатур всех вложенных элементов (у файлов —
-    размер и mtime_ns, у каталогов — время); в ok-ветке кэшу хэша доверяем,
-    потому что совпадение сигнатур гарантирует его актуальность.
+    определяется сравнением сигнатур всех вложенных элементов; в ok-ветке
+    кэшу хэша доверяем, потому что совпадение сигнатур гарантирует его
+    актуальность. use_date: член с иной датой изменения выходит из группы.
     Точечная правка файла синхронизирует родителя локальным обходом и
     цепочку агрегатов предков (M10); хэши предков инвалидируются обходом
     и заменой строки файла (C3, H6). Локальный обход не трогает глобальные
@@ -1191,73 +1411,145 @@ def verify_index(tab, groups, mb):
             STORE.refresh_agg_chain(parent)
 
     for g in groups:
+        ohash = g.get("hash")
+        gdate = g.get("date")
         statuses = []
+        confirm = {}  # path → подтверждённый хэш при mb
         for p in g.get("paths", []):
+            entry = {"path": p}
             if tab == "file":
                 row = STORE.get_file(p)
                 try:
                     info = os.stat(p, follow_symlinks=False)
-                except OSError:
+                except OSError as e:
+                    if e.errno == errno.ENOENT:
+                        STORE.delete_file(p)
+                        sync_parent(p)
+                        entry["status"] = "deleted"
+                    elif e.errno in (errno.EACCES, errno.EPERM):
+                        # M5: файл существует, но не читается — запись не
+                        # удаляем (иначе следующий обход потерял бы члена)
+                        entry["status"] = "inaccessible"
+                    else:
+                        entry["status"] = "error"
+                        entry["error"] = str(_stat_error(p, e))
+                    statuses.append(entry)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    # был файлом — стал каталогом/симлинком/устройством
                     STORE.delete_file(p)
                     sync_parent(p)
-                    statuses.append({"path": p, "status": "deleted"})
-                    continue
-                if row is None:
-                    STORE.upsert_file(p, os.path.basename(p), info.st_size,
-                                      int(info.st_mtime), info.st_mtime_ns, now)
-                    sync_parent(p)
-                    entry = {"path": p, "status": "new"}
-                    try:
-                        ensure_file_hash(p, mb, st, cancel)
-                    except OSError as e:
-                        entry["error"] = str(e)
+                    entry["status"] = "changed_type"
                     statuses.append(entry)
                     continue
-                if (row["size"] != info.st_size
-                        or row["mtime"] != int(info.st_mtime)
-                        or (row["mtime_ns"] or 0) != info.st_mtime_ns):
-                    if STORE.upsert_file(p, row["name"], info.st_size,
-                                         int(info.st_mtime), info.st_mtime_ns, now):
+                fp = _fp_of_stat(info)
+                if row is None:
+                    STORE.upsert_file(p, os.path.basename(p), fp[0], fp[1],
+                                      fp[2], now, fp[3], fp[4], fp[5])
+                    sync_parent(p)
+                    entry["status"] = "new"
+                elif _row_fp(row) != fp:
+                    if STORE.upsert_file(p, row["name"], fp[0], fp[1], fp[2],
+                                         now, fp[3], fp[4], fp[5]):
                         STORE.invalidate_ancestors(p)
                     sync_parent(p)
-                    entry = {"path": p, "status": "changed"}
+                    entry["status"] = "changed"
+                else:
+                    entry["status"] = "ok"
+                if entry["status"] == "ok":
+                    h = _current_hash(p, tab, mb, st, cancel, excluded)
+                    if h:
+                        entry["hash"] = h
+                        confirm[p] = h
+                    else:
+                        entry["error"] = "хэш недоступен"
+                else:
                     try:
-                        ensure_file_hash(p, mb, st, cancel)
+                        h = ensure_file_hash(p, mb, st, cancel)
+                        entry["hash"] = h
                         entry["rehashed"] = True
+                        confirm[p] = h
                     except OSError as e:
                         entry["error"] = str(e)
-                    statuses.append(entry)
-                else:
-                    statuses.append({"path": p, "status": "ok"})
+                statuses.append(entry)
             else:
                 d = STORE.get_dir(p)
+                if os.path.lexists(p) and not os.path.isdir(p):
+                    # был каталогом — стал файлом/симлинком
+                    STORE.drop_path(p)
+                    sync_parent(p)
+                    entry["status"] = "changed_type"
+                    statuses.append(entry)
+                    continue
                 disk_sig, serr = _subtree_sig_disk(p, excluded)
                 if serr == "gone":
                     if d:
                         STORE.drop_path(p)
-                    parent = os.path.dirname(p)
-                    if parent and parent != "/" and STORE.get_dir(parent):
-                        walk_index([parent], [], st, cancel, local=True)
-                        STORE.refresh_agg_chain(parent)
-                    statuses.append({"path": p, "status": "deleted"})
+                    sync_parent(p)
+                    entry["status"] = "deleted"
+                    statuses.append(entry)
+                    continue
+                if serr == "unreadable":
+                    # M5: поддерево существует, но не читается — запись не
+                    # удаляем и не трогаем (полный обход починит позже)
+                    entry["status"] = "inaccessible"
+                    statuses.append(entry)
                     continue
                 idx_sig = _subtree_sig_index(p)
-                if d is None or serr == "unreadable" or idx_sig != disk_sig:
+                if d is None or idx_sig != disk_sig:
                     # новый или изменившийся — переобход поддерева и хэш
                     walk_index([p], [], st, cancel, local=True)
                     STORE.refresh_agg_chain(p)
-                    entry = {"path": p,
-                             "status": "new" if d is None else "changed"}
+                    entry["status"] = "new" if d is None else "changed"
                     try:
-                        ensure_dir_hash(p, mb, st, cancel, excluded)
+                        h = ensure_dir_hash(p, mb, st, cancel, excluded)
+                        entry["hash"] = h
                         entry["rehashed"] = True
+                        confirm[p] = h
                     except OSError as e:
                         entry["error"] = str(e)
                     statuses.append(entry)
                     continue
-                statuses.append({"path": p, "status": "ok"})
-        out.append({"name": g.get("name"), "statuses": statuses})
-    return {"tab": tab, "groups": out, "checked_at": now}
+                entry["status"] = "ok"
+                h = _current_hash(p, tab, mb, st, cancel, excluded)
+                if h:
+                    entry["hash"] = h
+                    confirm[p] = h
+                else:
+                    entry["error"] = "хэш недоступен"
+                statuses.append(entry)
+        # use_date: член с иной датой изменения вышел из группы (C2)
+        if use_date and gdate is not None:
+            for p in list(confirm):
+                try:
+                    if int(os.stat(p).st_mtime) != gdate:
+                        del confirm[p]
+                except OSError:
+                    del confirm[p]
+        buckets = {}
+        for p, h in confirm.items():
+            buckets.setdefault(h, []).append(p)
+        # при равенстве корзин приоритет — корзине исходного хэша
+        ordered = sorted(buckets.items(),
+                         key=lambda kv: (-len(kv[1]), kv[0] != ohash))
+        win = ordered[0][1] if ordered else []
+        if len(win) >= 2:
+            still = True
+        elif len(confirm) >= 2:
+            still = False
+        else:
+            still = None
+        paths = g.get("paths", [])
+        if still is True:
+            left = [p for p in paths if p not in win]
+        elif still is False:
+            left = list(paths)
+        else:
+            left = [p for p in paths if p not in confirm]
+        out.append({"name": g.get("name"), "statuses": statuses,
+                    "still_duplicate": still, "left": left})
+    return {"tab": tab, "groups": out, "checked_at": now,
+            "hash_mb": mb, "use_date": bool(use_date)}
 
 # задачи (фоновые потоки)
 # ---------------------------------------------------------------------------
@@ -1271,6 +1563,10 @@ _task_seq = 0
 LAST_RESULTS = {"file": {"scan": None, "verify": None, "params": None},
                 "dir":  {"scan": None, "verify": None, "params": None}}
 _LAST_LOCK = threading.Lock()
+
+# L1: дефолты общих настроек (используются и при выдаче /api/state,
+# и сервером при отсутствии сохранённых значений)
+DEFAULT_SHARED = {"use_date": True, "use_hash": False, "hash_mb": 1}
 
 
 def create_task(kind, verify_of=None):
@@ -1681,12 +1977,21 @@ class Handler(BaseHTTPRequestHandler):
                 drafts[tab] = {"kind": rec["kind"], "params": rec["params"],
                                "created": rec["created"], "done": done_n}
         stats = STORE.index_stats()
-        # M2: глобальные настройки — один ключ "shared"; min_size_mb — по вкладкам
-        shared = STORE.get_setting("shared")
-        if not isinstance(shared, dict):
+        # M2: глобальные настройки — один ключ "shared"; min_size_mb — по вкладкам.
+        # L1: серверная выдача дополняет сохранённые значения дефолтами —
+        # клиент и экспорт видят одинаковые настройки даже на чистой БД
+        shared = dict(DEFAULT_SHARED)
+        stored = STORE.get_setting("shared")
+        if not isinstance(stored, dict):
             old = STORE.get_setting("file")  # БД до перехода: берём из "file"
             old = old if isinstance(old, dict) else {}
-            shared = {k: old.get(k) for k in ("use_date", "use_hash", "hash_mb")}
+            for k in DEFAULT_SHARED:
+                if old.get(k) is not None:
+                    shared[k] = old[k]
+        else:
+            for k in DEFAULT_SHARED:
+                if stored.get(k) is not None:
+                    shared[k] = stored[k]
         settings = {"shared": shared}
         for k in ("file", "dir"):
             s = STORE.get_setting(k)
@@ -1724,7 +2029,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
         if mb < 1:  # M7: невалидный hash_mb — ошибка, а не молчаливая подмена
             return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
-        return self._json(200, verify_index(tab, groups, mb))
+        # C2: use_date от клиента — переоценка членства учитывает дату группы
+        use_date = bool(body.get("use_date"))
+        rep = verify_index(tab, groups, mb, use_date=use_date)
+        with _LAST_LOCK:
+            LAST_RESULTS[tab]["verify"] = rep  # для экспорта (M7)
+        return self._json(200, rep)
 
     def _browse(self, raw):
         try:

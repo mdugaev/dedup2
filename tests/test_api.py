@@ -1747,5 +1747,199 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(row[0], (None, None, None))
 
 
+    # ---- батч 1: регрессии аудита 1da054e ----
+
+    def test_c1_incomplete_subdir_not_confirmed(self):
+        # C1: поддерево не прочитано (нет доступа) — группы дубликатов в
+        # источнике не подтверждаются; после починки подтверждается
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root игнорирует chmod 000")
+        c1 = os.path.join(FIX, "c1sub")
+        try:
+            ident = b"C" * TWO_MB
+            for d in ("a", "b", "c"):
+                mk(os.path.join(c1, d, "report.pdf"), ident)
+            os.chmod(os.path.join(c1, "c"), 0o000)
+            self.add_source(c1)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 0, res["groups"])
+            self.assertEqual(res["files_total"], 0)
+            self.assertEqual(res["wasted_bytes"], 0)
+            self.assertEqual(len(res["incomplete_groups"]), 1,
+                             res["incomplete_groups"])
+            self.assertEqual(res["incomplete_groups"][0]["name"], "report.pdf")
+            self.assertEqual(res["incomplete_groups"][0]["count"], 2)
+            self.assertEqual([i["path"] for i in res["inaccessible"]],
+                             [os.path.join(c1, "c")])
+            # read_ok: источник неполон, читаемые дети — полны
+            self.assertEqual(server.STORE.get_dir(c1)["read_ok"], 0)
+            self.assertEqual(server.STORE.get_dir(os.path.join(c1, "a"))["read_ok"], 1)
+            os.chmod(os.path.join(c1, "c"), 0o755)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1, "walk": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 1, res["incomplete_groups"])
+            self.assertEqual(res["incomplete_groups"], [])
+            self.assertEqual(res["groups"][0]["count"], 3)
+            self.assertEqual(res["files_total"], 3)
+            self.assertEqual(res["wasted_bytes"], 2 * TWO_MB)
+        finally:
+            shutil.rmtree(c1)
+
+    def test_h1_h2_stale_member_excluded(self):
+        # H1/H2: замена содержимого с сохранёнными размером и mtime (видна
+        # по ctime) — устаревший хэш не принимается: член уходит в ошибки,
+        # группа сжимается; повторный поиск без обхода не «доверяет» кэшу
+        h = os.path.join(FIX, "h12")
+        try:
+            p1 = os.path.join(h, "a1", "f.bin")
+            p2 = os.path.join(h, "a2", "f.bin")
+            p3 = os.path.join(h, "a3", "f.bin")
+            ident = b"S" * TWO_MB
+            for p in (p1, p2, p3):
+                mk(p, ident)
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1)
+            # та же размерность и дата — иначе содержимое
+            with open(p2, "wb") as f:
+                f.write(b"X" * TWO_MB)
+            os.utime(p2, (T, T))
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertIn(p2, res["errors"])
+            self.assertIn("изменился", res["errors"][p2])
+            self.assertEqual(res["group_count"], 1)
+            self.assertEqual(res["groups"][0]["count"], 2)
+            paths = [f["path"] for f in res["groups"][0]["files"]]
+            self.assertNotIn(p2, paths)
+        finally:
+            shutil.rmtree(h)
+
+    def test_h7_errors_visible_without_groups(self):
+        # H7: все члены недоступны — групп нет, но ошибки хэширования видны
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root игнорирует chmod 000")
+        h7 = os.path.join(FIX, "h7")
+        try:
+            p1 = os.path.join(h7, "a", "f.bin")
+            p2 = os.path.join(h7, "b", "f.bin")
+            for p in (p1, p2):
+                mk(p, b"R" * TWO_MB)
+            self.add_source(h7)
+            for p in (p1, p2):
+                os.chmod(p, 0o000)
+            try:
+                task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                            "use_date": False, "use_hash": True,
+                                            "hash_mb": 1})
+            finally:
+                for p in (p1, p2):
+                    os.chmod(p, 0o644)
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 0, res["groups"])
+            self.assertEqual(res["incomplete_groups"], [])
+            self.assertEqual(len(res["errors"]), 2, res["errors"])
+        finally:
+            shutil.rmtree(h7)
+
+    def test_c2_verify_reevaluates_group(self):
+        # C2: сверка переоценивает членство — член с иным хэшем выходит из
+        # группы, оставшаяся пара подтверждается (вердикт true, left=[член])
+        h = os.path.join(FIX, "c2v")
+        try:
+            p1 = os.path.join(h, "a", "f.bin")
+            p2 = os.path.join(h, "b", "f.bin")
+            p3 = os.path.join(h, "c", "f.bin")
+            for p in (p1, p2, p3):
+                mk(p, b"D" * TWO_MB)
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            g = task["result"]["groups"][0]
+            mk(p2, b"E" * TWO_MB, T)  # та же дата и размер — иначе хэш
+            groups = [{"name": g["name"], "size": g["size"], "date": g["date"],
+                       "hash": g["hash"], "paths": [p1, p2, p3]}]
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "file", "groups": groups,
+                                  "hash_mb": 1, "use_date": False})
+            self.assertEqual(code, 200, rep)
+            out = rep["groups"][0]
+            st = {s["path"]: s for s in out["statuses"]}
+            self.assertEqual(st[p1]["status"], "ok")
+            self.assertEqual(st[p3]["status"], "ok")
+            self.assertEqual(st[p2]["status"], "changed")
+            self.assertTrue(st[p2].get("rehashed"))
+            self.assertNotEqual(st[p2].get("hash"), g["hash"])
+            self.assertTrue(out["still_duplicate"])
+            self.assertEqual(out["left"], [p2])
+        finally:
+            shutil.rmtree(h)
+
+    def test_m5_verify_errno_statuses(self):
+        # M5: сверка различает исчезновение / отказ доступа / смену типа;
+        # запись недоступного члена не удаляется
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root игнорирует chmod 000")
+        h = os.path.join(FIX, "m5v")
+        try:
+            pa = os.path.join(h, "a", "f.bin")
+            pb = os.path.join(h, "b", "f.bin")
+            pc = os.path.join(h, "c", "f.bin")
+            pd = os.path.join(h, "d", "f.bin")
+            for p in (pa, pb, pc, pd):
+                mk(p, b"M" * 1024)
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            os.remove(pa)
+            # недоступность создаём на родительском каталоге: chmod самого
+            # файла изменил бы ctime, и статус был бы «changed» (M5)
+            os.chmod(os.path.join(h, "b"), 0o000)
+            os.remove(pc)
+            os.mkdir(pc)  # файл стал каталогом
+            try:
+                groups = [{"name": "f.bin", "paths": [pa, pb, pc, pd]}]
+                code, rep = self.req("POST", "/api/index/verify",
+                                     {"tab": "file", "groups": groups,
+                                      "hash_mb": 1})
+                self.assertEqual(code, 200, rep)
+                st = {s["path"]: s for s in rep["groups"][0]["statuses"]}
+                self.assertEqual(st[pa]["status"], "deleted")
+                self.assertEqual(st[pb]["status"], "inaccessible")
+                self.assertEqual(st[pc]["status"], "changed_type")
+                self.assertEqual(st[pd]["status"], "ok")
+                self.assertIsNone(server.STORE.get_file(pa))
+                self.assertIsNotNone(server.STORE.get_file(pb))  # запись сохранена
+                self.assertIsNone(server.STORE.get_file(pc))
+            finally:
+                os.chmod(os.path.join(h, "b"), 0o755)
+        finally:
+            shutil.rmtree(h)
+
+    def test_l1_state_defaults(self):
+        # L1: /api/state на чистой БД отдаёт серверные дефолты настроек
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(st["settings"]["shared"],
+                         {"use_date": True, "use_hash": False, "hash_mb": 1})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
