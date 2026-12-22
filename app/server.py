@@ -648,6 +648,8 @@ def walk_index(sources, excludes, st, cancel, local=False):
     if not local:
         STORE.set_meta("indexed_sources", sorted(sources))
         STORE.set_meta("last_walk", now)
+        # обход завершён целиком — индекс снова полон
+        STORE.set_meta("walk_incomplete", 0)
     return inaccessible
 
 
@@ -1224,8 +1226,14 @@ def _worker(fn, task):
                           {"ckpt": p.ckpt})
         task["state"] = "paused"
     except Cancelled:
+        if task["phase"] == "walk":
+            # прерванный обход оставляет индекс неполным — следующий скан
+            # обходит заново (см. _scan_start), а UI показывает пометку
+            STORE.set_meta("walk_incomplete", 1)
         task["state"] = "cancelled"
     except Exception as e:
+        if task["phase"] == "walk":
+            STORE.set_meta("walk_incomplete", 1)
         task["state"] = "error"
         task["error"] = "%s: %s" % (type(e).__name__, e)
         log("ошибка задачи %s:\n%s" % (task["id"], traceback.format_exc()))
@@ -1596,7 +1604,8 @@ class Handler(BaseHTTPRequestHandler):
                 "settings": settings,
                 "tasks": tasks, "drafts": drafts,
                 "index": {"files": stats["files"], "dirs": stats["dirs"],
-                          "last_walk": STORE.get_meta("last_walk")}}
+                          "last_walk": STORE.get_meta("last_walk"),
+                          "walk_incomplete": bool(STORE.get_meta("walk_incomplete"))}}
 
     def _index_verify(self):
         if _any_running():
@@ -1743,15 +1752,17 @@ class Handler(BaseHTTPRequestHandler):
                   "use_hash": use_hash, "hash_mb": hash_mb}
         # «Обновить индекс» принудительно проходит обход; иначе обход только
         # при пустом индексе, когда список источников изменился (иначе
-        # новый источник остался бы без индексации) или список исключений
-        # изменился (иначе dsig/агрегаты устарели — ревью M5)
+        # новый источник остался бы без индексации), список исключений
+        # изменился (иначе dsig/агрегаты устарели — ревью M5) или предыдущий
+        # обход был прерван (индекс помечен неполным — достраиваем)
         stats = STORE.index_stats()
         indexed_sources = STORE.get_meta("indexed_sources") or []
         walked_excludes = STORE.get_meta("walked_excludes") or []
         params["walk"] = (bool(body.get("walk"))
                           or (stats["files"] == 0 and stats["dirs"] == 0)
                           or sorted(sources) != indexed_sources
-                          or sorted(excludes) != walked_excludes)
+                          or sorted(excludes) != walked_excludes
+                          or bool(STORE.get_meta("walk_incomplete")))
         with _LAST_LOCK:
             LAST_RESULTS[kind] = {"scan": None, "verify": None, "params": params}
         # M2: глобальные настройки — общий ключ, порог — по вкладке

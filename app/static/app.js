@@ -101,6 +101,14 @@ function renderFresh() {
   for (const kind of ["file", "dir"]) {
     const box = $(kind + "-fresh");
     const ix = state.index;
+    if (ix.walk_incomplete) {
+      box.hidden = false;
+      box.className = "warnbox";
+      box.textContent = "Индекс неполон: предыдущий обход был прерван. " +
+        "Следующий «Найти дубликаты» достроит его автоматически " +
+        "(или нажмите «Обновить индекс»).";
+      continue;
+    }
     if (!ix.last_walk) {
       box.hidden = false;
       box.className = "hint";
@@ -606,7 +614,8 @@ function poll(kind) {
     }
     if (t.state === "running") {
       job.phase = t.phase;
-      showProgress(kind, true, progressText(t));
+      // на «Останавливаю…» не затираем сообщение об отмене прогрессом
+      if (!job.stopping) showProgress(kind, true, progressText(t));
       setBar(kind, t);
       updateSlot(kind);
       return;
@@ -632,16 +641,16 @@ function poll(kind) {
     lockUI();
     if (t.state === "cancelled") {
       renderError(kind, "Операция остановлена.");
-      return;
-    }
-    if (t.state === "error") {
+    } else if (t.state === "error") {
       renderError(kind, "Ошибка: " + (t.error || "неизвестная"));
-      return;
+    } else {
+      // done
+      job.scanResult = t.result;
+      renderResults(kind);
+      updateButtons();
     }
-    // done
-    job.scanResult = t.result;
-    renderResults(kind);
-    updateButtons();
+    // подсказку свежести обновляем при любом исходе: прерванный обход
+    // помечает индекс неполным, и это должно быть видно сразу
     try {
       const st = await api("/api/state");
       state.index = st.index;
@@ -650,9 +659,19 @@ function poll(kind) {
   }, 700);
 }
 
-function cancelTask(kind) {
+async function cancelTask(kind) {
   const job = state.jobs[kind];
-  if (job.taskId) api("/api/task/" + job.taskId, "POST").catch(() => {});
+  const id = job.taskId;
+  if (!id) return;
+  job.stopping = true;
+  updateSlot(kind);
+  showProgress(kind, true, "останавливаю… текущий каталог будет досмотрен");
+  try {
+    await api("/api/task/" + id, "POST");
+  } catch (e) {
+    job.stopping = false;
+    updateSlot(kind);
+  }
 }
 
 // ---------------------------------------------------------------------------

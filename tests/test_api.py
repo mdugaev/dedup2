@@ -1461,6 +1461,126 @@ class TestDedup(unittest.TestCase):
         with self.assertRaises(server.Cancelled):
             server.walk_index([FIX], [], st, cancel)
 
+    def test_worker_incomplete_flag(self):
+        # _worker: сбой в фазе обхода помечает индекс неполным;
+        # в фазе хэширования — нет (обход к тому моменту завершён)
+        def run(phase, exc):
+            t = {"id": "t", "kind": "scan_file", "state": "running", "phase": phase,
+                 "params": {}}
+
+            def fn(task):
+                raise exc
+
+            server._worker(fn, t)
+            return t
+
+        server.STORE.set_meta("walk_incomplete", 0)
+        t = run("walk", server.Cancelled())
+        self.assertEqual(t["state"], "cancelled")
+        self.assertTrue(server.STORE.get_meta("walk_incomplete"))
+        server.STORE.set_meta("walk_incomplete", 0)
+        t = run("hash", server.Cancelled())
+        self.assertEqual(t["state"], "cancelled")
+        self.assertFalse(server.STORE.get_meta("walk_incomplete"))
+        server.STORE.set_meta("walk_incomplete", 0)
+        t = run("walk", RuntimeError("boom"))
+        self.assertEqual(t["state"], "error")
+        self.assertTrue(server.STORE.get_meta("walk_incomplete"))
+
+    def test_cancel_walk_marks_incomplete(self):
+        # отмена в фазе обхода: индекс помечен неполным, следующий скан
+        # достраивает его и снимает пометку
+        self.add_source(os.path.join(FIX, "files"))
+        gate = threading.Event()
+        proceed = threading.Event()
+        orig = server.STORE.upsert_dir
+
+        def gated_upsert(*a, **kw):
+            if not gate.is_set():
+                gate.set()        # сигнал тесту: обход идёт
+                proceed.wait(10)  # держим воркер внутри обхода до отмены
+            return orig(*a, **kw)
+
+        server.STORE.upsert_dir = gated_upsert
+        try:
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1, "use_date": False})
+            self.assertEqual(code, 200)
+            tid = t["id"]
+            self.assertTrue(gate.wait(10), "обход не стартовал")
+            code, _ = self.req("POST", "/api/task/%s" % tid)
+            self.assertEqual(code, 200)
+            proceed.set()
+            task = self.wait_task(tid)
+            self.assertEqual(task["state"], "cancelled")
+            self.assertEqual(task["phase"], "walk")
+            self.assertTrue(server.STORE.get_meta("walk_incomplete"))
+            code, st = self.req("GET", "/api/state")
+            self.assertTrue(st["index"]["walk_incomplete"])
+            # следующий скан достраивает индекс и снимает пометку
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertFalse(server.STORE.get_meta("walk_incomplete"))
+            code, st = self.req("GET", "/api/state")
+            self.assertFalse(st["index"]["walk_incomplete"])
+        finally:
+            server.STORE.upsert_dir = orig
+
+    def test_walk_incomplete_forces_walk(self):
+        # флаг неполного индекса сам по себе включает обход следующего скана
+        self.add_source(os.path.join(FIX, "files"))
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        # без флага обход не нужен: индекс полон, источники не менялись
+        code, t = self.req("POST", "/api/scan",
+                           {"kind": "file", "min_size_mb": 1, "use_date": False})
+        self.assertEqual(code, 200)
+        _, task = self.req("GET", "/api/task/" + t["id"])
+        self.assertFalse(task["params"]["walk"])
+        self.wait_task(t["id"])
+        # помечаем индекс неполным — обход включается принудительно
+        server.STORE.set_meta("walk_incomplete", 1)
+        code, t = self.req("POST", "/api/scan",
+                           {"kind": "file", "min_size_mb": 1, "use_date": False})
+        self.assertEqual(code, 200)
+        _, task = self.req("GET", "/api/task/" + t["id"])
+        self.assertTrue(task["params"]["walk"])
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertFalse(server.STORE.get_meta("walk_incomplete"))
+
+    def test_cancel_hash_phase_keeps_complete(self):
+        # отмена в фазе хэширования индекс не помечает: обход уже завершён
+        gate = threading.Event()
+        proceed = threading.Event()
+        orig = server.fast_file_hash
+
+        def gated_hash(path, prefix=server.ONE_MB):
+            gate.set()
+            proceed.wait(10)
+            return orig(path, prefix)
+
+        server.fast_file_hash = gated_hash
+        try:
+            self.add_source(os.path.join(FIX, "files"))
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1, "use_date": False,
+                                "use_hash": True, "hash_mb": 1})
+            self.assertEqual(code, 200)
+            tid = t["id"]
+            self.assertTrue(gate.wait(10), "хэширование не стартовало")
+            code, _ = self.req("POST", "/api/task/%s" % tid)
+            self.assertEqual(code, 200)
+            proceed.set()
+            task = self.wait_task(tid)
+            self.assertEqual(task["state"], "cancelled")
+            self.assertFalse(server.STORE.get_meta("walk_incomplete"))
+            code, st = self.req("GET", "/api/state")
+            self.assertFalse(st["index"]["walk_incomplete"])
+        finally:
+            server.fast_file_hash = orig
+
     def test_persistence(self):
         db = os.path.join(FIX, "persist.db")
         server.STORE = server.Store(db)
