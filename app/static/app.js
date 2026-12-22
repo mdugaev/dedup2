@@ -42,12 +42,12 @@ async function api(path, method, body) {
 
 const state = {
   tab: "file",
-  // по каждому виду: текущая задача и результат
+  index: { files: 0, dirs: 0, last_walk: null },
   jobs: {
-    file: { taskId: null, verifyId: null, scanResult: null, verifyResult: null,
-            timer: null, active: false, paused: false, stopping: false, phase: "" },
-    dir:  { taskId: null, verifyId: null, scanResult: null, verifyResult: null,
-            timer: null, active: false, paused: false, stopping: false, phase: "" },
+    file: { taskId: null, scanResult: null, timer: null,
+            active: false, paused: false, stopping: false, phase: "" },
+    dir:  { taskId: null, scanResult: null, timer: null,
+            active: false, paused: false, stopping: false, phase: "" },
   },
   picker: { target: null, path: null },
 };
@@ -56,8 +56,14 @@ function anyActive() {
   return state.jobs.file.active || state.jobs.dir.active;
 }
 
+function hashField() {
+  const mb = parseInt($("hash-mb").value, 10);
+  if (!mb || mb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return null; }
+  return mb;
+}
+
 // ---------------------------------------------------------------------------
-// Источники и исключения
+// Состояние сервера: источники, настройки, черновики, индекс
 // ---------------------------------------------------------------------------
 
 async function loadState() {
@@ -66,28 +72,54 @@ async function loadState() {
   renderList("excludes", st.excludes);
   $("db-warn").hidden = !!st.db_persistent;
   applySettings(st.settings);
+  state.index = st.index || state.index;
+  renderFresh();
   for (const kind of ["file", "dir"]) {
     renderDraft(kind, st.tasks[kind] ? null : st.drafts[kind]);
-  }
-  for (const kind of ["file", "dir"]) {
-    if (st.saved[kind] && !st.tasks[kind]) await loadSaved(kind, st.saved[kind]);
   }
   for (const kind of ["file", "dir"]) {
     if (st.tasks[kind]) await reconnect(kind, st.tasks[kind]);
   }
   lockUI();
+  updateButtons();
 }
 
 function applySettings(settings) {
-  const shared = settings.file || settings.dir;
+  // M2: глобальные настройки — в settings.shared, порог — по вкладке
+  const shared = settings.shared || {};
   for (const kind of ["file", "dir"]) {
-    const s = settings[kind] || shared;
-    if (s && s.min_size_mb !== undefined) $(kind + "-min").value = s.min_size_mb;
+    const s = settings[kind] || {};
+    if (s.min_size_mb !== undefined) $(kind + "-min").value = s.min_size_mb;
   }
-  if (shared) {
-    $("use-date").checked = !!shared.use_date;
-    $("use-hash").checked = !!shared.use_hash;
-    if (shared.hash_mb !== undefined) $("hash-mb").value = shared.hash_mb;
+  $("use-date").checked = !!shared.use_date;
+  $("use-hash").checked = !!shared.use_hash;
+  if (shared.hash_mb !== undefined) $("hash-mb").value = shared.hash_mb;
+}
+
+// Пометка свежести индекса
+function renderFresh() {
+  for (const kind of ["file", "dir"]) {
+    const box = $(kind + "-fresh");
+    const ix = state.index;
+    if (!ix.last_walk) {
+      box.hidden = false;
+      box.className = "hint";
+      box.textContent = "Индекс пуст: первый «Найти дубликаты» построит его автоматически (обход без хэшей).";
+      continue;
+    }
+    box.hidden = false;
+    box.className = "hint";
+    box.textContent = `Индекс: ${ix.files} файлов, ${ix.dirs} каталогов; обход от ${fmtDate(ix.last_walk)}. ` +
+      "Новые файлы не учтены — «Обновить индекс» (хэши не пересчитывает).";
+  }
+}
+
+function updateButtons() {
+  // «Проверить актуальность» недоступна и без результата, и пока есть
+  // активная задача: сервер в это время сверку блокирует (409)
+  const busy = anyActive();
+  for (const kind of ["file", "dir"]) {
+    $(kind + "-check").disabled = !state.jobs[kind].scanResult || busy;
   }
 }
 
@@ -97,17 +129,11 @@ async function reconnect(kind, info) {
   let t;
   try { t = await api("/api/task/" + info.id); } catch (e) { return; }
   if (info.state === "done" && t.result) {
-    if (t.kind.startsWith("scan_")) {
-      job.scanResult = t.result;
-      job.scanResultTaskId = t.id;
-    } else {
-      job.verifyResult = t.result;
-      job.verifyId = t.id;
-    }
+    job.scanResult = t.result;
     renderResults(kind);
     return;
   }
-  if (t.kind.startsWith("scan_")) job.taskId = t.id; else job.verifyId = t.id;
+  job.taskId = t.id;
   job.active = true;
   job.paused = info.state === "paused";
   job.phase = t.phase || "walk";
@@ -124,13 +150,15 @@ async function reconnect(kind, info) {
 
 // Баннер приостановленной задачи (черновик переживает перезапуск контейнера)
 function renderDraft(kind, info) {
-  const old = document.querySelector("#" + kind + "-results").previousElementSibling;
-  if (old && old.classList.contains("draftbox")) old.remove();
+  // M3: старый баннер ищем по классу внутри панели вкладки — прежний
+  // поиск соседним элементом не находил его и баннер копился
+  const old = $("tab-" + kind).querySelector(".draftbox");
+  if (old) old.remove();
   if (!info) return;
   const div = document.createElement("div");
   div.className = "warnbox draftbox";
   const params = info.params || {};
-  const what = info.kind.startsWith("scan_") ? "поиск с хэшем" : "расширенная проверка";
+  const what = "поиск с хэшем";
   const span = document.createElement("span");
   span.textContent = `⏸ Приостановлена ${what} (хэш первых ${params.hash_mb || 1} МБ)` +
     (info.done ? `, записей с хэшем: ${info.done}` : "") +
@@ -142,9 +170,10 @@ function renderDraft(kind, info) {
     try {
       const t = await api("/api/draft/" + kind + "/resume", "POST");
       const job = state.jobs[kind];
-      if (info.kind.startsWith("scan_")) job.taskId = t.id; else job.verifyId = t.id;
+      job.taskId = t.id;
       job.active = true;
       job.paused = false;
+      job.stopping = false;
       job.phase = "hash";
       renderDraft(kind, null);
       showProgress(kind, true, "продолжаю…");
@@ -168,21 +197,6 @@ function renderDraft(kind, info) {
   div.appendChild(bResume);
   div.appendChild(bDelete);
   $("tab-" + kind).insertBefore(div, $("tab-" + kind).querySelector(".controls"));
-}
-
-// Сохранённый до перезапуска сервера результат
-async function loadSaved(kind, saved) {
-  let data;
-  try { data = await api("/api/last?tab=" + kind); } catch (e) { return; }
-  const job = state.jobs[kind];
-  job.scanResult = data.scan;
-  job.verifyResult = data.verify;
-  renderResults(kind);
-  const note = document.createElement("div");
-  note.className = "hint";
-  note.textContent = "Показан результат, сохранённый до перезапуска сервера (" +
-    new Date(saved.created * 1000).toLocaleString("ru-RU") + "). Экспорт доступен.";
-  $(kind + "-results").prepend(note);
 }
 
 function renderList(kind, paths) {
@@ -391,25 +405,28 @@ function lockUI() {
   $("dir-min").disabled = locked;
   $("btn-add-source").disabled = locked;
   $("btn-add-exclude").disabled = locked;
+  updateButtons();
 }
 
 // ---------------------------------------------------------------------------
-// Поиск (быстрый/хэш) и расширенная проверка
+// Поиск по индексу, обновление индекса, проверка актуальности
 // ---------------------------------------------------------------------------
+
+function scanParams(kind, walk) {
+  const minRaw = parseFloat($(kind + "-min").value);
+  if (isNaN(minRaw) || minRaw < 0) { alert("Укажите минимальный размер числом ≥ 0"); return null; }
+  const mb = hashField();
+  if (mb === null) return null;
+  return { kind: kind, min_size_mb: minRaw, use_date: $("use-date").checked,
+           use_hash: $("use-hash").checked, hash_mb: mb, walk: !!walk };
+}
 
 async function startScan(kind) {
   const job = state.jobs[kind];
   if (job.timer || (job.active && !job.paused)) return; // уже идёт
-  const minRaw = parseFloat($(kind + "-min").value);
-  if (isNaN(minRaw) || minRaw < 0) { alert("Укажите минимальный размер числом ≥ 0"); return; }
-  const useHash = $("use-hash").checked;
-  let hashMb = 1;
-  if (useHash) {
-    hashMb = parseInt($("hash-mb").value, 10);
-    if (!hashMb || hashMb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return; }
-  }
+  const params = scanParams(kind, false);
+  if (!params) return;
   job.scanResult = null;
-  job.verifyResult = null;
   job.paused = false;
   job.stopping = false;
   job.phase = "walk";
@@ -422,13 +439,7 @@ async function startScan(kind) {
   setBar(kind, null);
   updateSlot(kind);
   try {
-    const t = await api("/api/scan", "POST", {
-      kind: kind,
-      min_size_mb: minRaw,
-      use_date: $("use-date").checked,
-      use_hash: useHash,
-      hash_mb: hashMb,
-    });
+    const t = await api("/api/scan", "POST", params);
     job.taskId = t.id;
     poll(kind);
   } catch (e) {
@@ -440,36 +451,109 @@ async function startScan(kind) {
   }
 }
 
-async function startVerify(kind) {
+async function refreshIndex(kind) {
   const job = state.jobs[kind];
-  if (job.timer || !job.scanResult) return;
-  const hashMb = parseInt($("hash-mb").value, 10);
-  if (!hashMb || hashMb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return; }
-  job.active = true;
+  if (job.timer || (job.active && !job.paused)) return;
+  const params = scanParams(kind, true);
+  if (!params) return;
+  params.use_hash = false;  // обновление индекса хэши не считает
+  job.scanResult = null;    // прежние результаты устарели вместе с индексом
+  renderResults(kind);
+  job.paused = false;
   job.stopping = false;
-  job.phase = "hash";
+  job.phase = "walk";
+  job.active = true;
   updateScanButton(kind);
   lockUI();
-  showProgress(kind, true, "запуск расширенной проверки…");
+  showProgress(kind, true, "обновление индекса…");
   setBar(kind, null);
   updateSlot(kind);
   try {
-    const t = await api("/api/verify", "POST",
-                        { scan_id: job.scanResultTaskId, hash_mb: hashMb });
-    job.verifyId = t.id;
+    const t = await api("/api/scan", "POST", params);
+    job.taskId = t.id;
     poll(kind);
   } catch (e) {
     job.active = false;
     showProgress(kind, false);
     updateScanButton(kind);
     lockUI();
-    renderError(kind, "Расширенная проверка: " + e.message);
+    renderError(kind, e.message);
   }
+}
+
+async function checkRelevance(kind) {
+  const job = state.jobs[kind];
+  if (!job.scanResult) return;
+  if (anyActive()) { alert("Дождитесь завершения текущей задачи — индекс изменяется"); return; }
+  const mb = hashField();
+  if (mb === null) return;
+  const groups = (job.scanResult.groups || []).map((g) => ({
+    name: g.name,
+    paths: kind === "file"
+      ? (g.all_files || g.files).map((f) => f.path)
+      : (g.members || []).map((m) => m.path),
+  }));
+  try {
+    const rep = await api("/api/index/verify", "POST",
+                          { tab: kind, groups: groups, hash_mb: mb });
+    renderRelevance(kind, rep);
+  } catch (e) { alert("Не удалось проверить: " + e.message); }
+}
+
+function renderRelevance(kind, rep) {
+  const box = $(kind + "-results");
+  const old = box.querySelector(".relev");
+  if (old) old.remove();
+  const div = document.createElement("div");
+  div.className = "warnbox relev";
+  const counts = { ok: 0, changed: 0, deleted: 0, new: 0 };
+  let n_err = 0;  // L2: ошибки приходят полем error, а не статусом
+  const lines = [];
+  for (const g of rep.groups) {
+    for (const s of g.statuses) {
+      counts[s.status] = (counts[s.status] || 0) + 1;
+      if (s.error) n_err++;
+      if (s.status !== "ok") {
+        lines.push(`${s.path}: ${s.status}${s.rehashed ? " (хэш пересчитан)" : ""}` +
+                   (s.error ? " — " + s.error : ""));
+      }
+    }
+  }
+  const head = document.createElement("div");
+  head.textContent = `Сверка с диском: совпадает ${counts.ok}, изменилось ${counts.changed}, ` +
+    `удалено ${counts.deleted}, новых ${counts.new}, ошибок ${n_err}. ` +
+    "Индекс обновлён по изменившимся записям.";
+  div.appendChild(head);
+  if (lines.length) {
+    const ul = document.createElement("ul");
+    for (const l of lines.slice(0, 200)) {
+      const li = document.createElement("li");
+      li.textContent = l;
+      ul.appendChild(li);
+    }
+    div.appendChild(ul);
+  }
+  box.prepend(div);
+}
+
+async function dropIndex(kind) {
+  if (anyActive()) { alert("Дождитесь завершения текущей задачи — индекс изменяется"); return; }
+  if (!confirm("Удалить индекс проиндексированных файлов и каталогов? " +
+               "Информация в базе будет удалена; файлы и папки на диске НЕ изменятся. " +
+               "Следующий поиск построит индекс заново.")) return;
+  try {
+    await api("/api/index/delete", "POST");
+    for (const k of ["file", "dir"]) {
+      state.jobs[k].scanResult = null;
+      renderResults(k);
+    }
+    await loadState();
+  } catch (e) { alert(e.message); }
 }
 
 async function pauseTask(kind) {
   const job = state.jobs[kind];
-  const id = job.verifyId || job.taskId;
+  const id = job.taskId;
   if (!id) return;
   job.stopping = true;
   updateSlot(kind);
@@ -477,7 +561,6 @@ async function pauseTask(kind) {
   try {
     await api("/api/task/" + id + "/pause", "POST");
   } catch (e) {
-    // задача могла завершиться — poll обработает состояние
     job.stopping = false;
     updateSlot(kind);
   }
@@ -485,7 +568,7 @@ async function pauseTask(kind) {
 
 async function resumeTask(kind) {
   const job = state.jobs[kind];
-  const id = job.verifyId || job.taskId;
+  const id = job.taskId;
   if (!id) return;
   job.paused = false;
   job.stopping = false;
@@ -511,7 +594,7 @@ function poll(kind) {
   job.timer = setInterval(async () => {
     let t;
     try {
-      t = await api("/api/task/" + (job.verifyId ? job.verifyId : job.taskId));
+      t = await api("/api/task/" + job.taskId);
     } catch (e) {
       clearInterval(job.timer); job.timer = null;
       job.active = false;
@@ -556,22 +639,20 @@ function poll(kind) {
       return;
     }
     // done
-    if (t.kind === "scan_file" || t.kind === "scan_dir") {
-      job.scanResult = t.result;
-      job.scanResultTaskId = t.id;
-      job.verifyId = null;
-    } else {
-      job.verifyResult = t.result;
-      job.verifyId = null;
-    }
+    job.scanResult = t.result;
     renderResults(kind);
+    updateButtons();
+    try {
+      const st = await api("/api/state");
+      state.index = st.index;
+      renderFresh();
+    } catch (e) { /* не критично */ }
   }, 700);
 }
 
 function cancelTask(kind) {
   const job = state.jobs[kind];
-  const id = job.verifyId ? job.verifyId : job.taskId;
-  if (id) api("/api/task/" + id, "POST").catch(() => {});
+  if (job.taskId) api("/api/task/" + job.taskId, "POST").catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +672,7 @@ function renderResults(kind) {
   const job = state.jobs[kind];
   const box = $(kind + "-results");
   box.innerHTML = "";
+  updateButtons();
 
   const res = job.scanResult;
   if (!res) return;
@@ -600,132 +682,58 @@ function renderResults(kind) {
   sum.className = "summary";
   if (res.kind === "file") {
     sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · файлов: <b>${res.files_total}</b>` +
-                    ` · лишний объём: <b>${fmtSize(res.wasted_bytes)}</b>`;
+                    ` · лишний объём: <b>${fmtSize(res.wasted_bytes)}</b>` +
+                    (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : "");
   } else {
-    sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · каталогов: <b>${res.dirs_total}</b>`;
+    sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · каталогов: <b>${res.dirs_total}</b>` +
+                    (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : "");
   }
   box.appendChild(sum);
 
-  // кнопка расширенной проверки — только если поиск был без хэша
-  if (res.group_count > 0 && !job.verifyResult && !res.hash_mode) {
-    const bar = document.createElement("div");
-    bar.className = "verifybar";
-    const btn = document.createElement("button");
-    btn.className = "btn primary";
-    let mb = parseInt($("hash-mb").value, 10);
-    if (!mb || mb < 1) mb = 1;
-    btn.textContent = "Расширенная проверка — хэш первых " + mb + " МБ";
-    btn.onclick = () => startVerify(kind);
-    const note = document.createElement("span");
-    note.className = "hint";
-    note.textContent = "проверяет все найденные группы";
-    bar.appendChild(btn);
-    bar.appendChild(note);
-    box.appendChild(bar);
-  }
-
-  if (!res.group_count) {
-    const ok = document.createElement("div");
-    ok.className = "hint";
-    ok.textContent = "Дубликаты не найдены.";
-    box.appendChild(ok);
-  }
-
-  // группы
-  const verGroups = job.verifyResult ? job.verifyResult.groups : null;
-  res.groups.forEach((g, gi) => {
-    box.appendChild(renderGroup(kind, g, verGroups ? verGroups[gi] : null));
-  });
-
-  // недоступные пути
-  if (res.inaccessible && res.inaccessible.length) {
-    const warn = document.createElement("div");
-    warn.className = "warnbox";
-    warn.textContent = "Недоступно для обхода: " + res.inaccessible.length +
-      " — " + res.inaccessible.slice(0, 20).map((x) => x.path + " (" + x.error + ")").join("; ") +
-      (res.inaccessible.length > 20 ? " …" : "");
-    box.appendChild(warn);
-  }
-
-  if (job.verifyResult && job.verifyResult.errors_total) {
-    const warn = document.createElement("div");
-    warn.className = "warnbox";
-    warn.textContent = "Ошибок чтения при расширенной проверке: " + job.verifyResult.errors_total;
-    box.appendChild(warn);
-  }
-}
-
-function renderGroup(kind, g, ver) {
-  const div = document.createElement("div");
-  div.className = "group";
-
-  const head = document.createElement("div");
-  head.className = "ghead";
-  const icon = kind === "file" ? "📄" : "📁";
-  let meta = `${fmtSize(g.size)} · ${kind === "file" ? g.count + " копий" : g.count + " каталогов"}`;
-  if (g.date) meta += " · " + fmtDate(g.date);
-  if (g.truncated) meta += " · показано " + g.files.length + " из " + g.count + " (ограничение выдачи)";
-  head.innerHTML = `<span>${icon}</span> <b>${esc(g.name)}</b> <span class="muted">${esc(meta)}</span>`;
-  div.appendChild(head);
-
-  // хэш-режим без расширенной проверки: вся группа уже подтверждена одним хэшем
-  const selfInfo = g.hash ? { hash: g.hash, n: g.count } : null;
-
-  if (kind === "file") {
-    // карта путь -> {hash, bucket}
-    const info = {};
-    if (ver) {
-      for (const h of ver.hashes) {
-        for (const p of h.files) info[p] = { hash: h.hash, n: h.files.length };
+  for (const g of res.groups) {
+    const div = document.createElement("div");
+    div.className = "group";
+    const head = document.createElement("div");
+    head.className = "ghead";
+    head.innerHTML = `<b>${esc(g.name)}</b> · ${fmtSize(g.size)} × ${g.count}` +
+                     (g.date ? " · " + fmtDate(g.date) : "") +
+                     (g.hash ? ` · <span class="hint" title="${esc(g.hash)}">хэш ${esc(g.hash.slice(0, 12))}…</span>` : "");
+    div.appendChild(head);
+    const table = document.createElement("table");
+    table.className = "ftable";  // L2: класс из style.css
+    const tbody = document.createElement("tbody");
+    if (kind === "file") {
+      // M4: рисуем усечённый список; all_files — только для сверки и экспорта
+      for (const f of g.files) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td class="path" title="${esc(f.path)}">${esc(f.path)}</td>` +
+                       `<td>${fmtSize(f.size)}</td><td>${fmtDate(f.mtime)}</td>`;
+        tbody.appendChild(tr);
+      }
+    } else {
+      for (const m of g.members) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td class="path" title="${esc(m.path)}">${esc(m.path)}</td>` +
+                       `<td>${fmtSize(m.size)}</td><td>${m.files}ф</td><td>${fmtDate(m.mtime)}</td>`;
+        tbody.appendChild(tr);
       }
     }
-    const table = document.createElement("table");
-    table.className = "ftable";
-    for (const f of g.files) {
-      const tr = document.createElement("tr");
-      const i = info[f.path] || selfInfo;
-      const badge = i
-        ? `<span class="hbadge ${i.n >= 2 ? "h-ok" : "h-one"}" title="${esc(i.hash)}">${esc(i.hash.slice(0, 12))}${i.n >= 2 ? " ✓" : ""}</span>`
-        : "";
-      tr.innerHTML = `<td class="pathcode">${esc(f.path)}</td><td class="muted nowrap">${fmtDate(f.mtime)}</td><td>${badge}</td>`;
-      table.appendChild(tr);
-    }
+    table.appendChild(tbody);
     div.appendChild(table);
-    if (ver && ver.errors && ver.errors.length) {
-      div.appendChild(errorLines(ver.errors));
+    if (g.truncated) {
+      const t = document.createElement("div");
+      t.className = "hint";
+      t.textContent = "Показаны не все файлы группы.";
+      div.appendChild(t);
     }
-  } else {
-    const info = {};
-    if (ver) {
-      for (const h of ver.hashes) {
-        for (const p of h.dirs) info[p] = { hash: h.hash, n: h.dirs.length };
-      }
+    if (g.errors && g.errors.length) {
+      const e = document.createElement("div");
+      e.className = "errlines";
+      e.textContent = "Ошибки чтения: " + g.errors.map((x) => x.path + " (" + x.error + ")").join("; ");
+      div.appendChild(e);
     }
-    const table = document.createElement("table");
-    table.className = "ftable";
-    for (const m of g.members) {
-      const tr = document.createElement("tr");
-      const i = info[m.path] || selfInfo;
-      const badge = i
-        ? `<span class="hbadge ${i.n >= 2 ? "h-ok" : "h-one"}" title="${esc(i.hash)}">${esc(i.hash.slice(0, 12))}${i.n >= 2 ? " ✓" : ""}</span>`
-        : "";
-      tr.innerHTML = `<td class="pathcode">${esc(m.path)}</td>` +
-                     `<td class="muted nowrap">${fmtSize(m.size)} · ${m.files}ф</td><td>${badge}</td>`;
-      table.appendChild(tr);
-    }
-    div.appendChild(table);
-    if (ver && ver.errors && ver.errors.length) {
-      div.appendChild(errorLines(ver.errors));
-    }
+    box.appendChild(div);
   }
-  return div;
-}
-
-function errorLines(errors) {
-  const div = document.createElement("div");
-  div.className = "errlines";
-  div.textContent = "Ошибки чтения: " + errors.map((e) => e.path + " (" + e.error + ")").join("; ");
-  return div;
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +755,12 @@ function init() {
         !confirm("Нынешний черновик контрольных сумм будет удалён. Запустить заново?")) return;
     startScan("dir");
   };
+  $("file-refresh").onclick = () => refreshIndex("file");
+  $("dir-refresh").onclick = () => refreshIndex("dir");
+  $("file-check").onclick = () => checkRelevance("file");
+  $("dir-check").onclick = () => checkRelevance("dir");
+  $("file-drop").onclick = () => dropIndex("file");
+  $("dir-drop").onclick = () => dropIndex("dir");
   $("export-csv").onclick = () => { window.location = "/api/export?format=csv"; };
   $("export-json").onclick = () => { window.location = "/api/export?format=json"; };
   lockUI();

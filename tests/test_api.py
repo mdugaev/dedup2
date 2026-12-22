@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Тесты API и движка поиска дубликатов.
+"""Тесты API и движка поиска дубликатов (индексная модель).
 
 Фикстуры создаются только в .runtime/tmp/testfix и удаляются в конце.
 Сервер поднимается in-process на 127.0.0.1 с порт 0.
@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -144,14 +145,7 @@ class TestDedup(unittest.TestCase):
     def start_and_wait(self, body, timeout=60):
         code, t = self.req("POST", "/api/scan", body)
         self.assertEqual(code, 200, t)
-        end = time.time() + timeout
-        while time.time() < end:
-            code, task = self.req("GET", "/api/task/" + t["id"])
-            self.assertEqual(code, 200)
-            if task["state"] != "running":
-                return task
-            time.sleep(0.05)
-        self.fail("задача не завершилась за %s с" % timeout)
+        return self.wait_task(t["id"], timeout)
 
     def wait_task(self, tid, timeout=60):
         end = time.time() + timeout
@@ -175,21 +169,17 @@ class TestDedup(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
 
-    def wait_verify(self, vid):
-        end = time.time() + 60
-        while time.time() < end:
-            code, vt = self.req("GET", "/api/task/" + vid)
-            if vt["state"] != "running":
-                return vt
-            time.sleep(0.05)
-        self.fail("расширенная проверка не завершилась")
-
     @staticmethod
     def by_name(groups, name):
         for g in groups:
             if g["name"] == name:
                 return g
         return None
+
+    def file_paths(self, res, name):
+        g = self.by_name(res["groups"], name)
+        self.assertIsNotNone(g, name)
+        return [f["path"] for f in (g.get("all_files") or g["files"])]
 
     # ---- базовые маршруты ----
 
@@ -237,6 +227,72 @@ class TestDedup(unittest.TestCase):
         code, _ = self.req("GET", "/api/browse?path=/nonexistent-xyz-123")
         self.assertEqual(code, 404)
 
+    # ---- индекс: построение при первом поиске, повторный без обхода ----
+
+    def test_index_built_on_first_scan_only(self):
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertGreater(st["index"]["files"], 0)
+        self.assertGreater(st["index"]["dirs"], 0)
+        lw1 = st["index"]["last_walk"]
+        self.assertIsNotNone(lw1)
+        # второй поиск идёт по индексу: обход НЕ повторяется
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        code, st2 = self.req("GET", "/api/state")
+        self.assertEqual(st2["index"]["last_walk"], lw1)
+
+    def test_index_delete(self):
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        d1f = os.path.join(FIX, "files", "d1", "report.pdf")
+        self.assertTrue(os.path.isfile(d1f))
+        code, _ = self.req("POST", "/api/index/delete")
+        self.assertEqual(code, 200)
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(st["index"]["files"], 0)
+        self.assertEqual(st["index"]["dirs"], 0)
+        self.assertIsNone(st["index"]["last_walk"])
+        # файлы на диске не тронуты
+        self.assertTrue(os.path.isfile(d1f))
+
+    def test_search_uses_index_until_refresh(self):
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        added = os.path.join(FIX, "files", "added1", "added.dat")
+        mk(added, b"A" * TWO_MB)
+        try:
+            # поиск без обхода: новый файл не виден (индекс устарел намеренно)
+            self.assertIsNone(server.STORE.get_file(added))
+            self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+            self.assertIsNone(server.STORE.get_file(added))
+            # «Обновить индекс» (walk=true): файл появляется
+            self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True,
+                                 "walk": True})
+            self.assertIsNotNone(server.STORE.get_file(added))
+        finally:
+            shutil.rmtree(os.path.dirname(added))
+
+    def test_sweep_removes_deleted(self):
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        d1f = os.path.join(FIX, "files", "d1", "report.pdf")
+        d2 = os.path.join(FIX, "files", "d2")
+        ident = b"R" * TWO_MB
+        self.assertIsNotNone(server.STORE.get_file(d1f))
+        try:
+            os.remove(d1f)
+            shutil.rmtree(d2)
+            self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True,
+                                 "walk": True})
+            self.assertIsNone(server.STORE.get_file(d1f))
+            self.assertIsNone(server.STORE.get_file(os.path.join(d2, "report.pdf")))
+            self.assertIsNone(server.STORE.get_dir(d2))
+        finally:
+            mk(d1f, ident, T)
+            mk(os.path.join(d2, "report.pdf"), ident, T)
+
     # ---- быстрый поиск файлов ----
 
     def test_scan_files_with_date(self):
@@ -268,6 +324,9 @@ class TestDedup(unittest.TestCase):
 
     def test_scan_files_excludes(self):
         self.add_source(os.path.join(FIX, "files"))
+        # индекс строится один раз; исключение добавляется позже —
+        # оно должно действовать и на уже проиндексированные пути
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
         code, _ = self.req("POST", "/api/excludes",
                            {"path": os.path.join(FIX, "files", "d3")})
         self.assertEqual(code, 200)
@@ -285,82 +344,6 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(before, after)
         paths = [i["path"] for i in task["result"]["inaccessible"]]
         self.assertNotIn(ro, paths)
-
-    # ---- расширенная проверка файлов ----
-
-    def test_verify_files(self):
-        self.add_source(os.path.join(FIX, "files"))
-        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
-        code, v = self.req("POST", "/api/verify", {"scan_id": task["id"]})
-        self.assertEqual(code, 200, v)
-        end = time.time() + 60
-        while time.time() < end:
-            code, vt = self.req("GET", "/api/task/" + v["id"])
-            if vt["state"] != "running":
-                break
-            time.sleep(0.05)
-        self.assertEqual(vt["state"], "done", vt.get("error"))
-        vres = vt["result"]
-        self.assertEqual(vres["errors_total"], 0)
-        rep = self.by_name(vres["groups"], "report.pdf")
-        # d1-d3 совпали, d4 — отдельно
-        sizes = sorted(len(h["files"]) for h in rep["hashes"])
-        self.assertEqual(sizes, [1, 3])
-        x = self.by_name(vres["groups"], "x.dat")
-        # первые 1 МБ одинаковы → одна корзина из двух файлов
-        self.assertEqual(len(x["hashes"]), 1)
-        self.assertEqual(len(x["hashes"][0]["files"]), 2)
-
-    def test_verify_unknown_scan(self):
-        code, _ = self.req("POST", "/api/verify", {"scan_id": "99999"})
-        self.assertEqual(code, 404)
-
-    def test_export(self):
-        with server._LAST_LOCK:
-            for k in server.LAST_RESULTS:
-                server.LAST_RESULTS[k] = {"scan": None, "verify": None, "params": None}
-        code, _ = self.req("GET", "/api/export?format=csv")
-        self.assertEqual(code, 400)
-
-        self.add_source(os.path.join(FIX, "files"))
-        t = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
-        code, v = self.req("POST", "/api/verify", {"scan_id": t["id"]})
-        self.assertEqual(code, 200)
-        self.assertEqual(self.wait_verify(v["id"])["state"], "done")
-
-        self.add_source(os.path.join(FIX, "dirs"))
-        t2 = self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
-        code, v2 = self.req("POST", "/api/verify", {"scan_id": t2["id"]})
-        self.assertEqual(code, 200)
-        self.assertEqual(self.wait_verify(v2["id"])["state"], "done")
-
-        # JSON: полный слепок обоих режимов
-        code, _hdr, raw = self.raw_get("/api/export?format=json")
-        self.assertEqual(code, 200)
-        data = json.loads(raw.decode("utf-8"))
-        self.assertEqual(set(data["results"]), {"file", "dir"})
-        rep = self.by_name(data["results"]["file"]["scan"]["groups"], "report.pdf")
-        self.assertEqual(len(rep["all_files"]), 4)
-        self.assertIsNotNone(data["results"]["file"]["verify"])
-        self.assertEqual(len(data["results"]["dir"]["scan"]["groups"]), 3)
-
-        # CSV: одна таблица, строка на каждую найденную запись
-        code, hdr, raw = self.raw_get("/api/export?format=csv")
-        self.assertEqual(code, 200)
-        self.assertIn("attachment", hdr.get("Content-Disposition", ""))
-        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
-        self.assertEqual(rows[0], server.Handler.CSV_HEADER)
-        self.assertEqual(len(rows) - 1, 12)  # 4 report + 2 x.dat + 4 data + 2 sub
-        counts = {}
-        for r in rows[1:]:
-            counts[(r[1], r[3])] = counts.get((r[1], r[3]), 0) + 1
-        self.assertEqual(counts[("file", "report.pdf")], 4)
-        self.assertEqual(counts[("file", "x.dat")], 2)
-        self.assertEqual(counts[("dir", "data")], 4)
-        self.assertEqual(counts[("dir", "sub")], 2)
-        hashed = [r for r in rows[1:] if r[15]]
-        self.assertTrue(hashed)
-        self.assertTrue(all(r[10] == "yes" for r in hashed))
 
     # ---- хэш-режим поиска ----
 
@@ -381,9 +364,6 @@ class TestDedup(unittest.TestCase):
         for g in res["groups"]:
             self.assertTrue(g["hash"])
             self.assertGreaterEqual(g["count"], 2)
-        # расширенная проверка в хэш-режиме не нужна и недоступна
-        code, _ = self.req("POST", "/api/verify", {"scan_id": task["id"]})
-        self.assertEqual(code, 409)
 
     def test_scan_hash_bad_mb(self):
         self.add_source(os.path.join(FIX, "files"))
@@ -394,39 +374,194 @@ class TestDedup(unittest.TestCase):
                                                  "use_hash": True, "hash_mb": "x"})
         self.assertEqual(code, 400)
 
-    def test_export_hash_mode(self):
+    def test_hash_prefix_larger_than_file(self):
+        self.add_source(os.path.join(FIX, "files"))
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                                    "use_hash": True, "hash_mb": 5})
+        self.assertEqual(task["state"], "done")
+        expect = hashlib.sha256(b"R" * TWO_MB).hexdigest()
+        rep = self.by_name(task["result"]["groups"], "report.pdf")
+        self.assertEqual(rep["hash"], expect)
+
+    def test_hash_reuse_and_n_change(self):
+        self.add_source(os.path.join(FIX, "files"))
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                             "use_hash": True, "hash_mb": 1})
+        d1f = os.path.join(FIX, "files", "d1", "report.pdf")
+        row = server.STORE.get_file(d1f)
+        self.assertEqual(row["hash_mb"], 1)
+        calls = [0]
+        orig = server.fast_file_hash
+
+        def counted(path, prefix=server.ONE_MB):
+            calls[0] += 1
+            return orig(path, prefix)
+
+        server.fast_file_hash = counted
+        try:
+            # тот же N=1: все хэши кандидатов переиспользуются, чтения нет
+            self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                                 "use_hash": True, "hash_mb": 1})
+            self.assertEqual(calls[0], 0)
+            # смена N=1→2: кандидаты пересчитываются, хэши с разным N не сравниваются
+            self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                                 "use_hash": True, "hash_mb": 2})
+            self.assertGreater(calls[0], 0)
+            row = server.STORE.get_file(d1f)
+            self.assertEqual(row["hash_mb"], 2)
+        finally:
+            server.fast_file_hash = orig
+
+    def test_export(self):
         with server._LAST_LOCK:
             for k in server.LAST_RESULTS:
                 server.LAST_RESULTS[k] = {"scan": None, "verify": None, "params": None}
+        code, _ = self.req("GET", "/api/export?format=csv")
+        self.assertEqual(code, 400)
+
         self.add_source(os.path.join(FIX, "files"))
-        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
-                                    "use_hash": True, "hash_mb": 2})
-        self.assertEqual(task["state"], "done")
-        code, _hdr, raw = self.raw_get("/api/export?format=csv")
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                             "use_hash": True, "hash_mb": 2})
+
+        self.add_source(os.path.join(FIX, "dirs"))
+        self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
+
+        # JSON: слепки обоих режимов (без verify-слота)
+        code, _hdr, raw = self.raw_get("/api/export?format=json")
         self.assertEqual(code, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(set(data["results"]), {"file", "dir"})
+        rep = self.by_name(data["results"]["file"]["scan"]["groups"], "report.pdf")
+        self.assertEqual(len(rep["all_files"]), 3)
+        # C2 между корзинами: sub(1024) схлопнут в data(3072) — 2 группы
+        self.assertEqual(data["results"]["dir"]["scan"]["group_count"], 2)
+
+        # CSV: одна таблица, строка на каждую найденную запись
+        code, hdr, raw = self.raw_get("/api/export?format=csv")
+        self.assertEqual(code, 200)
+        self.assertIn("attachment", hdr.get("Content-Disposition", ""))
         rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
         self.assertEqual(rows[0], server.Handler.CSV_HEADER)
         # при префиксе 2 МБ x.dat (разные хвосты в пределах 2 МБ) не дубликаты:
-        # только report.pdf (3) и log.txt (2)
-        self.assertEqual(len(rows) - 1, 5)
-        names = {r[3] for r in rows[1:]}
-        self.assertEqual(names, {"report.pdf", "log.txt"})
+        # только report.pdf (3) и log.txt (2) + каталоги data (4); sub (2)
+        # схлопнут в data по C2 между корзинами
+        self.assertEqual(len(rows) - 1, 9)
+        counts = {}
         for r in rows[1:]:
-            self.assertEqual(r[10], "yes")          # verified
-            self.assertEqual(r[8], "True")          # use_hash
-            self.assertEqual(r[9], "2")             # hash_mb
-            self.assertTrue(r[15])                  # hash
-            self.assertEqual(r[16], "2")             # hash_prefix_mb (из params)
-            self.assertGreaterEqual(int(r[17]), 2)  # match_count
+            counts[(r[1], r[3])] = counts.get((r[1], r[3]), 0) + 1
+        self.assertEqual(counts[("file", "report.pdf")], 3)
+        self.assertEqual(counts[("file", "log.txt")], 2)
+        self.assertEqual(counts[("dir", "data")], 4)
+        self.assertNotIn(("dir", "sub"), counts)  # схлопнут в data (C2)
+        hashed = [r for r in rows[1:] if r[15]]
+        self.assertEqual(len(hashed), 5)
+        self.assertTrue(all(r[10] == "yes" for r in hashed))
+        self.assertTrue(all(r[8] == "True" for r in hashed))
+        self.assertTrue(all(r[9] == "2" for r in hashed))
+        self.assertTrue(all(r[16] == "2" for r in hashed))
+        self.assertTrue(all(int(r[17]) >= 2 for r in hashed))
+
+    # ---- проверка актуальности найденных ----
+
+    def test_index_verify_files(self):
+        self.add_source(os.path.join(FIX, "files"))
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        res = task["result"]
+        groups = [{"name": g["name"],
+                   "paths": [f["path"] for f in (g.get("all_files") or g["files"])]}
+                  for g in res["groups"]]
+        code, rep = self.req("POST", "/api/index/verify",
+                             {"tab": "file", "groups": groups, "hash_mb": 1})
+        self.assertEqual(code, 200, rep)
+        st = {s["path"]: s for g in rep["groups"] for s in g["statuses"]}
+        self.assertTrue(all(s["status"] == "ok" for s in st.values()))
+
+        # измением диск: удалить d3, переписать d1, добавить новый report.pdf
+        d1f = os.path.join(FIX, "files", "d1", "report.pdf")
+        d3f = os.path.join(FIX, "files", "d3", "report.pdf")
+        ident = b"R" * TWO_MB
+        newf = os.path.join(FIX, "files", "new1", "report.pdf")
+        try:
+            os.remove(d3f)
+            mk(d1f, b"Z" * TWO_MB, T + 100)
+            mk(newf, ident)
+            groups[0]["paths"].append(newf)
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "file", "groups": groups, "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            st = {s["path"]: s for g in rep["groups"] for s in g["statuses"]}
+            self.assertEqual(st[d3f]["status"], "deleted")
+            self.assertEqual(st[d1f]["status"], "changed")
+            self.assertTrue(st[d1f].get("rehashed"))
+            self.assertEqual(st[newf]["status"], "new")
+            # индекс обновлён точечно
+            self.assertIsNone(server.STORE.get_file(d3f))
+            self.assertIsNotNone(server.STORE.get_file(newf))
+            row = server.STORE.get_file(d1f)
+            self.assertEqual(row["hash_mb"], 1)
+            self.assertTrue(row["hash"])
+        finally:
+            mk(d1f, ident, T)
+            mk(d3f, ident, T)
+            shutil.rmtree(os.path.dirname(newf))
+
+    def test_index_verify_dirs(self):
+        self.add_source(os.path.join(FIX, "dirs"))
+        task = self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
+        res = task["result"]
+        groups = [{"name": g["name"],
+                   "paths": [m["path"] for m in g["members"]]}
+                  for g in res["groups"]]
+        code, rep = self.req("POST", "/api/index/verify",
+                             {"tab": "dir", "groups": groups, "hash_mb": 1})
+        self.assertEqual(code, 200, rep)
+        st = {s["path"]: s for g in rep["groups"] for s in g["statuses"]}
+        self.assertTrue(all(s["status"] == "ok" for s in st.values()), st)
+
+        # содержимое q1/data изменилось на диске
+        q1d = os.path.join(FIX, "dirs", "q1", "data")
+        q2d = os.path.join(FIX, "dirs", "q2", "data")
+        newf = os.path.join(q1d, "new.txt")
+        try:
+            mk(newf, b"x" * 1024)
+            groups = [{"name": "data", "paths": [q1d, q2d]}]
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "dir", "groups": groups, "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            st = {s["path"]: s for g in rep["groups"] for s in g["statuses"]}
+            self.assertEqual(st[q1d]["status"], "changed")
+            self.assertTrue(st[q1d].get("rehashed"))
+            self.assertEqual(st[q2d]["status"], "ok")
+            # индекс q1/data обновлён: новый файл учтён в размере
+            d = server.STORE.get_dir(q1d)
+            self.assertEqual(d["size"], TWO_MB + 1024)
+            self.assertIn("new.txt", [e[0] for e in d["meta"]])
+        finally:
+            os.remove(newf)
+
+    def test_index_verify_dir_new(self):
+        self.add_source(os.path.join(FIX, "dirs"))
+        self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
+        q1d = os.path.join(FIX, "dirs", "q1", "data")
+        server.STORE.drop_path(q1d)  # имитируем утрату записи индекса
+        code, rep = self.req("POST", "/api/index/verify",
+                             {"tab": "dir", "groups": [{"name": "data",
+                                                        "paths": [q1d]}],
+                              "hash_mb": 1})
+        self.assertEqual(code, 200, rep)
+        s = rep["groups"][0]["statuses"][0]
+        self.assertEqual(s["status"], "new")
+        self.assertIsNotNone(server.STORE.get_dir(q1d))
 
     # ---- пауза/продолжение хэширования ----
 
     def test_checkpoint_store(self):
         server.STORE.save_paused("file", "scan_file", {"hash_mb": 1},
-                                 {"ckpt": {"done": {"a": "h"}}, "scan_result": None})
+                                 {"ckpt": {"done": {"/a": "h"}, "errors": {}},
+                                  "scan_result": None})
         rec = server.STORE.get_paused("file")
         self.assertEqual(rec["kind"], "scan_file")
-        self.assertEqual(rec["payload"]["ckpt"], {"done": {"a": "h"}})
+        self.assertEqual(rec["payload"]["ckpt"], {"done": {"/a": "h"}, "errors": {}})
         server.STORE.delete_paused("file")
         self.assertIsNone(server.STORE.get_paused("file"))
 
@@ -438,103 +573,12 @@ class TestDedup(unittest.TestCase):
         server.STORE = server.Store(self.db)
         code, st = self.req("GET", "/api/state")
         self.assertEqual(code, 200)
-        self.assertEqual(st["settings"]["file"],
-                         {"min_size_mb": 2.5, "use_date": False,
-                          "use_hash": False, "hash_mb": 7})
-
-    def test_completed_persist(self):
-        self.add_source(os.path.join(FIX, "files"))
-        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
-        rec = server.STORE.get_completed("file")
-        self.assertIsNotNone(rec)
-        self.assertEqual(len(rec["data"]["scan"]["groups"]), 2)
-        # восстановление в память после «рестарта»
-        with server._LAST_LOCK:
-            server.LAST_RESULTS["file"] = {"scan": None, "verify": None, "params": None}
-        server.STORE = server.Store(self.db)
-        server.load_persisted()
-        with server._LAST_LOCK:
-            self.assertIsNotNone(server.LAST_RESULTS["file"]["scan"])
-        code, data = self.req("GET", "/api/last?tab=file")
-        self.assertEqual(code, 200)
-        self.assertEqual(data["scan"]["group_count"], 2)
-
-    def test_completed_limit(self):
-        old = server.COMPLETED_LIMIT
-        try:
-            server.COMPLETED_LIMIT = 10
-            self.assertFalse(server.STORE.save_completed("file", {"x": "y" * 100}))
-        finally:
-            server.COMPLETED_LIMIT = old
-
-    def test_hash_prefix_larger_than_file(self):
-        self.add_source(os.path.join(FIX, "files"))
-        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
-                                    "use_hash": True, "hash_mb": 5})
-        self.assertEqual(task["state"], "done")
-        expect = hashlib.sha256(b"R" * TWO_MB).hexdigest()
-        rep = self.by_name(task["result"]["groups"], "report.pdf")
-        self.assertEqual(rep["hash"], expect)
-
-    def test_scan_files_pause_resume_unit(self):
-        class StubPause:
-            def __init__(self, n):
-                self.n = n
-                self.calls = 0
-
-            def is_set(self):
-                self.calls += 1
-                return self.calls > self.n
-
-        src = [os.path.join(FIX, "files")]
-        st = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": StubPause(2)}
-        with self.assertRaises(server.Paused) as cm:
-            server.scan_files(src, [], 0, False, st, threading.Event(),
-                              use_hash=True, hash_mb=server.ONE_MB)
-        ckpt = cm.exception.ckpt
-        self.assertEqual(len(ckpt["done"]["0"]), 2)  # 2 файла уже посчитаны
-        server.STORE.save_paused("file", "scan_file", {},
-                                 {"ckpt": ckpt, "scan_result": None})
-        loaded = server.STORE.get_paused("file")["payload"]["ckpt"]
-        st2 = {"files_seen": 0, "dirs_seen": 0, "message": "",
-               "pause": threading.Event()}
-        res2 = server.scan_files(src, [], 0, False, st2, threading.Event(),
-                                 use_hash=True, hash_mb=server.ONE_MB, resume=loaded)
-        st3 = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": None}
-        fresh = server.scan_files(src, [], 0, False, st3, threading.Event(),
-                                  use_hash=True, hash_mb=server.ONE_MB)
-        self.assertEqual(res2["groups"], fresh["groups"])
-        server.STORE.delete_paused("file")
-
-    def test_verify_pause_resume_unit(self):
-        class StubPause:
-            def __init__(self, n):
-                self.n = n
-                self.calls = 0
-
-            def is_set(self):
-                self.calls += 1
-                return self.calls > self.n
-
-        src = [os.path.join(FIX, "files")]
-        st0 = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": None}
-        scan = server.scan_files(src, [], 0, False, st0, threading.Event())
-        st = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": StubPause(1)}
-        with self.assertRaises(server.Paused) as cm:
-            server.verify_files(scan, st, threading.Event(), server.ONE_MB)
-        ckpt = cm.exception.ckpt
-        total = sum(len(v) for v in ckpt["done"].values())
-        self.assertEqual(total, 1)
-        server.STORE.save_paused("file", "verify_file", {},
-                                 {"ckpt": ckpt, "scan_result": scan})
-        st2 = {"files_seen": 0, "dirs_seen": 0, "message": "",
-               "pause": threading.Event()}
-        res2 = server.verify_files(scan, st2, threading.Event(), server.ONE_MB,
-                                   resume=server.STORE.get_paused("file")["payload"]["ckpt"])
-        st3 = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": None}
-        fresh = server.verify_files(scan, st3, threading.Event(), server.ONE_MB)
-        self.assertEqual(res2["groups"], fresh["groups"])
-        server.STORE.delete_paused("file")
+        s = st["settings"]
+        self.assertEqual(s["file"]["min_size_mb"], 2.5)
+        sh = s["shared"]
+        self.assertFalse(sh["use_date"])
+        self.assertFalse(sh["use_hash"])
+        self.assertEqual(sh["hash_mb"], 7)
 
     def test_pause_resume_api(self):
         gate = threading.Event()
@@ -560,7 +604,6 @@ class TestDedup(unittest.TestCase):
                     break
                 time.sleep(0.02)
             self.assertEqual(task["phase"], "hash")
-            # пауза в фазе обхода недоступна — здесь фаза хэша, должна пройти
             code, _ = self.req("POST", "/api/task/%s/pause" % tid)
             self.assertEqual(code, 200)
             gate.set()  # отпускаем воркер: он дохэширует файл и увидит паузу
@@ -575,12 +618,7 @@ class TestDedup(unittest.TestCase):
             # Продолжение: воркер подхватывает чекпоинт и дихэширует остаток
             code, _ = self.req("POST", "/api/task/%s/resume" % tid)
             self.assertEqual(code, 200)
-            end = time.time() + 10
-            while time.time() < end:
-                _, task = self.req("GET", "/api/task/" + tid)
-                if task["state"] != "running":
-                    break
-                time.sleep(0.02)
+            task = self.wait_task(tid)
             self.assertEqual(task["state"], "done", task.get("error"))
             self.assertTrue(task["result"]["hash_mode"])
             self.assertEqual({g["name"]: g["count"] for g in task["result"]["groups"]},
@@ -607,12 +645,15 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(st["tasks"]["file"]["id"], t["id"])
         self.assertIn(st["tasks"]["file"]["state"], ("running", "done"))
+        self.assertIn("index", st)
+        self.wait_task(t["id"])  # задача должна завершиться: H5 не допускает
+        # наложения задач одного вида со следующей проверкой
 
     def test_new_scan_invalidates_draft(self):
         server.STORE.save_paused(
             "file", "scan_file",
             {"min_size_mb": 1, "use_date": False, "use_hash": True, "hash_mb": 1},
-            {"ckpt": {"done": {}, "errors": {}, "walk_groups": []}, "scan_result": None})
+            {"ckpt": {"done": {"/a": "h"}, "errors": {}}, "scan_result": None})
         self.add_source(os.path.join(FIX, "files"))
         self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False})
         self.assertIsNone(server.STORE.get_paused("file"))
@@ -677,44 +718,735 @@ class TestDedup(unittest.TestCase):
         task = self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
         self.assertEqual(task["state"], "done", task.get("error"))
         res = task["result"]
-        # data(3072): p1/p2; sub(1024): p1/p2; data(2МБ): q1/q2
+        # C2 (эталон — «только верхний»): sub(1024) вложен в подтверждённый
+        # data(3072) — схлопнут, остаётся одна группа data
         sizes = sorted(g["size"] for g in res["groups"])
-        self.assertEqual(sizes, [1024, 3072, TWO_MB])
+        self.assertEqual(sizes, [3072, TWO_MB])
         for g in res["groups"]:
             self.assertEqual(g["count"], 2)
-
-    def test_verify_dirs(self):
-        self.add_source(os.path.join(FIX, "dirs"))
-        task = self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
-        code, v = self.req("POST", "/api/verify", {"scan_id": task["id"]})
-        self.assertEqual(code, 200, v)
-        end = time.time() + 60
-        while time.time() < end:
-            code, vt = self.req("GET", "/api/task/" + v["id"])
-            if vt["state"] != "running":
-                break
-            time.sleep(0.05)
-        self.assertEqual(vt["state"], "done", vt.get("error"))
-        vres = vt["result"]
-        for g in vres["groups"]:
-            if g["size"] == TWO_MB:
-                # q1/q2: содержимое разное → две корзины по одному каталогу
-                self.assertEqual(len(g["hashes"]), 2)
-                for h in g["hashes"]:
-                    self.assertEqual(len(h["dirs"]), 1)
-            else:
-                # p1/p2 (data и sub): идентичны → одна корзина на два каталога
-                self.assertEqual(len(g["hashes"]), 1)
-                self.assertEqual(len(g["hashes"][0]["dirs"]), 2)
 
     def test_dirs_containment_unit(self):
         # «data» и «data/level/data», «level» и «data/level» — вложенные пары
         # одинакового размера; containment-фильтр схлопывает каждую в одну →
         # групп нет вообще (без фильтра было бы две).
         st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
-        res = server.scan_dirs([os.path.join(FIX, "nest", "base")], [], 0, False,
-                               st, threading.Event())
-        self.assertEqual(res["groups"], [])
+        server.walk_index([os.path.join(FIX, "nest", "base")], [], st,
+                          threading.Event())
+        self.assertEqual(server.query_dir_groups(0, False), [])
+
+    # ---- регрессии аудита, этап 1 (C1, C2, C3, M10, H3) ----
+
+    def test_dirs_date_nested_signature(self):
+        # C1: одинаковые имя/размер и mtime верхнего каталога, но разные даты
+        # вложенных файлов — НЕ дубликаты (до исправления — ложная группа);
+        # после выравнивания вложенных дат — дубликаты
+        c1 = os.path.join(FIX, "c1")
+        a = os.path.join(c1, "A", "x", "inner.txt")
+        b = os.path.join(c1, "B", "x", "inner.txt")
+        data = b"D" * 1024
+        try:
+            mk(a, data, T - 100)
+            mk(b, data, T)
+            os.utime(os.path.dirname(a), (T, T))
+            os.utime(os.path.dirname(b), (T, T))
+            self.add_source(c1)
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": True, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 0)
+            mk(a, data, T)  # даты вложенных выровнены
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": True, "use_hash": True,
+                                        "hash_mb": 1, "walk": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 1)
+            g = res["groups"][0]
+            self.assertEqual(g["name"], "x")
+            self.assertEqual(g["count"], 2)
+        finally:
+            shutil.rmtree(c1)
+
+    def test_dirs_containment_after_hash(self):
+        # C2: родители (p1/data, p2/data) хэш-дубликатами НЕ являются (разные
+        # 0-байтовые файлы в составе), но их вложенные одноимённые каталоги —
+        # идентичны. До исправления вложенные отбрасывались кандидатами и
+        # настоящий дубликат терялся
+        c2 = os.path.join(FIX, "c2")
+        try:
+            for p, z in (("p1", "zero1.bin"), ("p2", "zero2.bin")):
+                mk(os.path.join(c2, p, "data", "data", "f.bin"), b"I" * TWO_MB)
+                mk(os.path.join(c2, p, "data", z), b"")
+            self.add_source(c2)
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 1)
+            g = res["groups"][0]
+            self.assertEqual(g["name"], "data")
+            self.assertEqual(sorted(m["path"] for m in g["members"]),
+                             sorted([os.path.join(c2, "p1", "data", "data"),
+                                     os.path.join(c2, "p2", "data", "data")]))
+        finally:
+            shutil.rmtree(c2)
+
+    def test_dir_hash_ancestor_invalidation(self):
+        # C3: правка файла на глубине 2 — хэши предков должны инвалидироваться;
+        # до исправления «Обновить индекс» оставлял предков со старым хэшем
+        # и поиск выдавал их как дубликаты
+        c3 = os.path.join(FIX, "c3")
+        try:
+            for p in ("top1", "top2"):
+                mk(os.path.join(c3, p, "data", "sub", "inner", "f.bin"),
+                   b"I" * TWO_MB, T)
+            self.add_source(c3)
+            self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                 "use_date": False, "use_hash": True, "hash_mb": 1})
+            mk(os.path.join(c3, "top1", "data", "sub", "inner", "f.bin"),
+               b"X" * TWO_MB, T + 1)
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1, "walk": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual({g["name"] for g in task["result"]["groups"]}, set())
+            # повторный поиск по индексу — те же честные результаты
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual({g["name"] for g in task["result"]["groups"]}, set())
+        finally:
+            shutil.rmtree(c3)
+
+    def test_verify_file_updates_ancestors(self):
+        # M10: точечная правка файла — meta/размер родителя и агрегат
+        # дедушки обновляются в индексе
+        files = os.path.join(FIX, "files")
+        d1f = os.path.join(files, "d1", "report.pdf")
+        ident = b"R" * TWO_MB
+        self.add_source(files)
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        root = server.STORE.get_dir(files)
+        try:
+            mk(d1f, b"Z" * (TWO_MB + 10), T + 100)
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "file", "groups": [{"name": "report.pdf",
+                                                             "paths": [d1f]}],
+                                  "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            s = rep["groups"][0]["statuses"][0]
+            self.assertEqual(s["status"], "changed")
+            self.assertTrue(s.get("rehashed"))
+            d1 = os.path.join(files, "d1")
+            d1n = server.STORE.get_dir(d1)
+            self.assertEqual(d1n["size"], TWO_MB + 10)
+            entry = [e for e in d1n["meta"] if e[0] == "report.pdf"][0]
+            self.assertEqual(entry[2], TWO_MB + 10)
+            self.assertEqual(entry[3], T + 100)
+            rootn = server.STORE.get_dir(files)
+            self.assertEqual(rootn["size"], root["size"] + 10)
+        finally:
+            mk(d1f, ident, T)
+
+    def test_verify_local_walk_keeps_globals(self):
+        # H3: точечная сверка не трогает глобальные метаданные обхода
+        files = os.path.join(FIX, "files")
+        d1f = os.path.join(files, "d1", "report.pdf")
+        ident = b"R" * TWO_MB
+        self.add_source(files)
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        src1 = server.STORE.get_meta("indexed_sources")
+        lw1 = server.STORE.get_meta("last_walk")
+        self.assertEqual(src1, [files])
+        try:
+            mk(d1f, b"Z" * TWO_MB, T + 100)
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "file", "groups": [{"name": "report.pdf",
+                                                             "paths": [d1f]}],
+                                  "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            self.assertEqual(server.STORE.get_meta("indexed_sources"), src1)
+            self.assertEqual(server.STORE.get_meta("last_walk"), lw1)
+        finally:
+            mk(d1f, ident, T)
+
+    def test_schema_migration_dsig(self):
+        # БД старой схемы (без dirs.dsig): столбец добавляется при открытии,
+        # старые строки с dsig=NULL не участвуют в use_date-группировке
+        db = os.path.join(FIX, "mig.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
+                     "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
+                     "hash TEXT, hash_mb INTEGER, updated REAL)")
+        old = os.path.join(FIX, "old", "data")
+        conn.execute("INSERT INTO dirs (path, name, size, count, mtime, meta, updated) "
+                     "VALUES (?, 'data', 10, 0, ?, '[]', 0)", (old, T))
+        conn.commit()
+        conn.close()
+        server.STORE = server.Store(db)
+        cols = [r[1] for r in server.STORE.q("PRAGMA table_info(dirs)")]
+        self.assertIn("dsig", cols)
+        self.add_source(os.path.join(FIX, "dirs"))
+        task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                    "use_date": True})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        members = [m["path"] for g in task["result"]["groups"] for m in g["members"]]
+        self.assertFalse(any(m.startswith(os.path.join(FIX, "old")) for m in members))
+
+    # ---- регрессии этапа 2 (H1, H2, H4, H5, H6) ----
+
+    def test_hash_same_second_edit(self):
+        # H6: правка файла в пределах той же секунды (размер тот же) —
+        # старый кэш по секундам жил, поиск выдавал ложный дубликат
+        h6 = os.path.join(FIX, "h6")
+        a = os.path.join(h6, "A", "f.bin")
+        b = os.path.join(h6, "B", "f.bin")
+        try:
+            mk(a, b"R" * ONE_MB)
+            mk(b, b"R" * ONE_MB)
+            self.add_source(h6)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1)
+            # правка в ту же секунду: содержимое иное, размер тот же, ns+1
+            st0 = os.stat(a)
+            mk(a, b"Q" * ONE_MB)
+            os.utime(a, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1))
+            self.assertEqual(int(os.stat(a).st_mtime), int(st0.st_mtime))
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1, "walk": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 0,
+                             task["result"]["groups"])
+        finally:
+            shutil.rmtree(h6)
+
+    def test_draft_resume_validates_checkpoint(self):
+        # H1: черновик старого формата (голые строки в done) + файл,
+        # изменённый во время паузы — продолжение обязано дихэшировать,
+        # а не доверять старому чекпоинту
+        h1 = os.path.join(FIX, "h1")
+        a = os.path.join(h1, "A", "f.bin")
+        b = os.path.join(h1, "B", "f.bin")
+        try:
+            mk(a, b"R" * ONE_MB)
+            mk(b, b"R" * ONE_MB)
+            self.add_source(h1)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1)
+            server.STORE.save_paused(
+                "file", "scan_file",
+                {"min_size_mb": 0, "use_date": False, "use_hash": True,
+                 "hash_mb": 1},
+                {"ckpt": {"done": {a: "oldhash", b: "oldhash"},
+                          "errors": {}},
+                 "scan_result": None})
+            # файл изменён во время «паузы»; индекс об изменении узнал
+            st0 = os.stat(a)
+            mk(a, b"Q" * ONE_MB)
+            os.utime(a, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1))
+            lw = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            server.walk_index([h1], [], lw, threading.Event())
+            code, t = self.req("POST", "/api/draft/file/resume")
+            self.assertEqual(code, 200, t)
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 0,
+                             task["result"]["groups"])
+        finally:
+            shutil.rmtree(h1)
+
+    def test_ckpt_done_stamp_validation(self):
+        # H1 (юнит): _clean_ckpt_done оставляет только записи, чьё
+        # состояние совпадает с текущим индексом
+        files = os.path.join(FIX, "files")
+        self.add_source(files)
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False})
+        p = os.path.join(files, "d1", "report.pdf")
+        row = server.STORE.get_file(p)
+        good = ["h1", [row["size"], row["mtime_ns"]]]
+        raw = {p: good,
+               os.path.join(files, "d2", "report.pdf"):
+                   ["h2", [row["size"], row["mtime_ns"] - 1]],
+               "/gone": "old-string"}
+        self.assertEqual(server._clean_ckpt_done(raw, "file"), {p: good})
+
+    def test_index_verify_dirs_recursive(self):
+        # H2: правка файла во вложенном каталоге (размер тот же, иное
+        # время) — старая сверка смотрела только верхний уровень и давала «ok»
+        dirs = os.path.join(FIX, "dirs")
+        p1 = os.path.join(dirs, "p1", "data")
+        p2 = os.path.join(dirs, "p2", "data")
+        b1 = os.path.join(p1, "sub", "b.txt")
+        self.add_source(dirs)
+        self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
+        mk(b1, b"b" * 1024, T + 50)  # то же содержимое и размер, новая дата
+        try:
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "dir",
+                                  "groups": [{"name": "data",
+                                              "paths": [p1, p2]}],
+                                  "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            st = {s["path"]: s for g in rep["groups"] for s in g["statuses"]}
+            self.assertEqual(st[p1]["status"], "changed")
+            self.assertTrue(st[p1].get("rehashed"))
+            self.assertEqual(st[p2]["status"], "ok")
+            row = server.STORE.get_file(b1)
+            self.assertEqual(row["mtime_ns"], (T + 50) * 10 ** 9)
+        finally:
+            mk(b1, b"b" * 1024, T)
+
+    def test_unreadable_dir_keeps_index(self):
+        # H4: недоступный каталог при обходе — запись индекса (meta, hash)
+        # не перезаписывается пустым
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root игнорирует chmod 000")
+        h4 = os.path.join(FIX, "h4")
+        lock = os.path.join(h4, "lock")
+        try:
+            mk(os.path.join(lock, "f.bin"), b"R" * TWO_MB)
+            self.add_source(h4)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            before = server.STORE.get_dir(lock)
+            os.chmod(lock, 0o000)
+            try:
+                task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                            "use_date": False, "use_hash": True,
+                                            "hash_mb": 1, "walk": True})
+                self.assertEqual(task["state"], "done", task.get("error"))
+                paths = [i["path"] for i in task["result"]["inaccessible"]]
+                self.assertIn(lock, paths)
+                after = server.STORE.get_dir(lock)
+                self.assertEqual(after["meta"], before["meta"])
+                self.assertEqual(after["hash"], before["hash"])
+            finally:
+                os.chmod(lock, 0o755)
+        finally:
+            shutil.rmtree(h4)
+
+    def test_index_ops_blocked_during_task(self):
+        # H5: пока идёт хэш-поиск, операции над индексом блокируются (409)
+        from urllib.parse import quote
+        entered = threading.Event()
+        gate = threading.Event()
+        orig = server.fast_file_hash
+
+        def gated_hash(path, prefix=server.ONE_MB):
+            entered.set()
+            gate.wait(10)
+            return orig(path, prefix)
+
+        server.fast_file_hash = gated_hash
+        files = os.path.join(FIX, "files")
+        try:
+            self.add_source(files)
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1,
+                                "use_date": False, "use_hash": True,
+                                "hash_mb": 1})
+            self.assertEqual(code, 200)
+            self.assertTrue(entered.wait(10))
+            code, b = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1,
+                                "use_date": False})
+            self.assertEqual(code, 409, b)
+            code, b = self.req("POST", "/api/index/verify",
+                               {"tab": "file",
+                                "groups": [{"name": "x", "paths": []}],
+                                "hash_mb": 1})
+            self.assertEqual(code, 409, b)
+            code, b = self.req("POST", "/api/index/delete")
+            self.assertEqual(code, 409, b)
+            code, b = self.req("DELETE", "/api/sources?path="
+                               + quote(files, safe=""))
+            self.assertEqual(code, 409, b)
+            gate.set()
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "file", "groups": [], "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            code, b = self.req("DELETE", "/api/sources?path="
+                               + quote(files, safe=""))
+            self.assertEqual(code, 200, b)
+            self.assertTrue(b["removed"])
+        finally:
+            gate.set()
+            server.fast_file_hash = orig
+
+    # ---- регрессии этапа 3 (M1, M2, M5, M7, M8, M11, M12) ----
+
+    def test_mutators_commit(self):
+        # M1: каждая мутация индекса долговечна сама по себе —
+        # проверка новым соединением к той же БД («перезапуск»)
+        files = os.path.join(FIX, "files")
+        d1 = os.path.join(files, "d1")
+        d1f = os.path.join(d1, "report.pdf")
+        self.add_source(files)
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False})
+        server.STORE.set_file_hash(d1f, "h1", 1, time.time())
+        server.STORE.set_dir_agg(d1, 42, 7)
+        s2 = server.Store(self.db)
+        self.assertEqual(s2.get_file(d1f)["hash"], "h1")
+        self.assertEqual(s2.get_dir(d1)["size"], 42)
+        server.STORE.set_dir_hash(d1, "dh", 1, time.time())
+        self.assertEqual(server.Store(self.db).get_dir(d1)["hash"], "dh")
+        server.STORE.delete_file(d1f)
+        self.assertIsNone(server.Store(self.db).get_file(d1f))
+
+    def test_settings_shared_single_key(self):
+        # M2: глобальные настройки — один ключ "shared" (последняя запись
+        # побеждает), порог — по вкладке; старые расхождения невозможны
+        files = os.path.join(FIX, "files")
+        self.add_source(files)
+        self.start_and_wait({"kind": "file", "min_size_mb": 2, "use_date": True,
+                             "use_hash": False, "hash_mb": 3})
+        self.start_and_wait({"kind": "dir", "min_size_mb": 5, "use_date": True,
+                             "use_hash": True, "hash_mb": 4})
+        server.STORE = server.Store(self.db)  # «перезапуск»
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        sh = st["settings"]["shared"]
+        self.assertEqual(sh["hash_mb"], 4)
+        self.assertTrue(sh["use_hash"])
+        self.assertEqual(st["settings"]["file"]["min_size_mb"], 2)
+        self.assertEqual(st["settings"]["dir"]["min_size_mb"], 5)
+
+    def test_invalid_inputs_rejected(self):
+        # M7: не-объектный JSON и неконечные числа — 400, а не 500
+        files = os.path.join(FIX, "files")
+        self.add_source(files)
+        for bad in ([], "x", 5):
+            code, b = self.req("POST", "/api/scan", bad)
+            self.assertEqual(code, 400, (bad, b))
+        code, b = self.req("POST", "/api/scan",
+                           {"kind": "file", "min_size_mb": float("inf")})
+        self.assertEqual(code, 400, b)
+        code, b = self.req("POST", "/api/scan",
+                           {"kind": "file", "min_size_mb": float("nan")})
+        self.assertEqual(code, 400, b)
+        code, b = self.req("POST", "/api/index/verify",
+                           {"tab": "file", "groups": [], "hash_mb": "x"})
+        self.assertEqual(code, 400, b)
+        code, b = self.req("POST", "/api/index/verify",
+                           {"tab": "file", "groups": [], "hash_mb": 0})
+        self.assertEqual(code, 400, b)
+        code, b = self.req("POST", "/api/index/verify",
+                           {"tab": "file", "groups": [], "hash_mb": 1})
+        self.assertEqual(code, 200, b)
+        # повреждённый черновик не роняет /api/state
+        server.STORE.save_paused("file", "scan_file", {}, {"ckpt": 5})
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(st["drafts"]["file"]["done"], 0)
+        # ревью: resume повреждённого черновика — 409, а не 500;
+        # ckpt не-словарь при валидных params → хэширование заново
+        server.STORE.save_paused("file", "scan_file", [], {"ckpt": 5})
+        code, b = self.req("POST", "/api/draft/file/resume")
+        self.assertEqual(code, 409, b)
+        server.STORE.save_paused(
+            "file", "scan_file",
+            {"min_size_mb": 0, "use_date": False, "use_hash": True, "hash_mb": 1},
+            {"ckpt": 5})
+        code, b = self.req("POST", "/api/draft/file/resume")
+        self.assertEqual(code, 200, b)
+        task = self.wait_task(b["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertIsNone(server.STORE.get_paused("file"))  # черновик удалён
+
+    def test_sources_symlink_overlap_rejected(self):
+        # M8: тот же реальный каталог через симлинк не принимается повторно
+        m8 = os.path.join(FIX, "m8")
+        real = os.path.join(m8, "real")
+        mk(os.path.join(real, "sub", "f.bin"), b"Z" * 1024)
+        os.symlink(real, os.path.join(m8, "link"))
+        code, b = self.req("POST", "/api/sources", {"path": real})
+        self.assertEqual(code, 200, b)
+        code, b = self.req("POST", "/api/sources",
+                           {"path": os.path.join(m8, "link")})
+        self.assertEqual(code, 400, b)
+        # вложенность через симлинк (лексически не вложено) — тоже
+        code, b = self.req("POST", "/api/sources",
+                           {"path": os.path.join(m8, "link", "sub")})
+        self.assertEqual(code, 400, b)
+        # лексическая вложенность допустима (обход защищает entered)
+        code, b = self.req("POST", "/api/sources",
+                           {"path": os.path.join(real, "sub")})
+        self.assertEqual(code, 200, b)
+
+    def test_index_delete_clears_drafts(self):
+        # M11: «Удалить индекс» очищает и черновики пауз
+        server.STORE.save_paused("file", "scan_file", {},
+                                 {"ckpt": {"done": {}, "errors": {}}})
+        code, b = self.req("POST", "/api/index/delete")
+        self.assertEqual(code, 200, b)
+        self.assertIsNone(server.STORE.get_paused("file"))
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(st["drafts"], {})
+
+    def test_dir_hash_late_exclude(self):
+        # M5: исключение, добавленное после индексации (без переобхода),
+        # учитывается хэшем каталога — старым кодом t1/data совпадал с t2/data
+        m5 = os.path.join(FIX, "m5")
+        for p in ("t1", "t2"):
+            mk(os.path.join(m5, p, "data", "keep.bin"), b"I" * TWO_MB)
+            mk(os.path.join(m5, p, "data", "junk", "drop.bin"), b"I" * TWO_MB)
+        self.add_source(m5)
+        self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False,
+                             "use_hash": True, "hash_mb": 1})
+        code, b = self.req("POST", "/api/excludes",
+                           {"path": os.path.join(m5, "t1", "data", "junk")})
+        self.assertEqual(code, 200, b)
+        task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                    "use_date": False, "use_hash": True,
+                                    "hash_mb": 1})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        # t1/data теперь хэшируется без junk → с t2/data не совпадает
+        self.assertEqual(task["result"]["group_count"], 0,
+                         task["result"]["groups"])
+
+    def test_dir_hash_resume_after_exclude(self):
+        # ревью M5: исключение, добавленное во время паузы (задача не
+        # running — POST разрешён), а затем resume: кэш хэшей сброшен
+        # (clear_dir_hashes) и excluder применён при пересчёте — иначе
+        # возобновление вернуло бы старый хэш с исключённым мусором
+        m5b = os.path.join(FIX, "m5b")
+        mk(os.path.join(m5b, "t1", "data", "keep.bin"), b"I" * TWO_MB)
+        mk(os.path.join(m5b, "t1", "data", "junk", "drop.bin"), b"")
+        mk(os.path.join(m5b, "t2", "data", "keep.bin"), b"I" * TWO_MB)
+        self.add_source(m5b)
+        body = {"kind": "dir", "min_size_mb": 0, "use_date": False,
+                "use_hash": True, "hash_mb": 1}
+        task = self.start_and_wait(body)
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 0,  # хэши с junk
+                         task["result"]["groups"])
+        # «пауза»: черновик с пустым ckpt; исключение добавлено после
+        params = {"min_size_mb": 0, "use_date": False, "use_hash": True,
+                  "hash_mb": 1}
+        server.STORE.save_paused("dir", "scan_dir", params,
+                                 {"ckpt": {"done": {}, "errors": {}}})
+        code, b = self.req("POST", "/api/excludes",
+                           {"path": os.path.join(m5b, "t1", "data", "junk")})
+        self.assertEqual(code, 200, b)
+        code, b = self.req("POST", "/api/draft/dir/resume")
+        self.assertEqual(code, 200, b)
+        task = self.wait_task(b["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 1,
+                         task["result"]["groups"])
+
+    def test_dir_hash_unambiguous_names(self):
+        # M12: \t и \n в именах больше не делают строки хэша
+        # неоднозначными (старый формат склеивал два разных поддерева)
+        m12 = os.path.join(FIX, "m12")
+        h_empty = hashlib.sha256(b"").hexdigest()
+        ta = os.path.join(m12, "a", "x")
+        tb = os.path.join(m12, "b", "x")
+        mk(os.path.join(ta, "a"), b"")
+        mk(os.path.join(ta, "b"), b"")
+        mk(os.path.join(tb, "a\t0\t%s\nb" % h_empty), b"")
+        lw = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+        server.walk_index([m12], [], lw, threading.Event())
+        st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+        cancel = threading.Event()
+        ha = server.ensure_dir_hash(ta, 1, st, cancel)
+        hb = server.ensure_dir_hash(tb, 1, st, cancel)
+        self.assertNotEqual(ha, hb)
+        # ревью (аналог M12): dsig защищён так же — имя потомка,
+        # встроенное в строку, не склеивает подписи двух поддеревьев
+        tc = os.path.join(m12, "c", "x")
+        mk(os.path.join(tc, "a\tf\t%d\nb" % T), b"")
+        lw2 = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+        server.walk_index([m12], [], lw2, threading.Event())
+        da = server.STORE.q("SELECT dsig FROM dirs WHERE path = ?", (ta,))[0][0]
+        dc = server.STORE.q("SELECT dsig FROM dirs WHERE path = ?", (tc,))[0][0]
+        self.assertNotEqual(da, dc)
+
+    # ---- регрессии этапа 4 (M6, M9, L3, L6) ----
+
+    def test_unsupported_method_json_405(self):
+        # L3: единый JSON-ответ на неподдерживаемые методы (не HTML 501)
+        r = urllib.request.Request(self.base + "/api/scan", data=b"{}",
+                                   method="PUT")
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                code, body = resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            code, body = e.code, e.read()
+        self.assertEqual(code, 405)
+        self.assertIn("error", json.loads(body.decode("utf-8")))
+        code, b = self.req("GET", "/api/scan")  # POST-only эндпоинт: 405, не 404
+        self.assertEqual(code, 405, b)
+
+    def test_group_errors_once(self):
+        # L6: ошибки группы прикрепляются один раз — к первой хэш-корзине
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root игнорирует chmod 000")
+        m6 = os.path.join(FIX, "m6e")
+        paths = {}
+        for tag, data in (("A", b"R" * ONE_MB), ("B", b"R" * ONE_MB),
+                          ("C", b"S" * ONE_MB), ("D", b"S" * ONE_MB),
+                          ("E", b"R" * ONE_MB)):
+            p = os.path.join(m6, tag, "f.bin")
+            mk(p, data)
+            paths[tag] = p
+        os.chmod(paths["E"], 0o000)
+        try:
+            self.add_source(m6)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False, "use_hash": True,
+                                        "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 2)  # корзины A,B и C,D
+            with_err = [g for g in res["groups"] if g["errors"]]
+            self.assertEqual(len(with_err), 1)
+            self.assertEqual([e["path"] for e in with_err[0]["errors"]],
+                             [paths["E"]])
+        finally:
+            os.chmod(paths["E"], 0o755)
+            shutil.rmtree(m6)
+
+    def test_sweep_dir_many_children(self):
+        # M6: десятки тысяч непосредственных детей — лимит параметров
+        # SQLite на «NOT IN (?,…)» не должен ломать обход
+        d = os.path.join(FIX, "sweep")
+        n = 33000
+        paths = [os.path.join(d, "f%05d.bin" % i) for i in range(n)]
+        with server.STORE._lock, server.STORE._conn:
+            server.STORE._conn.executemany(
+                "INSERT OR REPLACE INTO files (path, name, size, mtime, "
+                "mtime_ns, updated) VALUES (?,?,?,?,?,?)",
+                [(p, os.path.basename(p), 1, T, T * 10 ** 9, 0.0)
+                 for p in paths])
+        total = len(server.STORE.q("SELECT path FROM files"))
+        server.STORE.sweep_dir(d, paths, [])  # все встречены — не удаляем ничего
+        self.assertEqual(len(server.STORE.q("SELECT path FROM files")), total)
+        server.STORE.sweep_dir(d, paths[:100], [])
+        left = len(server.STORE.q("SELECT path FROM files"))
+        self.assertEqual(total - left, n - 100)
+
+    def test_drop_subtree_deep(self):
+        # M6: глубокая вложенность — drop_subtree не переполняет стек
+        d = os.path.join(FIX, "deep")
+        chain = d
+        rows = []
+        for i in range(1200):
+            chain = os.path.join(chain, "l%d" % i)
+            rows.append((chain, "l%d" % i, T, "[]", 0.0))
+        with server.STORE._lock, server.STORE._conn:
+            server.STORE._conn.executemany(
+                "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, updated) "
+                "VALUES (?,?,?,?,?)", rows)
+        server.STORE.sweep_dir(d, [], [])
+        left = len(server.STORE.q(
+            "SELECT path FROM dirs WHERE path = ? OR path LIKE ?",
+            (d, d + "/%")))
+        self.assertEqual(left, 0)
+
+    def test_schema_user_version(self):
+        # M9: версия схемы фиксируется в БД (текущая — 1)
+        db = os.path.join(FIX, "uv.db")
+        s = server.Store(db)
+        self.assertEqual(s.q("PRAGMA user_version")[0][0], 1)
+
+    # ---- регрессии ревью (стражи resume, dsig×исключения, C2 между
+    # корзинами, sweep_dir с корнем, keep-alive после 405) ----
+
+    def test_excludes_change_forces_rewalk_dsig(self):
+        # ревью M5: dsig зависит от списка исключений — при его смене
+        # обход принудителен, иначе дубликаты каталогов с галочкой даты
+        # пропускаются до «Обновить индекс»
+        m = os.path.join(FIX, "ex2")
+        mk(os.path.join(m, "t1", "data", "keep.bin"), b"I" * TWO_MB)
+        mk(os.path.join(m, "t1", "data", "junk", "drop.bin"), b"I" * TWO_MB)
+        mk(os.path.join(m, "t2", "data", "keep.bin"), b"I" * TWO_MB)
+        self.add_source(m)
+        body = {"kind": "dir", "min_size_mb": 0, "use_date": True,
+                "use_hash": False}
+        task = self.start_and_wait(body)
+        self.assertEqual(task["result"]["group_count"], 0,  # dsig/размер с junk
+                         task["result"]["groups"])
+        code, b = self.req("POST", "/api/excludes",
+                           {"path": os.path.join(m, "t1", "data", "junk")})
+        self.assertEqual(code, 200, b)
+        task = self.start_and_wait(body)
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 1,
+                         task["result"]["groups"])
+
+    def test_dir_containment_cross_bucket(self):
+        # ревью C2: вложенный дубликат схлопывается, даже если верхний
+        # подтвердился в другой корзине (эталон — «только верхний»)
+        m = os.path.join(FIX, "xbucket")
+        for p in ("p1", "p2"):
+            mk(os.path.join(m, p, "data", "f.bin"), b"A" * ONE_MB)
+            mk(os.path.join(m, p, "data", "inner", "g.bin"), b"B" * ONE_MB)
+        self.add_source(m)
+        task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                    "use_date": False, "use_hash": True,
+                                    "hash_mb": 1})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        res = task["result"]
+        self.assertEqual(res["group_count"], 1, res["groups"])
+        self.assertEqual([g["name"] for g in res["groups"]], ["data"])
+        # быстрый режим — то же схлопывание между группами
+        task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                    "use_date": False, "use_hash": False})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 1,
+                         task["result"]["groups"])
+
+    def test_sweep_dir_root(self):
+        # ревью: источник «/» — префикс «//» не матчил детей, строки
+        # в корне копились навсегда (ложные дубликаты)
+        with server.STORE._lock, server.STORE._conn:
+            server.STORE._conn.executemany(
+                "INSERT OR REPLACE INTO files (path, name, size, mtime, "
+                "mtime_ns, updated) VALUES (?,?,?,?,?,?)",
+                [("/old1.bin", "old1.bin", 1, T, T * 10 ** 9, 0.0),
+                 ("/old2.bin", "old2.bin", 1, T, T * 10 ** 9, 0.0),
+                 ("/deep/a.bin", "a.bin", 1, T, T * 10 ** 9, 0.0)])
+            server.STORE._conn.execute(
+                "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, "
+                "updated) VALUES (?,?,?,?,?)", ("/olddir", "olddir", T, "[]", 0.0))
+        removed = server.STORE.sweep_dir("/", [], [])
+        self.assertEqual(removed, 2)
+        files = sorted(r[0] for r in server.STORE.q("SELECT path FROM files"))
+        self.assertEqual(files, ["/deep/a.bin"])  # не прямой ребёнок — не тронут
+        dirs = server.STORE.q("SELECT path FROM dirs WHERE path LIKE '/%'")
+        self.assertEqual([r[0] for r in dirs], [])  # /olddir со поддеревом
+
+    def test_keepalive_after_405(self):
+        # ревью: 405 без дренажа тела портит следующий запрос на том же
+        # keep-alive-соединении
+        import http.client
+        port = int(self.base.rsplit(":", 1)[1])
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("PUT", "/api/scan", body=b"x" * 32,
+                     headers={"Content-Type": "application/json"})
+        r = conn.getresponse()
+        r.read()
+        self.assertEqual(r.status, 405)
+        conn.request("GET", "/api/state")
+        r2 = conn.getresponse()
+        body2 = r2.read()
+        self.assertEqual(r2.status, 200)
+        json.loads(body2.decode("utf-8"))
+        conn.close()
 
     # ---- отмена и хранилище ----
 
@@ -723,9 +1455,7 @@ class TestDedup(unittest.TestCase):
         cancel = threading.Event()
         cancel.set()
         with self.assertRaises(server.Cancelled):
-            server.scan_files([FIX], [], 0, False, st, cancel)
-        with self.assertRaises(server.Cancelled):
-            server.scan_dirs([FIX], [], 0, False, st, cancel)
+            server.walk_index([FIX], [], st, cancel)
 
     def test_persistence(self):
         db = os.path.join(FIX, "persist.db")

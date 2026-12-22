@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>Поиск дубликатов</h1>
-  <div class="sub">файлы и каталоги · быстрый поиск → подтверждение хэшем первых N МБ</div>
+  <div class="sub">файлы и каталоги · индекс проиндексированных файлов · хэш первых N МБ по требованию</div>
 </header>
 
 <main>
@@ -42,7 +42,7 @@
       <input type="number" id="hash-mb" value="1" min="1" step="1">
       <span>МБ</span>
     </label>
-    <div class="hint" id="hash-hint">Если галочка установлена, «Найти дубликаты» сразу подтверждает кандидатов хэшем первых N МБ (для файлов короче N — всего файла); расширенная проверка после поиска не показывается. Для каталогов хэшируется структура: пути, размеры и хэши первых N МБ вложенных файлов.</div>
+    <div class="hint" id="hash-hint">Если галочка установлена, «Найти дубликаты» подтверждает кандидатов хэшем первых N МБ (для файлов короче N — всего файла); хэши берутся из индекса, если они посчитаны при том же N, иначе dosчитываются только для кандидатов. Для каталогов хэшируется структура: пути, размеры и хэши первых N МБ вложенных файлов.</div>
     <div class="hint" id="db-warn" hidden>Внимание: настройки не сохраняются (База данных недоступна для записи).</div>
   </section>
 
@@ -50,7 +50,7 @@
   <div class="exportbar">
     <button class="btn" id="export-csv">Экспорт CSV</button>
     <button class="btn" id="export-json">Экспорт JSON</button>
-    <span class="hint">полный детальный результат всех выполненных режимов поиска (файлы и/или каталоги); файл скачается в браузер</span>
+    <span class="hint">результаты текущего поиска (файлы и/или каталоги); файл скачается в браузер</span>
   </div>
 
   <!-- Вкладки-закладки единой секции -->
@@ -67,7 +67,11 @@
           <input type="number" id="file-min" value="1" min="0" step="0.1">
         </label>
         <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
+        <button class="btn" id="file-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
+        <button class="btn" id="file-check" title="Точечная сверка найденных групп с диском">Проверить актуальность найденных</button>
+        <button class="btn danger" id="file-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
       </div>
+      <div class="hint" id="file-fresh" hidden></div>
       <div class="progress" id="file-progress" hidden>
         <div class="bar"><div class="bar-fill indet"></div></div>
         <div class="ptext"><span id="file-ptext"></span>
@@ -83,7 +87,11 @@
           <input type="number" id="dir-min" value="1" min="0" step="0.1">
         </label>
         <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
+        <button class="btn" id="dir-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
+        <button class="btn" id="dir-check" title="Точечная сверка найденных групп с диском">Проверить актуальность найденных</button>
+        <button class="btn danger" id="dir-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
       </div>
+      <div class="hint" id="dir-fresh" hidden></div>
       <div class="progress" id="dir-progress" hidden>
         <div class="bar"><div class="bar-fill indet"></div></div>
         <div class="ptext"><span id="dir-ptext"></span>
@@ -113,7 +121,7 @@
   </div>
 </div>
 
-<footer class="foot">Расширенная проверка и хэш-режим: SHA-256 от первых N МБ каждого файла — это не полная побайтовая идентичность.</footer>
+<footer class="foot">Хэш-режим: SHA-256 от первых N МБ каждого файла — это не полная побайтовая идентичность.</footer>
 <script src="/app.js"></script>
 </body>
 </html>

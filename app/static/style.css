@@ -74,6 +74,10 @@ main { max-width: 1150px; margin: 18px auto 40px; padding: 0 16px; }
   padding: 9px 18px; font-weight: 600;
 }
 .btn.primary:hover { background: #1d49bd; }
+.btn.danger {
+  background: #b3282e; border-color: #b3282e; color: #fff;
+}
+.btn.danger:hover { background: #921e23; }
 
 .tabswrap { margin-top: 18px; }
 .tabs {
@@ -162,6 +166,8 @@ main { max-width: 1150px; margin: 18px auto 40px; padding: 0 16px; }
 .errlines { padding: 6px 12px; font-size: 12px; color: #b02a2a; }
 .draftbox { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .draftbox span { flex: 1 1 auto; }
+.relev ul { margin: 6px 0 0; padding-left: 18px; }
+.relev li { word-break: break-all; }
 
 .modal {
   position: fixed; inset: 0; background: rgba(15, 23, 42, .45);
