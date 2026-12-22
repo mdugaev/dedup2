@@ -380,12 +380,13 @@ function updateScanButton(kind) {
   btn.disabled = job.active && !job.paused;
 }
 
-// Галочки, поле МБ, мин. размер и пикер источников блокируются,
+// Галочки, мин. размер и пикер источников блокируются,
 // пока есть активная или приостановленная задача.
+// Поле N МБ активно всегда: изменение во время задачи её не ломает
+// (задача использует N, зафиксированный на старте).
 function lockUI() {
   const locked = anyActive();
   $("use-date").disabled = locked;
-  $("hash-mb").disabled = locked;
   $("file-min").disabled = locked;
   $("dir-min").disabled = locked;
   $("btn-add-source").disabled = locked;
