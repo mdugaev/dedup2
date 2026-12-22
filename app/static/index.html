@@ -91,6 +91,11 @@
         <button class="btn" id="dir-check" title="Точечная сверка найденных групп с диском">Проверить актуальность найденных</button>
         <button class="btn danger" id="dir-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
       </div>
+      <label class="checkline">
+        <input type="checkbox" id="dir-ignore-names">
+        Игнорировать имена папок
+      </label>
+      <div class="hint" id="dir-ignore-hint">Имя корня не участвует в сравнении: в группу попадают папки с одинаковым вложенным составом (с галочкой «Учитывать дату» — имя+тип+дата вложенных элементов, без неё — имя+тип+размер). Группы — кандидаты: равенство содержимого подтверждает контрольная сумма (общая галочка «Рассчитывать контрольную сумму» выше).</div>
       <div class="hint" id="dir-fresh" hidden></div>
       <div class="progress" id="dir-progress" hidden>
         <div class="bar"><div class="bar-fill indet"></div></div>

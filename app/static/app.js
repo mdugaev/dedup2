@@ -94,6 +94,8 @@ function applySettings(settings) {
   $("use-date").checked = !!shared.use_date;
   $("use-hash").checked = !!shared.use_hash;
   if (shared.hash_mb !== undefined) $("hash-mb").value = shared.hash_mb;
+  // «Игнорировать имена папок» — настройка только вкладки каталогов
+  $("dir-ignore-names").checked = !!(settings.dir || {}).ignore_names;
 }
 
 // Пометка свежести индекса
@@ -409,6 +411,7 @@ function updateScanButton(kind) {
 function lockUI() {
   const locked = anyActive();
   $("use-date").disabled = locked;
+  $("dir-ignore-names").disabled = locked;
   $("file-min").disabled = locked;
   $("dir-min").disabled = locked;
   $("btn-add-source").disabled = locked;
@@ -426,7 +429,8 @@ function scanParams(kind, walk) {
   const mb = hashField();
   if (mb === null) return null;
   return { kind: kind, min_size_mb: minRaw, use_date: $("use-date").checked,
-           use_hash: $("use-hash").checked, hash_mb: mb, walk: !!walk };
+           use_hash: $("use-hash").checked, hash_mb: mb, walk: !!walk,
+           ignore_names: kind === "dir" && $("dir-ignore-names").checked };
 }
 
 async function startScan(kind) {

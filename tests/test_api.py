@@ -1358,10 +1358,10 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(left, 0)
 
     def test_schema_user_version(self):
-        # M9: версия схемы фиксируется в БД (текущая — 1)
+        # M9: версия схемы фиксируется в БД (текущая — 2: backfill nsig)
         db = os.path.join(FIX, "uv.db")
         s = server.Store(db)
-        self.assertEqual(s.q("PRAGMA user_version")[0][0], 1)
+        self.assertEqual(s.q("PRAGMA user_version")[0][0], 2)
         # производительность: WAL + synchronous=NORMAL (fsync не на
         # каждый коммит — обход тысяч файлов не должен занимать минуты)
         self.assertEqual(s.q("PRAGMA journal_mode")[0][0].lower(), "wal")
@@ -1601,6 +1601,150 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(store.list("sources"), ["/tmp-x"])
         store.remove("sources", "/tmp-x")
         self.assertEqual(store.list("sources"), [])
+
+
+    # ---- «Игнорировать имена папок» (nsig): группировка без имени корня ----
+
+    def test_dirs_ignore_names_renamed_root(self):
+        # переименованный корень при идентичных внутренностях: быстрый ключ
+        # (подпись вложенных элементов) не содержит имени корня — пара найдена;
+        # без галочки именованный ключ её не находит
+        m = os.path.join(FIX, "ign")
+        a = b"a" * 2048
+        b = b"b" * 1024
+        for root in ("Париж 2026", "Путешествие 2026 в Париж"):
+            mk(os.path.join(m, root, "data", "a.txt"), a)
+            mk(os.path.join(m, root, "data", "sub", "b.txt"), b)
+        self.add_source(m)
+        body = {"kind": "dir", "min_size_mb": 0, "use_date": False,
+                "ignore_names": True}
+        task = self.start_and_wait(body)
+        self.assertEqual(task["state"], "done", task.get("error"))
+        res = task["result"]
+        # C2: вложенные data/sub схлопнуты в верхний дубликат — одна группа
+        self.assertEqual(res["group_count"], 1, res["groups"])
+        g = res["groups"][0]
+        self.assertEqual(g["count"], 2)
+        self.assertEqual(sorted(x["path"] for x in g["members"]),
+                         sorted([os.path.join(m, "Париж 2026"),
+                                 os.path.join(m, "Путешествие 2026 в Париж")]))
+        # галочка сохранена с настройкой вкладки
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertTrue(st["settings"]["dir"]["ignore_names"])
+        # дата ВКЛ — тот же безымянный ключ по dsig (даты вложенных выровнены)
+        task = self.start_and_wait(dict(body, use_date=True))
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 1,
+                         task["result"]["groups"])
+        # без галочки — именованный ключ: корни с разными именами не группа,
+        # видны только одноимённые вложенные (data); sub схлопнут в data (C2)
+        task = self.start_and_wait(dict(body, ignore_names=False))
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual([g["name"] for g in task["result"]["groups"]], ["data"])
+
+    def test_dirs_ignore_names_false_totals(self):
+        # тоталы (размер+число файлов) — НЕ ключ: деревья с равным тоталом и
+        # разными именами вложенных не склеиваются (nsig содержит имена и размеры)
+        m = os.path.join(FIX, "ftot")
+        mk(os.path.join(m, "A", "x.txt"), b"x" * 1024)
+        mk(os.path.join(m, "A", "y.txt"), b"y" * 2048)
+        mk(os.path.join(m, "B", "p.txt"), b"p" * 2048)
+        mk(os.path.join(m, "B", "q.txt"), b"q" * 1024)
+        self.add_source(m)
+        body = {"kind": "dir", "min_size_mb": 0, "use_date": False,
+                "ignore_names": True}
+        task = self.start_and_wait(body)
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 0, task["result"]["groups"])
+        # дата ВКЛ — dsig тоже содержит имена → групп нет
+        task = self.start_and_wait(dict(body, use_date=True))
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 0, task["result"]["groups"])
+
+    def test_dirs_ignore_names_hash_confirms(self):
+        # существующий хэш-путь подтверждает/отвергает безымянные группы:
+        # одинаковые имя+размер внутри, разное содержимое — отвергнуты;
+        # после выравнивания содержимого — подтверждены (в группе есть хэш)
+        m = os.path.join(FIX, "ignh")
+        mk(os.path.join(m, "A", "f.bin"), b"R" * TWO_MB)
+        mk(os.path.join(m, "B", "f.bin"), b"S" * TWO_MB)
+        self.add_source(m)
+        body = {"kind": "dir", "min_size_mb": 0, "use_date": False,
+                "ignore_names": True, "use_hash": True, "hash_mb": 1}
+        task = self.start_and_wait(body)
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 0, task["result"]["groups"])
+        # mtime смещён — иначе правка в ту же секунду не инвалидирует хэш (H6)
+        mk(os.path.join(m, "B", "f.bin"), b"R" * TWO_MB, T + 1)
+        task = self.start_and_wait(dict(body, walk=True))
+        self.assertEqual(task["state"], "done", task.get("error"))
+        res = task["result"]
+        self.assertEqual(res["group_count"], 1, res["groups"])
+        g = res["groups"][0]
+        self.assertTrue(g.get("hash"))
+        self.assertEqual(sorted(x["path"] for x in g["members"]),
+                         sorted([os.path.join(m, "A"), os.path.join(m, "B")]))
+
+    def test_nsig_backfill_migration(self):
+        # БД старой схемы (без dsig/nsig): столбцы добавляются, nsig дособирается
+        # один раз из meta без обращения к диску; гейт user_version — повторного
+        # бэкфилла при следующих стартах нет
+        db = os.path.join(FIX, "mig2.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
+                     "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
+                     "hash TEXT, hash_mb INTEGER, updated REAL)")
+        meta = json.dumps([["data", "d", 0, T], ["f.txt", "f", 10, T]])
+        leaf = json.dumps([["f.txt", "f", 10, T]])
+        for p in ("/x/A", "/x/B"):
+            conn.execute("INSERT INTO dirs (path, name, size, count, mtime, "
+                         "meta, updated) VALUES (?, ?, 10, 1, ?, ?, 0)",
+                         (p, os.path.basename(p), T, meta))
+            conn.execute("INSERT INTO dirs (path, name, size, count, mtime, "
+                         "meta, updated) VALUES (?, ?, 10, 0, ?, ?, 0)",
+                         (p + "/data", "data", T, leaf))
+        conn.commit()
+        conn.close()
+        server.STORE = server.Store(db)
+        self.assertEqual(server.STORE.q("PRAGMA user_version")[0][0], 2)
+        sigs = dict(server.STORE.q("SELECT path, nsig FROM dirs"))
+        self.assertIsNotNone(sigs["/x/A"])
+        # meta совпадают → подписи совпадают: пара найдена без обхода диска
+        self.assertEqual(sigs["/x/A"], sigs["/x/B"])
+        groups = server.query_dir_groups(0, False, ignore_names=True)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0][1]), 2)
+        # гейт: user_version=2 и NULL nsig — бэкфилл НЕ выполняется
+        db2 = os.path.join(FIX, "mig3.db")
+        conn = sqlite3.connect(db2)
+        conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
+                     "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
+                     "hash TEXT, hash_mb INTEGER, updated REAL, dsig TEXT, "
+                     "nsig TEXT)")
+        conn.execute("INSERT INTO dirs (path, name, size, count, mtime, meta, "
+                     "updated) VALUES ('/y/A', 'A', 10, 0, ?, ?, 0)", (T, meta))
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+        conn.close()
+        s2 = server.Store(db2)
+        self.assertIsNone(s2.q("SELECT nsig FROM dirs WHERE path = '/y/A'")[0][0])
+
+    def test_nsig_invalidation_ancestors(self):
+        # invalidate_ancestors сбрасывает nsig вместе с hash/dsig: иначе
+        # старая подпись предка склеивала бы изменённое поддерево
+        m = os.path.join(FIX, "ninv")
+        f = os.path.join(m, "p1", "data", "f.bin")
+        mk(f, b"I" * 1024)
+        self.add_source(m)
+        self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
+        p = os.path.join(m, "p1")
+        row = server.STORE.q("SELECT nsig, dsig, hash FROM dirs WHERE path = ?", (p,))
+        self.assertEqual(len(row), 1)
+        self.assertIsNotNone(row[0][0])
+        server.STORE.invalidate_ancestors(f)
+        row = server.STORE.q("SELECT nsig, dsig, hash FROM dirs WHERE path = ?", (p,))
+        self.assertEqual(row[0], (None, None, None))
 
 
 if __name__ == "__main__":

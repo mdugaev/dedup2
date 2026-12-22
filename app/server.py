@@ -156,26 +156,35 @@ class Store:
 
     def _ensure_schema(self):
         """Идемпотентная миграция: БД, созданной старой версией, могут не
-        иметь столбцов dirs.dsig (датовая подпись вложенных элементов, C1)
-        и files.mtime_ns (субсекундное время для инвалидации хэшей, H6).
+        иметь столбцов dirs.dsig (датовая подпись вложенных элементов, C1),
+        dirs.nsig (подпись «имена+размеры без дат» для режима игнорирования
+        имён) и files.mtime_ns (субсекундное время для инвалидации хэшей, H6).
         У старых строк значения останутся NULL: dsig — не участвует в
         use_date-группировке до полного переобхода; mtime_ns — при первом
-        же обходе проставится, хэши пересчитаются."""
+        же обходе проставится, хэши пересчитаются; nsig — дособирается
+        один раз из dirs.meta под гейтом user_version (без обращения к диску)."""
         try:
             cols = [r[1] for r in self._conn.execute("PRAGMA table_info(dirs)")]
             if "dsig" not in cols:
                 self._conn.execute("ALTER TABLE dirs ADD COLUMN dsig TEXT")
+                self._conn.commit()
+            if "nsig" not in cols:
+                self._conn.execute("ALTER TABLE dirs ADD COLUMN nsig TEXT")
                 self._conn.commit()
             fcols = [r[1] for r in self._conn.execute("PRAGMA table_info(files)")]
             if "mtime_ns" not in fcols:
                 self._conn.execute("ALTER TABLE files ADD COLUMN mtime_ns INTEGER")
                 self._conn.commit()
             ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if ver < 1:  # M9: версия схемы (текущая — 1)
+            if ver < 1:  # M9: версия схемы (текущая — 2)
                 self._conn.execute("PRAGMA user_version = 1")
                 self._conn.commit()
+            if ver < 2:  # nsig: одноразовый backfill NULL-строк из meta
+                self._backfill_nsig()
+                self._conn.execute("PRAGMA user_version = 2")
+                self._conn.commit()
         except sqlite3.Error as e:
-            log("ВНИМАНИЕ: не удалось применить схему (H6/C1): %s" % e)
+            log("ВНИМАНИЕ: не удалось применить схему (H6/C1/nsig): %s" % e)
 
     def list(self, table):
         with self._lock:
@@ -300,16 +309,56 @@ class Store:
                                (dsig, path))
             self._conn.commit()
 
+    def set_dir_nsig(self, path, nsig):
+        with self._lock:
+            self._conn.execute("UPDATE dirs SET nsig = ? WHERE path = ?",
+                               (nsig, path))
+            self._conn.commit()
+
+    def _backfill_nsig(self):
+        """Одноразовый (гейт user_version) расчёт dirs.nsig для строк,
+        записанных до появления столбца, из dirs.meta — без обращения к
+        диску. Подпись строится снизу вверх: дети раньше родителей (пути
+        больше глубины — раньше). Пропавшие/NULL-дети ведут себя как в
+        обходе: их поддерево в подпись не входит."""
+        rows = self._conn.execute(
+            "SELECT path, meta FROM dirs WHERE nsig IS NULL").fetchall()
+        rows.sort(key=lambda r: r[0].count("/"), reverse=True)
+        nlines = {}
+        for path, meta_json in rows:
+            try:
+                meta = json.loads(meta_json) if meta_json else []
+            except (TypeError, ValueError):
+                meta = []
+            lines = []
+            base = path.rstrip("/")
+            for name, kind, size, _m in meta:
+                pl = "%s\t%s\t%d" % (name, kind, size)
+                lines.append("%d\t%s" % (len(pl.encode("utf-8")), pl))
+                if kind == "d":
+                    cl = nlines.get(base + "/" + name)
+                    if cl is not None:
+                        for ln in cl:
+                            dl = name + "/" + ln
+                            lines.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
+            lines.sort()
+            nlines[path] = lines
+            self._conn.execute(
+                "UPDATE dirs SET nsig = ? WHERE path = ?",
+                (hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest(),
+                 path))
+        self._conn.commit()
+
     def invalidate_ancestors(self, path):
-        """Сбросить хэши и датовые подписи всех каталогов-предков path (C3).
-        Изменение потомков на глубине не меняет meta/ctime самого предка,
-        но делает его кэш недействительным."""
+        """Сбросить хэши, датовые и безымянные подписи всех каталогов-предков
+        path (C3). Изменение потомков на глубине не меняет meta/ctime самого
+        предка, но делает его кэш недействительным."""
         with self._lock:
             p = os.path.dirname(path.rstrip("/"))
             while p:
                 self._conn.execute(
-                    "UPDATE dirs SET hash = NULL, hash_mb = NULL, dsig = NULL "
-                    "WHERE path = ?", (p,))
+                    "UPDATE dirs SET hash = NULL, hash_mb = NULL, dsig = NULL, "
+                    "nsig = NULL WHERE path = ?", (p,))
                 nxt = os.path.dirname(p)
                 if nxt == p:
                     break
@@ -457,9 +506,13 @@ class Store:
 
     def clear_dir_hashes(self):
         """M5: список исключений изменился — кэши хэшей каталогов могли
-        быть посчитаны с другим набором исключений; сбрасываем их."""
+        быть посчитаны с другим набором исключений; сбрасываем их. nsig
+        тоже сбрасывается: он зависит от набора исключений (пропущенные
+        при обходе поддерева меняют подпись); до переобхода строки с
+        NULL в безымянную группировку не попадают."""
         with self._lock:
-            self._conn.execute("UPDATE dirs SET hash = NULL, hash_mb = NULL")
+            self._conn.execute("UPDATE dirs SET hash = NULL, hash_mb = NULL, "
+                               "nsig = NULL")
             self._conn.commit()
 
     def set_meta(self, key, value):
@@ -532,12 +585,14 @@ def fast_file_hash(path, prefix=ONE_MB):
 
 def walk_index(sources, excludes, st, cancel, local=False):
     """Метаданные-обход источников: обновляет индекс файлов и каталогов.
-    Хэши НЕ считаются — только размер/время/состав каталогов и датовая
-    подпись dsig (C1). Зачистка «не увиденного» выполняется только для
-    успешно прочитанных каталогов, чтобы примонтированный позже том не стёр
-    чужую часть индекса. local=True — точечный обход поддерева (сверка,
-    H3): глобальные метаданные обхода (indexed_sources/last_walk) не
-    трогаются, глобальные исключения применяются."""
+    Хэши НЕ считаются — только размер/время/состав каталогов, датовая
+    подпись dsig (C1) и безымянная подпись nsig (имена+размеры вложенных,
+    без дат — для режима игнорирования имён). Зачистка «не увиденного»
+    выполняется только для успешно прочитанных каталогов, чтобы
+    примонтированный позже том не стёр чужую часть индекса.
+    local=True — точечный обход поддерева (сверка, H3): глобальные
+    метаданные обхода (indexed_sources/last_walk) не трогаются, глобальные
+    исключения применяются."""
     if local:
         excludes = sorted(set(excludes) | set(STORE.list("excludes")))
     excluded = make_excluder(excludes)
@@ -551,6 +606,8 @@ def walk_index(sources, excludes, st, cancel, local=False):
     dmeta = {}    # path -> meta непосредственных детей
     dread = {}    # path -> каталог успешно прочитан
     dlines = {}   # path -> строки всех вложенных элементов (для dsig)
+    nlines = {}   # path -> строки всех вложенных элементов (для nsig:
+                  # имя+тип+размер, без дат — режим игнорирования имён)
     while stack:
         if cancel.is_set():
             raise Cancelled()
@@ -629,22 +686,33 @@ def walk_index(sources, excludes, st, cancel, local=False):
         STORE.set_dir_agg(d, s, c)
         kmap = {os.path.basename(k): k for k in children[d]}
         lines = []
-        for name, kind, _size, m in dmeta[d]:
+        nls = []
+        for name, kind, size, m in dmeta[d]:
             # ревью (аналог M12): префикс длины делает строку
             # неоднозначной только при равных кортежах — \t и \n в
             # именах не склеивают разные поддерева в одну подпись
             pl = "%s\t%s\t%d" % (name, kind, m)
             lines.append("%d\t%s" % (len(pl.encode("utf-8")), pl))
+            npl = "%s\t%s\t%d" % (name, kind, size)
+            nls.append("%d\t%s" % (len(npl.encode("utf-8")), npl))
             if kind == "d":
                 kp = kmap.get(name)
                 if kp is not None and kp in dlines:
                     for ln in dlines[kp]:
                         dl = name + "/" + ln
                         lines.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
+                if kp is not None and kp in nlines:
+                    for ln in nlines[kp]:
+                        dl = name + "/" + ln
+                        nls.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
         lines.sort()
         STORE.set_dir_dsig(d, hashlib.sha256(
             "\n".join(lines).encode("utf-8")).hexdigest())
         dlines[d] = lines
+        nls.sort()
+        STORE.set_dir_nsig(d, hashlib.sha256(
+            "\n".join(nls).encode("utf-8")).hexdigest())
+        nlines[d] = nls
     if not local:
         STORE.set_meta("indexed_sources", sorted(sources))
         STORE.set_meta("last_walk", now)
@@ -688,40 +756,65 @@ def _nested_under(path, prefixes):
     return False
 
 
-def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False):
+def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
+                     ignore_names=False):
     """Кандидаты из индекса каталогов.
     use_date — группировка по датовой подписи dsig: mtime ВСЕХ вложенных
     элементов, а не только верхнего каталога (C1); строки со старым
     индексом (dsig IS NULL) не участвуют до полного переобхода.
+    ignore_names — имя корня НЕ входит в ключ («Игнорировать имена папок»):
+    группировка по размеру и подписи вложенных элементов (dsig при use_date,
+    nsig — имена+размеры без дат — иначе); строки с NULL-подписью не
+    участвуют. Быстрый режим остаётся генератором КАНДИДАТОВ; равенство
+    содержимого доказывает хэш-путь (hash_mode).
     hash_mode=True — containment на стадии кандидатов НЕ применяется (C2):
     вложенные члены отбрасываются после хэширования по подтверждённым
     корзинам; в быстром режиме схлопывание выполняется здесь. В обоих
     режимах вложенность схлопывается между любыми группами (ревью C2:
     эталон — «показывать только верхний дубликат»)."""
     excluded = make_excluder(excludes)
-    if use_date:
-        rows = STORE.q(
-            "SELECT name, size, dsig, COUNT(*) c FROM dirs "
-            "WHERE size > ? AND dsig IS NOT NULL "
-            "GROUP BY name, size, dsig HAVING c >= 2 ORDER BY name, size",
-            (min_bytes,))
-    else:
-        rows = STORE.q(
-            "SELECT name, size, MAX(mtime), COUNT(*) c FROM dirs WHERE size > ? "
-            "GROUP BY name, size HAVING c >= 2 ORDER BY name, size", (min_bytes,))
     cands = []
-    for name, size, sig, _c in rows:
+    if ignore_names:
+        sig = "dsig" if use_date else "nsig"
+        rows = STORE.q(
+            "SELECT size, MAX(mtime), %s, COUNT(*) c FROM dirs "
+            "WHERE size > ? AND %s IS NOT NULL "
+            "GROUP BY size, %s HAVING c >= 2 ORDER BY size" % (sig, sig, sig),
+            (min_bytes,))
+        for size, _mtime, s, _c in rows:
+            members = STORE.q(
+                "SELECT path, size, count, mtime FROM dirs "
+                "WHERE size = ? AND %s = ? ORDER BY path" % sig, (size, s))
+            members = [m for m in members if not excluded(m[0])]
+            if len(members) >= 2:
+                # имя группы — имя первого члена (сортировка по пути
+                # детерминирована); сами пути видны в составе группы
+                cands.append(((os.path.basename(members[0][0]), size, None),
+                              members))
+    else:
         if use_date:
-            members = STORE.q(
-                "SELECT path, size, count, mtime FROM dirs "
-                "WHERE name = ? AND size = ? AND dsig = ? ORDER BY path",
-                (name, size, sig))
+            rows = STORE.q(
+                "SELECT name, size, dsig, COUNT(*) c FROM dirs "
+                "WHERE size > ? AND dsig IS NOT NULL "
+                "GROUP BY name, size, dsig HAVING c >= 2 ORDER BY name, size",
+                (min_bytes,))
         else:
-            members = STORE.q(
-                "SELECT path, size, count, mtime FROM dirs "
-                "WHERE name = ? AND size = ? ORDER BY path", (name, size))
-        members = [m for m in members if not excluded(m[0])]
-        cands.append(((name, size, None), members))
+            rows = STORE.q(
+                "SELECT name, size, MAX(mtime), COUNT(*) c FROM dirs "
+                "WHERE size > ? GROUP BY name, size HAVING c >= 2 "
+                "ORDER BY name, size", (min_bytes,))
+        for name, size, sig, _c in rows:
+            if use_date:
+                members = STORE.q(
+                    "SELECT path, size, count, mtime FROM dirs "
+                    "WHERE name = ? AND size = ? AND dsig = ? ORDER BY path",
+                    (name, size, sig))
+            else:
+                members = STORE.q(
+                    "SELECT path, size, count, mtime FROM dirs "
+                    "WHERE name = ? AND size = ? ORDER BY path", (name, size))
+            members = [m for m in members if not excluded(m[0])]
+            cands.append(((name, size, None), members))
     if hash_mode:
         return [(gk, ms) for gk, ms in cands if len(ms) >= 2]
     # быстрый режим: схлопывание вложенности между группами (ревью C2) —
@@ -981,6 +1074,7 @@ def scan_task(t):
     min_bytes = int(Decimal(str(params.get("min_size_mb", 0))) * ONE_MB)
     use_date = bool(params.get("use_date"))
     use_hash = bool(params.get("use_hash"))
+    ignore_names = bool(params.get("ignore_names"))  # только для вкладки dir
     hash_mb = int(params.get("hash_mb", 1))
     sources = STORE.list("sources")
     excludes = STORE.list("excludes")
@@ -995,7 +1089,8 @@ def scan_task(t):
     if kind == "file":
         cands = query_file_groups(min_bytes, use_date, excludes)
     else:
-        cands = query_dir_groups(min_bytes, use_date, excludes, hash_mode=use_hash)
+        cands = query_dir_groups(min_bytes, use_date, excludes, hash_mode=use_hash,
+                                 ignore_names=ignore_names)
     if use_hash:
         hashed = hash_groups(kind, cands, hash_mb, t, t["cancel"],
                              resume=t.get("resume"),
@@ -1596,7 +1691,11 @@ class Handler(BaseHTTPRequestHandler):
         for k in ("file", "dir"):
             s = STORE.get_setting(k)
             s = s if isinstance(s, dict) else {}
-            settings[k] = {"min_size_mb": s.get("min_size_mb", 0)}
+            st = {"min_size_mb": s.get("min_size_mb", 0)}
+            if k == "dir":
+                # «Игнорировать имена папок» — настройка только вкладки dir
+                st["ignore_names"] = bool(s.get("ignore_names"))
+            settings[k] = st
         return {"sources": STORE.list("sources"),
                 "excludes": STORE.list("excludes"),
                 "db_persistent": STORE.persistent,
@@ -1657,7 +1756,8 @@ class Handler(BaseHTTPRequestHandler):
     CSV_HEADER = ["exported_at", "kind", "group_id", "group_name", "group_size_bytes",
                   "group_date", "min_size_mb", "use_date", "use_hash", "hash_mb",
                   "verified", "member_path", "member_size_bytes", "member_files_count",
-                  "member_mtime", "hash", "hash_prefix_mb", "match_count", "note"]
+                  "member_mtime", "hash", "hash_prefix_mb", "match_count", "note",
+                  "ignore_names"]
 
     def _export(self, fmt):
         if fmt not in ("csv", "json"):
@@ -1699,9 +1799,12 @@ class Handler(BaseHTTPRequestHandler):
                                    for m in g["members"]]
                     for path, size, cnt, mtime in entries:
                         w.writerow(base + [path, size, cnt, mtime, h, prefix_mb,
-                                           g["count"], ""])
+                                           g["count"], "",
+                                           params.get("ignore_names", "")])
                     for e in g.get("errors", []):
-                        w.writerow(base + [e["path"], "", "", "", "", "", "", e["error"]])
+                        w.writerow(base + [e["path"], "", "", "", "", "", "",
+                                           e["error"],
+                                           params.get("ignore_names", "")])
             body = ("\ufeff" + buf.getvalue()).encode("utf-8")
             ctype = "text/csv; charset=utf-8"
             fname = "dedup-export-%s.csv" % ts
@@ -1741,6 +1844,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "минимальный размер должен быть числом ≥ 0")
         use_date = bool(body.get("use_date"))
         use_hash = bool(body.get("use_hash"))
+        # «Игнорировать имена папок» — галочка вкладки dir; для file игнорируется
+        ignore_names = bool(body.get("ignore_names"))
         try:
             hash_mb = int(body.get("hash_mb", 1))
         except (TypeError, ValueError, OverflowError):
@@ -1749,7 +1854,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
 
         params = {"min_size_mb": min_mb, "use_date": use_date,
-                  "use_hash": use_hash, "hash_mb": hash_mb}
+                  "use_hash": use_hash, "hash_mb": hash_mb,
+                  "ignore_names": ignore_names}
         # «Обновить индекс» принудительно проходит обход; иначе обход только
         # при пустом индексе, когда список источников изменился (иначе
         # новый источник остался бы без индексации), список исключений
@@ -1765,8 +1871,12 @@ class Handler(BaseHTTPRequestHandler):
                           or bool(STORE.get_meta("walk_incomplete")))
         with _LAST_LOCK:
             LAST_RESULTS[kind] = {"scan": None, "verify": None, "params": params}
-        # M2: глобальные настройки — общий ключ, порог — по вкладке
-        STORE.save_setting(kind, {"min_size_mb": min_mb})
+        # M2: глобальные настройки — общий ключ, порог — по вкладке;
+        # «Игнорировать имена папок» хранится только в настройке вкладки dir
+        tab_settings = {"min_size_mb": min_mb}
+        if kind == "dir":
+            tab_settings["ignore_names"] = ignore_names
+        STORE.save_setting(kind, tab_settings)
         STORE.save_setting("shared", {"use_date": use_date,
                                       "use_hash": use_hash, "hash_mb": hash_mb})
         STORE.delete_paused(kind)  # новый поиск сбрасывает черновик этой вкладки
