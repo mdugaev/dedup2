@@ -144,8 +144,13 @@ async function reconnect(kind, info) {
   let t;
   try { t = await api("/api/task/" + info.id); } catch (e) { return; }
   if (info.state === "done" && t.result) {
-    job.scanResult = t.result;
-    renderResults(kind);
+    // M6: refresh-задача не даёт результата поиска — её список не
+    // показываем как свежий (серверный экспорт в этот момент отдаёт
+    // прежний результат с пометкой stale); поиск запускает пользователь
+    if (!t.refresh_only) {
+      job.scanResult = t.result;
+      renderResults(kind);
+    }
     return;
   }
   job.taskId = t.id;

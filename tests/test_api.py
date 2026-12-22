@@ -393,9 +393,9 @@ class TestDedup(unittest.TestCase):
         calls = [0]
         orig = server.fast_file_hash
 
-        def counted(path, prefix=server.ONE_MB):
+        def counted(path, prefix=server.ONE_MB, check=None):
             calls[0] += 1
-            return orig(path, prefix)
+            return orig(path, prefix, check=check)
 
         server.fast_file_hash = counted
         try:
@@ -584,9 +584,9 @@ class TestDedup(unittest.TestCase):
         gate = threading.Event()
         orig = server.fast_file_hash
 
-        def gated_hash(path, prefix=server.ONE_MB):
+        def gated_hash(path, prefix=server.ONE_MB, check=None):
             gate.wait(10)
-            return orig(path, prefix)
+            return orig(path, prefix, check=check)
 
         server.fast_file_hash = gated_hash
         try:
@@ -662,9 +662,9 @@ class TestDedup(unittest.TestCase):
         gate = threading.Event()
         orig = server.fast_file_hash
 
-        def gated_hash(path, prefix=server.ONE_MB):
+        def gated_hash(path, prefix=server.ONE_MB, check=None):
             gate.wait(10)
-            return orig(path, prefix)
+            return orig(path, prefix, check=check)
 
         server.fast_file_hash = gated_hash
         try:
@@ -1043,10 +1043,10 @@ class TestDedup(unittest.TestCase):
         gate = threading.Event()
         orig = server.fast_file_hash
 
-        def gated_hash(path, prefix=server.ONE_MB):
+        def gated_hash(path, prefix=server.ONE_MB, check=None):
             entered.set()
             gate.wait(10)
-            return orig(path, prefix)
+            return orig(path, prefix, check=check)
 
         server.fast_file_hash = gated_hash
         files = os.path.join(FIX, "files")
@@ -1558,10 +1558,10 @@ class TestDedup(unittest.TestCase):
         proceed = threading.Event()
         orig = server.fast_file_hash
 
-        def gated_hash(path, prefix=server.ONE_MB):
+        def gated_hash(path, prefix=server.ONE_MB, check=None):
             gate.set()
             proceed.wait(10)
-            return orig(path, prefix)
+            return orig(path, prefix, check=check)
 
         server.fast_file_hash = gated_hash
         try:
@@ -2101,9 +2101,9 @@ class TestDedup(unittest.TestCase):
         orig_walk = server.walk_index
         calls = []
 
-        def gated_hash(path, prefix=server.ONE_MB):
+        def gated_hash(path, prefix=server.ONE_MB, check=None):
             gate.wait(10)
-            return orig_hash(path, prefix)
+            return orig_hash(path, prefix, check=check)
 
         def spy_walk(sources, excludes, st, cancel, local=False):
             calls.append(list(sources))
@@ -2167,9 +2167,9 @@ class TestDedup(unittest.TestCase):
         gate = threading.Event()
         orig = server.fast_file_hash
 
-        def gated_hash(path, prefix=server.ONE_MB):
+        def gated_hash(path, prefix=server.ONE_MB, check=None):
             gate.wait(10)
-            return orig(path, prefix)
+            return orig(path, prefix, check=check)
 
         server.fast_file_hash = gated_hash
         files = os.path.join(FIX, "files")
@@ -2242,6 +2242,9 @@ class TestDedup(unittest.TestCase):
         params_before = server.LAST_RESULTS["file"]["params"]
         self.assertIsNotNone(shared_before)
         lw0 = server.STORE.get_meta("last_walk")
+        # черновик паузы до обновления: refresh_only не должен его трогать
+        server.STORE.save_paused("file", "scan_file",
+                                 {"min_size_mb": 2}, {"ckpt": {"done": {}}})
         code, t = self.req("POST", "/api/scan",
                            {"kind": "file", "min_size_mb": 99,
                             "use_date": False, "use_hash": False,
@@ -2255,6 +2258,9 @@ class TestDedup(unittest.TestCase):
         # настройки не изменились
         self.assertEqual(server.STORE.get_setting("shared"), shared_before)
         self.assertEqual(server.STORE.get_setting("file"), file_before)
+        # черновик хэширования на вкладке жив
+        self.assertIsNotNone(server.STORE.get_paused("file"))
+        server.STORE.delete_paused("file")
         # последний результат — прежний (тот же объект), не результат обновления
         self.assertIs(last_before, server.LAST_RESULTS["file"]["scan"])
         self.assertIs(params_before, server.LAST_RESULTS["file"]["params"])
@@ -2362,10 +2368,10 @@ class TestDedup(unittest.TestCase):
         orig = server.fast_file_hash
         calls = []
 
-        def gated_hash(path, prefix=server.ONE_MB):
+        def gated_hash(path, prefix=server.ONE_MB, check=None):
             calls.append(path)
             gate.wait(10)
-            return orig(path, prefix)
+            return orig(path, prefix, check=check)
 
         server.fast_file_hash = gated_hash
         h = os.path.join(FIX, "m4")
@@ -2409,6 +2415,45 @@ class TestDedup(unittest.TestCase):
             gate.set()
             server.fast_file_hash = orig
 
+    def test_m3_unknown_identity_separate_copies(self):
+        # M3: строки индекса без отпечатка (старые записи до H2) —
+        # оценка считает их отдельными копиями: freed == wasted
+        h = os.path.join(FIX, "m3u")
+        try:
+            for sub in ("a", "b"):
+                mk(os.path.join(h, sub, "f.bin"), b"U" * ONE_MB)
+            self.add_source(h)
+            self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                 "use_date": False})
+            with server.STORE._lock, server.STORE._conn:
+                server.STORE._conn.execute(
+                    "UPDATE files SET ino = NULL, dev = NULL")
+            # скан без обхода: отпечаток не восстанавливается
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            res = task["result"]
+            self.assertEqual(res["group_count"], 1)
+            self.assertEqual(res["freed_bytes"], res["wasted_bytes"])
+            self.assertEqual(res["freed_bytes"], ONE_MB)
+        finally:
+            shutil.rmtree(h)
+
+    def test_m8_history_keeps_only_latest_result(self):
+        # M8 (частично): история задач — метаданные; результат остаётся
+        # только у последней задачи вкладки и в LAST_RESULTS
+        self.add_source(os.path.join(FIX, "files"))
+        t1 = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                  "use_date": False})
+        self.assertEqual(t1["state"], "done", t1.get("error"))
+        self.assertIsNotNone(t1["result"])
+        self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                             "use_date": False})
+        code, old = self.req("GET", "/api/task/" + t1["id"])
+        self.assertEqual(code, 200)
+        self.assertIsNone(old["result"])
+        self.assertEqual(old["state"], "done")
+        self.assertIsNotNone(server.LAST_RESULTS["file"]["scan"])
 
     def test_m7_csv_basis_verified_stale(self):
         # M7: CSV объясняет основание совпадения и свежесть: без хэша
@@ -2471,11 +2516,19 @@ class TestDedup(unittest.TestCase):
             self.assertEqual(task["state"], "done", task.get("error"))
             rows = csv_rows("file", "m7f.bin")
             self.assertTrue(all(r["stale"] == "yes" for r in rows))
+            # JSON-слепок согласован с CSV: stale виден и в нём
+            code, _h2, raw = self.raw_get("/api/export?format=json")
+            self.assertEqual(code, 200)
+            snap = json.loads(raw.decode("utf-8"))
+            self.assertTrue(snap["results"]["file"]["stale"])
             # новый поиск сбрасывает пометку
             self.start_and_wait({"kind": "file", "min_size_mb": 0,
                                  "use_date": False})
             rows = csv_rows("file", "m7f.bin")
             self.assertTrue(all(r["stale"] == "no" for r in rows))
+            code, _h2, raw = self.raw_get("/api/export?format=json")
+            snap = json.loads(raw.decode("utf-8"))
+            self.assertFalse(snap["results"]["file"]["stale"])
         finally:
             shutil.rmtree(h)
 

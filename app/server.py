@@ -679,12 +679,17 @@ def make_cover(sources):
     return covered
 
 
-def fast_file_hash(path, prefix=ONE_MB):
-    """SHA-256 от первых prefix байт файла (для меньших файлов — от всего)."""
+def fast_file_hash(path, prefix=ONE_MB, check=None):
+    """SHA-256 от первых prefix байт файла (для меньших файлов — от всего).
+    M4: check — колбэк перед каждым блоком чтения; его исключение
+    (Cancelled/Paused) прерывает хэш посередине файла: при большом N
+    «Остановить»/«Пауза» не ждут досчёта текущего файла."""
     h = hashlib.sha256()
     left = prefix
     with open(path, "rb") as f:
         while left > 0:
+            if check is not None:
+                check()
             chunk = f.read(min(ONE_MB, left))
             if not chunk:
                 break
@@ -1031,7 +1036,15 @@ def ensure_file_hash(path, mb, st, cancel):
                             before.st_dev)
     st["files_seen"] += 1
     st["message"] = path
-    h = fast_file_hash(path, mb * ONE_MB)
+
+    # M4: отмена между блоками чтения — «Остановить» не ждёт досчёта
+    # большого файла при N в сотни МБ. Пауза сохраняет контракт:
+    # текущий файл досчитывается до конца, затем черновик
+    def _midfile_check():
+        if cancel.is_set():
+            raise Cancelled()
+
+    h = fast_file_hash(path, mb * ONE_MB, check=_midfile_check)
     after = os.stat(path, follow_symlinks=False)
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise OSError("файл изменён во время хэширования: " + path)
