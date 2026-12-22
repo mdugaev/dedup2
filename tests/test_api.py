@@ -5,10 +5,11 @@
 Сервер поднимается in-process на 127.0.0.1 с порт 0.
 """
 
+import csv
+import io
 import json
 import os
 import shutil
-import stat
 import sys
 import threading
 import time
@@ -88,10 +89,19 @@ def build_fixtures():
 
 
 def _rmtree_fix(path):
-    def onerr(func, p, _exc):
-        os.chmod(p, stat.S_IRWXU)
-        func(p)
-    shutil.rmtree(path, onerror=onerr)
+    if not os.path.isdir(path):
+        return
+    for root, dirs, _files in os.walk(path):
+        for d in dirs:
+            try:
+                os.chmod(os.path.join(root, d), 0o755)
+            except OSError:
+                pass
+        try:
+            os.chmod(root, 0o755)
+        except OSError:
+            pass
+    shutil.rmtree(path)
 
 
 class TestDedup(unittest.TestCase):
@@ -100,6 +110,7 @@ class TestDedup(unittest.TestCase):
     def setUpClass(cls):
         build_fixtures()
         server.STORE = server.Store(os.path.join(FIX, "init.db"))
+        server.CKPT = server.Checkpoints(os.path.join(FIX, "init_ckpt.db"))
         cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
@@ -116,6 +127,7 @@ class TestDedup(unittest.TestCase):
         if os.path.exists(db):
             os.remove(db)
         server.STORE = server.Store(db)
+        server.CKPT = server.Checkpoints(db)
 
     # ---- HTTP-помощники ----
 
@@ -144,6 +156,23 @@ class TestDedup(unittest.TestCase):
     def add_source(self, path):
         code, body = self.req("POST", "/api/sources", {"path": path})
         self.assertEqual(code, 200, body)
+
+    def raw_get(self, path):
+        r = urllib.request.Request(self.base + path)
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def wait_verify(self, vid):
+        end = time.time() + 60
+        while time.time() < end:
+            code, vt = self.req("GET", "/api/task/" + vid)
+            if vt["state"] != "running":
+                return vt
+            time.sleep(0.05)
+        self.fail("расширенная проверка не завершилась")
 
     @staticmethod
     def by_name(groups, name):
@@ -275,6 +304,241 @@ class TestDedup(unittest.TestCase):
     def test_verify_unknown_scan(self):
         code, _ = self.req("POST", "/api/verify", {"scan_id": "99999"})
         self.assertEqual(code, 404)
+
+    def test_export(self):
+        with server._LAST_LOCK:
+            for k in server.LAST_RESULTS:
+                server.LAST_RESULTS[k] = {"scan": None, "verify": None, "params": None}
+        code, _ = self.req("GET", "/api/export?format=csv")
+        self.assertEqual(code, 400)
+
+        self.add_source(os.path.join(FIX, "files"))
+        t = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": True})
+        code, v = self.req("POST", "/api/verify", {"scan_id": t["id"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.wait_verify(v["id"])["state"], "done")
+
+        self.add_source(os.path.join(FIX, "dirs"))
+        t2 = self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
+        code, v2 = self.req("POST", "/api/verify", {"scan_id": t2["id"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.wait_verify(v2["id"])["state"], "done")
+
+        # JSON: полный слепок обоих режимов
+        code, _hdr, raw = self.raw_get("/api/export?format=json")
+        self.assertEqual(code, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(set(data["results"]), {"file", "dir"})
+        rep = self.by_name(data["results"]["file"]["scan"]["groups"], "report.pdf")
+        self.assertEqual(len(rep["all_files"]), 4)
+        self.assertIsNotNone(data["results"]["file"]["verify"])
+        self.assertEqual(len(data["results"]["dir"]["scan"]["groups"]), 3)
+
+        # CSV: одна таблица, строка на каждую найденную запись
+        code, hdr, raw = self.raw_get("/api/export?format=csv")
+        self.assertEqual(code, 200)
+        self.assertIn("attachment", hdr.get("Content-Disposition", ""))
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        self.assertEqual(rows[0], server.Handler.CSV_HEADER)
+        self.assertEqual(len(rows) - 1, 12)  # 4 report + 2 x.dat + 4 data + 2 sub
+        counts = {}
+        for r in rows[1:]:
+            counts[(r[1], r[3])] = counts.get((r[1], r[3]), 0) + 1
+        self.assertEqual(counts[("file", "report.pdf")], 4)
+        self.assertEqual(counts[("file", "x.dat")], 2)
+        self.assertEqual(counts[("dir", "data")], 4)
+        self.assertEqual(counts[("dir", "sub")], 2)
+        hashed = [r for r in rows[1:] if r[15]]
+        self.assertTrue(hashed)
+        self.assertTrue(all(r[10] == "yes" for r in hashed))
+
+    # ---- хэш-режим поиска ----
+
+    def test_scan_hash_mode(self):
+        self.add_source(os.path.join(FIX, "files"))
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                                    "use_hash": True, "hash_mb": 1})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        res = task["result"]
+        self.assertTrue(res["hash_mode"])
+        self.assertEqual(res["prefix_mb"], 1)
+        # report.pdf: d1-d3 идентичны (группа), d4 — одиночка (не попала);
+        # x.dat: совпадают первые 1 МБ (хэш префикса) → группа;
+        # log.txt: одинаковое содержимое, даты игнорируются → группа
+        names = {g["name"]: g["count"] for g in res["groups"]}
+        self.assertEqual(names, {"report.pdf": 3, "x.dat": 2, "log.txt": 2})
+        self.assertEqual(res["files_total"], 7)
+        for g in res["groups"]:
+            self.assertTrue(g["hash"])
+            self.assertGreaterEqual(g["count"], 2)
+        # расширенная проверка в хэш-режиме не нужна и недоступна
+        code, _ = self.req("POST", "/api/verify", {"scan_id": task["id"]})
+        self.assertEqual(code, 409)
+
+    def test_scan_hash_bad_mb(self):
+        self.add_source(os.path.join(FIX, "files"))
+        code, _ = self.req("POST", "/api/scan", {"kind": "file", "min_size_mb": 1,
+                                                 "use_hash": True, "hash_mb": 0})
+        self.assertEqual(code, 400)
+        code, _ = self.req("POST", "/api/scan", {"kind": "file", "min_size_mb": 1,
+                                                 "use_hash": True, "hash_mb": "x"})
+        self.assertEqual(code, 400)
+
+    def test_export_hash_mode(self):
+        with server._LAST_LOCK:
+            for k in server.LAST_RESULTS:
+                server.LAST_RESULTS[k] = {"scan": None, "verify": None, "params": None}
+        self.add_source(os.path.join(FIX, "files"))
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                                    "use_hash": True, "hash_mb": 2})
+        self.assertEqual(task["state"], "done")
+        code, _hdr, raw = self.raw_get("/api/export?format=csv")
+        self.assertEqual(code, 200)
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        self.assertEqual(rows[0], server.Handler.CSV_HEADER)
+        # при префиксе 2 МБ x.dat (разные хвосты в пределах 2 МБ) не дубликаты:
+        # только report.pdf (3) и log.txt (2)
+        self.assertEqual(len(rows) - 1, 5)
+        names = {r[3] for r in rows[1:]}
+        self.assertEqual(names, {"report.pdf", "log.txt"})
+        for r in rows[1:]:
+            self.assertEqual(r[10], "yes")          # verified
+            self.assertEqual(r[8], "True")          # use_hash
+            self.assertEqual(r[9], "2")             # hash_mb
+            self.assertTrue(r[15])                  # hash
+            self.assertEqual(r[16], "2")             # hash_prefix_mb (из params)
+            self.assertGreaterEqual(int(r[17]), 2)  # match_count
+
+    # ---- пауза/продолжение хэширования ----
+
+    def test_checkpoint_store(self):
+        server.CKPT.save("t1", "scan_file", {"done": {"a": "h"}})
+        self.assertEqual(server.CKPT.get("t1"), {"done": {"a": "h"}})
+        server.CKPT.save("t2", "scan_file", {"done": {}})
+        server.CKPT.delete("t1")
+        self.assertIsNone(server.CKPT.get("t1"))
+        server.CKPT.delete_base("scan_file")
+        self.assertIsNone(server.CKPT.get("t2"))
+
+    def test_scan_files_pause_resume_unit(self):
+        class StubPause:
+            def __init__(self, n):
+                self.n = n
+                self.calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls > self.n
+
+        src = [os.path.join(FIX, "files")]
+        st = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": StubPause(2)}
+        with self.assertRaises(server.Paused) as cm:
+            server.scan_files(src, [], 0, False, st, threading.Event(),
+                              use_hash=True, hash_mb=server.ONE_MB)
+        ckpt = cm.exception.ckpt
+        self.assertEqual(len(ckpt["done"]["0"]), 2)  # 2 файла уже посчитаны
+        server.CKPT.save("unit-1", "scan_file", ckpt)
+        loaded = server.CKPT.get("unit-1")
+        st2 = {"files_seen": 0, "dirs_seen": 0, "message": "",
+               "pause": threading.Event()}
+        res2 = server.scan_files(src, [], 0, False, st2, threading.Event(),
+                                 use_hash=True, hash_mb=server.ONE_MB, resume=loaded)
+        st3 = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": None}
+        fresh = server.scan_files(src, [], 0, False, st3, threading.Event(),
+                                  use_hash=True, hash_mb=server.ONE_MB)
+        self.assertEqual(res2["groups"], fresh["groups"])
+        server.CKPT.delete("unit-1")
+
+    def test_verify_pause_resume_unit(self):
+        class StubPause:
+            def __init__(self, n):
+                self.n = n
+                self.calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls > self.n
+
+        src = [os.path.join(FIX, "files")]
+        st0 = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": None}
+        scan = server.scan_files(src, [], 0, False, st0, threading.Event())
+        st = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": StubPause(1)}
+        with self.assertRaises(server.Paused) as cm:
+            server.verify_files(scan, st, threading.Event(), server.ONE_MB)
+        ckpt = cm.exception.ckpt
+        total = sum(len(v) for v in ckpt["done"].values())
+        self.assertEqual(total, 1)
+        server.CKPT.save("unit-2", "verify_file", ckpt)
+        st2 = {"files_seen": 0, "dirs_seen": 0, "message": "",
+               "pause": threading.Event()}
+        res2 = server.verify_files(scan, st2, threading.Event(), server.ONE_MB,
+                                   resume=server.CKPT.get("unit-2"))
+        st3 = {"files_seen": 0, "dirs_seen": 0, "message": "", "pause": None}
+        fresh = server.verify_files(scan, st3, threading.Event(), server.ONE_MB)
+        self.assertEqual(res2["groups"], fresh["groups"])
+        server.CKPT.delete("unit-2")
+
+    def test_pause_resume_api(self):
+        gate = threading.Event()
+        orig = server.fast_file_hash
+
+        def gated_hash(path, prefix=server.ONE_MB):
+            gate.wait(10)
+            return orig(path, prefix)
+
+        server.fast_file_hash = gated_hash
+        try:
+            self.add_source(os.path.join(FIX, "files"))
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1, "use_date": False,
+                                "use_hash": True, "hash_mb": 1})
+            self.assertEqual(code, 200)
+            tid = t["id"]
+            # ждём фазу хэширования (воркер блокируется на первом файле)
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + tid)
+                if task["phase"] == "hash":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["phase"], "hash")
+            # пауза в фазе обхода недоступна — здесь фаза хэша, должна пройти
+            code, _ = self.req("POST", "/api/task/%s/pause" % tid)
+            self.assertEqual(code, 200)
+            gate.set()  # отпускаем воркер: он дохэширует файл и увидит паузу
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + tid)
+                if task["state"] == "paused":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["state"], "paused")
+            self.assertIsNotNone(server.CKPT.get(tid))
+            # Продолжение: воркер подхватывает чекпоинт и дихэширует остаток
+            code, _ = self.req("POST", "/api/task/%s/resume" % tid)
+            self.assertEqual(code, 200)
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + tid)
+                if task["state"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertTrue(task["result"]["hash_mode"])
+            self.assertEqual({g["name"]: g["count"] for g in task["result"]["groups"]},
+                             {"report.pdf": 3, "x.dat": 2, "log.txt": 2})
+            self.assertIsNone(server.CKPT.get(tid))
+        finally:
+            server.fast_file_hash = orig
+
+    def test_pause_walk_phase_rejected(self):
+        self.add_source(os.path.join(FIX, "files"))
+        code, t = self.req("POST", "/api/scan",
+                           {"kind": "file", "min_size_mb": 1, "use_date": False})
+        self.assertEqual(code, 200)
+        code, _ = self.req("POST", "/api/task/%s/pause" % t["id"])
+        self.assertEqual(code, 409)  # фаза обхода: пауза недоступна (или задача уже готова)
+        self.req("POST", "/api/task/%s" % t["id"])  # отменить/завершить
 
     # ---- каталоги ----
 

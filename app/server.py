@@ -17,7 +17,9 @@
               (переключение происходит на старте, если процесс от root)
 """
 
+import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -45,6 +47,64 @@ def log(msg):
 
 class Cancelled(Exception):
     pass
+
+
+class Paused(Exception):
+    """Задача приостановлена; ckpt — сохранённое состояние для продолжения."""
+
+    def __init__(self, ckpt):
+        super().__init__("paused")
+        self.ckpt = ckpt
+
+
+class Checkpoints:
+    """Чекпоинты пауз хэширования в sqlite (тот же файл БД; при недоступности — в памяти)."""
+
+    def __init__(self, path):
+        self._lock = threading.Lock()
+        self.persistent = True
+        try:
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            self._conn = sqlite3.connect(path, check_same_thread=False)
+            with self._conn:
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS checkpoints "
+                    "(id TEXT PRIMARY KEY, base TEXT, data TEXT)")
+        except (OSError, sqlite3.Error) as e:
+            log("ВНИМАНИЕ: база чекпоинтов %s недоступна (%s) — паузы не сохранятся между перезапусками" % (path, e))
+            self.persistent = False
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+            with self._conn:
+                self._conn.execute(
+                    "CREATE TABLE checkpoints (id TEXT PRIMARY KEY, base TEXT, data TEXT)")
+
+    def save(self, tid, base, data):
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO checkpoints (id, base, data) VALUES (?,?,?)",
+                (tid, base, json.dumps(data)))
+            self._conn.commit()
+
+    def get(self, tid):
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT data FROM checkpoints WHERE id = ?", (tid,)).fetchone()
+            return json.loads(r[0]) if r else None
+
+    def delete(self, tid):
+        with self._lock:
+            self._conn.execute("DELETE FROM checkpoints WHERE id = ?", (tid,))
+            self._conn.commit()
+
+    def delete_base(self, base):
+        with self._lock:
+            self._conn.execute("DELETE FROM checkpoints WHERE base = ?", (base,))
+            self._conn.commit()
+
+
+CKPT = None  # инициализируется в main()
 
 
 # ---------------------------------------------------------------------------
@@ -154,15 +214,21 @@ def make_excluder(excludes):
     return excluded
 
 
-def fast_file_hash(path):
-    """SHA-256 от первых 1 МБ файла (для малых файлов — от всего файла)."""
+def fast_file_hash(path, prefix=ONE_MB):
+    """SHA-256 от первых prefix байт файла (для меньших файлов — от всего)."""
     h = hashlib.sha256()
+    left = prefix
     with open(path, "rb") as f:
-        h.update(f.read(ONE_MB))
+        while left > 0:
+            chunk = f.read(min(ONE_MB, left))
+            if not chunk:
+                break
+            h.update(chunk)
+            left -= len(chunk)
     return h.hexdigest()
 
 
-def dir_content_hash(root, st, cancel):
+def dir_content_hash(root, st, cancel, prefix=ONE_MB):
     """Хэш содержимого каталога: SHA-256 от отсортированных строк
     «относительный путь \\t размер \\t хэш первых 1 МБ файла» (рекурсивно)."""
     base = root.rstrip("/")
@@ -184,7 +250,7 @@ def dir_content_hash(root, st, cancel):
                 elif ent.is_file(follow_symlinks=False):
                     info = ent.stat(follow_symlinks=False)
                     rel = ent.path[len(base) + 1:]
-                    h = fast_file_hash(ent.path)
+                    h = fast_file_hash(ent.path, prefix)
                     lines.append("%s\t%d\t%s" % (rel, info.st_size, h))
                     n_files += 1
                     st["files_seen"] += 1
@@ -197,59 +263,115 @@ def dir_content_hash(root, st, cancel):
 # быстрый поиск: файлы
 # ---------------------------------------------------------------------------
 
-def scan_files(sources, excludes, min_bytes, use_date, st, cancel):
+def scan_files(sources, excludes, min_bytes, use_date, st, cancel,
+               use_hash=False, hash_mb=ONE_MB, resume=None):
     excluded = make_excluder(excludes)
-    groups = {}
-    seen_inodes = set()
     inaccessible = []
-    stack = [s for s in sources if not excluded(s)]
-    while stack:
-        if cancel.is_set():
-            raise Cancelled()
-        d = stack.pop()
-        st["dirs_seen"] += 1
-        st["message"] = d
-        try:
-            with os.scandir(d) as it:
-                entries = list(it)
-        except OSError as e:
-            inaccessible.append({"path": d, "error": str(e)})
-            continue
-        st["files_seen"] += len(entries)
-        for ent in entries:
+    if resume:
+        cands = [(tuple(g["gkey"]), g["files"]) for g in resume["walk_groups"]]
+    else:
+        groups = {}
+        seen_inodes = set()
+        stack = [s for s in sources if not excluded(s)]
+        while stack:
+            if cancel.is_set():
+                raise Cancelled()
+            d = stack.pop()
+            st["dirs_seen"] += 1
+            st["message"] = d
             try:
-                if ent.is_symlink():
-                    continue
-                if ent.is_dir(follow_symlinks=False):
-                    if not excluded(ent.path):
-                        stack.append(ent.path)
-                elif ent.is_file(follow_symlinks=False):
-                    info = ent.stat(follow_symlinks=False)
-                    inode_key = (info.st_dev, info.st_ino)
-                    if inode_key in seen_inodes:
-                        continue
-                    seen_inodes.add(inode_key)
-                    if info.st_size <= min_bytes:
-                        continue
-                    mtime = int(info.st_mtime)
-                    gkey = (ent.name, info.st_size, mtime) if use_date else (ent.name, info.st_size)
-                    groups.setdefault(gkey, []).append(
-                        {"path": ent.path, "size": info.st_size, "mtime": mtime})
-            except OSError:
+                with os.scandir(d) as it:
+                    entries = list(it)
+            except OSError as e:
+                inaccessible.append({"path": d, "error": str(e)})
                 continue
+            st["files_seen"] += len(entries)
+            for ent in entries:
+                try:
+                    if ent.is_symlink():
+                        continue
+                    if ent.is_dir(follow_symlinks=False):
+                        if not excluded(ent.path):
+                            stack.append(ent.path)
+                    elif ent.is_file(follow_symlinks=False):
+                        info = ent.stat(follow_symlinks=False)
+                        inode_key = (info.st_dev, info.st_ino)
+                        if inode_key in seen_inodes:
+                            continue
+                        seen_inodes.add(inode_key)
+                        if info.st_size <= min_bytes:
+                            continue
+                        mtime = int(info.st_mtime)
+                        gkey = (ent.name, info.st_size, mtime) if use_date else (ent.name, info.st_size)
+                        groups.setdefault(gkey, []).append(
+                            {"path": ent.path, "size": info.st_size, "mtime": mtime})
+                except OSError:
+                    continue
+        cands = [(gk, fs) for gk, fs in groups.items() if len(fs) >= 2]
+        for _gk, fs in cands:
+            fs.sort(key=lambda f: f["path"])
+    snapshot = [{"gkey": list(gk), "files": fs} for gk, fs in cands]
+
+    def date_of(gkey):
+        return gkey[2] if use_date else None
+
+    if not use_hash:
+        result_groups = []
+        for gkey, files in cands:
+            truncated = len(files) > MAX_GROUP_FILES
+            result_groups.append({
+                "name": gkey[0], "size": gkey[1], "date": date_of(gkey),
+                "count": len(files), "files": files[:MAX_GROUP_FILES],
+                "all_files": files,
+                "truncated": truncated,
+            })
+        result_groups.sort(key=lambda g: (-(g["size"] * (g["count"] - 1)), g["name"]))
+        return {
+            "kind": "file",
+            "groups": result_groups,
+            "group_count": len(result_groups),
+            "files_total": sum(g["count"] for g in result_groups),
+            "wasted_bytes": sum(g["size"] * (g["count"] - 1) for g in result_groups),
+            "files_seen": st.get("files_seen", 0),
+            "hash_mode": False,
+            "inaccessible": inaccessible,
+        }
+
+    # фаза хэширования кандидатов (с поддержкой паузы/продолжения)
+    st["phase"] = "hash"
+    done = resume["done"] if resume else {}
+    errors = resume["errors"] if resume else {}
     result_groups = []
-    for gkey, files in groups.items():
-        if len(files) < 2:
-            continue
-        name, size = gkey[0], gkey[1]
-        date = gkey[2] if use_date else None
-        files.sort(key=lambda f: f["path"])
-        truncated = len(files) > MAX_GROUP_FILES
-        result_groups.append({
-            "name": name, "size": size, "date": date,
-            "count": len(files), "files": files[:MAX_GROUP_FILES],
-            "truncated": truncated,
-        })
+    for gi, (gkey, files) in enumerate(cands):
+        gdone = done.setdefault(str(gi), {})
+        gerr = errors.setdefault(str(gi), [])
+        by_hash = {}
+        for f in files:
+            if cancel.is_set():
+                raise Cancelled()
+            if st.get("pause") is not None and st["pause"].is_set():
+                raise Paused({"walk_groups": snapshot, "done": done,
+                              "errors": errors, "prefix_mb": hash_mb})
+            h = gdone.get(f["path"])
+            if h is None:
+                st["files_seen"] += 1
+                st["message"] = f["path"]
+                try:
+                    h = fast_file_hash(f["path"], hash_mb)
+                except OSError as e:
+                    gerr.append({"path": f["path"], "error": str(e)})
+                    continue
+                gdone[f["path"]] = h
+            by_hash.setdefault(h, []).append(f)
+        for h, bucket in sorted(by_hash.items()):
+            if len(bucket) < 2:
+                continue
+            result_groups.append({
+                "name": gkey[0], "size": gkey[1], "date": date_of(gkey),
+                "count": len(bucket), "files": bucket[:MAX_GROUP_FILES],
+                "all_files": bucket, "truncated": len(bucket) > MAX_GROUP_FILES,
+                "hash": h, "errors": gerr,
+            })
     result_groups.sort(key=lambda g: (-(g["size"] * (g["count"] - 1)), g["name"]))
     return {
         "kind": "file",
@@ -258,6 +380,8 @@ def scan_files(sources, excludes, min_bytes, use_date, st, cancel):
         "files_total": sum(g["count"] for g in result_groups),
         "wasted_bytes": sum(g["size"] * (g["count"] - 1) for g in result_groups),
         "files_seen": st.get("files_seen", 0),
+        "hash_mode": True,
+        "prefix_mb": hash_mb / ONE_MB,
         "inaccessible": inaccessible,
     }
 
@@ -266,97 +390,151 @@ def scan_files(sources, excludes, min_bytes, use_date, st, cancel):
 # быстрый поиск: каталоги
 # ---------------------------------------------------------------------------
 
-def scan_dirs(sources, excludes, min_bytes, use_date, st, cancel):
+def scan_dirs(sources, excludes, min_bytes, use_date, st, cancel,
+              use_hash=False, hash_mb=ONE_MB, resume=None):
     excluded = make_excluder(excludes)
     inaccessible = []
-    children = {}    # dir -> [вложенные каталоги]
-    own_stats = {}   # dir -> [сумма размеров своих файлов, число своих файлов]
-    entered = set()
-    postorder = []
-    stack = [(s, False) for s in reversed(sources)]
-    while stack:
-        if cancel.is_set():
-            raise Cancelled()
-        d, processed = stack.pop()
-        if processed:
-            postorder.append(d)
-            continue
-        if d in entered:
-            continue
-        entered.add(d)
-        stack.append((d, True))  # маркер ниже детей → извлечётся после них
-        st["dirs_seen"] += 1
-        st["message"] = d
-        kids = []
-        fsum = 0
-        fcount = 0
-        try:
-            with os.scandir(d) as it:
-                entries = list(it)
-        except OSError as e:
-            inaccessible.append({"path": d, "error": str(e)})
-            entries = []
-        for ent in entries:
+    if resume:
+        cands = [(tuple(g["gkey"]), g["members"]) for g in resume["walk_groups"]]
+    else:
+        children = {}    # dir -> [вложенные каталоги]
+        own_stats = {}   # dir -> [сумма размеров своих файлов, число своих файлов]
+        entered = set()
+        postorder = []
+        stack = [(s, False) for s in reversed(sources)]
+        while stack:
+            if cancel.is_set():
+                raise Cancelled()
+            d, processed = stack.pop()
+            if processed:
+                postorder.append(d)
+                continue
+            if d in entered:
+                continue
+            entered.add(d)
+            stack.append((d, True))  # маркер ниже детей → извлечётся после них
+            st["dirs_seen"] += 1
+            st["message"] = d
+            kids = []
+            fsum = 0
+            fcount = 0
             try:
-                if ent.is_symlink():
+                with os.scandir(d) as it:
+                    entries = list(it)
+            except OSError as e:
+                inaccessible.append({"path": d, "error": str(e)})
+                entries = []
+            for ent in entries:
+                try:
+                    if ent.is_symlink():
+                        continue
+                    if ent.is_dir(follow_symlinks=False):
+                        if not excluded(ent.path):
+                            kids.append(ent.path)
+                            stack.append((ent.path, False))
+                    elif ent.is_file(follow_symlinks=False):
+                        info = ent.stat(follow_symlinks=False)
+                        fsum += info.st_size
+                        fcount += 1
+                except OSError:
                     continue
-                if ent.is_dir(follow_symlinks=False):
-                    if not excluded(ent.path):
-                        kids.append(ent.path)
-                        stack.append((ent.path, False))
-                elif ent.is_file(follow_symlinks=False):
-                    info = ent.stat(follow_symlinks=False)
-                    fsum += info.st_size
-                    fcount += 1
+            children[d] = kids
+            own_stats[d] = [fsum, fcount]
+            st["files_seen"] += fcount
+
+        size_of = {}
+        count_of = {}
+        for d in postorder:
+            s, c = own_stats[d]
+            for k in children[d]:
+                s += size_of.get(k, 0)
+                c += count_of.get(k, 0)
+            size_of[d] = s
+            count_of[d] = c
+
+        groups = {}
+        for d in postorder:
+            size = size_of[d]
+            if size <= min_bytes:
+                continue
+            try:
+                mtime = int(os.stat(d).st_mtime)
             except OSError:
+                mtime = 0
+            name = os.path.basename(d.rstrip("/")) or d
+            gkey = (name, size, mtime) if use_date else (name, size)
+            groups.setdefault(gkey, []).append(
+                {"path": d, "size": size, "files": count_of[d], "mtime": mtime})
+
+        cands = []
+        for gkey, members in groups.items():
+            if len(members) < 2:
                 continue
-        children[d] = kids
-        own_stats[d] = [fsum, fcount]
-        st["files_seen"] += fcount
+            # отбрасываем вложенные друг в друга каталоги (каталог не «дубликат» себя же)
+            members.sort(key=lambda m: m["path"])
+            kept = []
+            for m in members:
+                if any(m["path"].startswith(k["path"].rstrip("/") + "/") for k in kept):
+                    continue
+                kept.append(m)
+            if len(kept) < 2:
+                continue
+            cands.append((gkey, kept))
+    snapshot = [{"gkey": list(gk), "members": ms} for gk, ms in cands]
 
-    size_of = {}
-    count_of = {}
-    for d in postorder:
-        s, c = own_stats[d]
-        for k in children[d]:
-            s += size_of.get(k, 0)
-            c += count_of.get(k, 0)
-        size_of[d] = s
-        count_of[d] = c
+    def date_of(gkey):
+        return gkey[2] if use_date else None
 
-    groups = {}
-    for d in postorder:
-        size = size_of[d]
-        if size <= min_bytes:
-            continue
-        try:
-            mtime = int(os.stat(d).st_mtime)
-        except OSError:
-            mtime = 0
-        name = os.path.basename(d.rstrip("/")) or d
-        gkey = (name, size, mtime) if use_date else (name, size)
-        groups.setdefault(gkey, []).append(
-            {"path": d, "size": size, "files": count_of[d], "mtime": mtime})
+    if not use_hash:
+        result_groups = []
+        for gkey, kept in cands:
+            result_groups.append({
+                "name": gkey[0], "size": gkey[1], "date": date_of(gkey),
+                "count": len(kept), "members": kept,
+            })
+        result_groups.sort(key=lambda g: (-g["size"], g["name"]))
+        return {
+            "kind": "dir",
+            "groups": result_groups,
+            "group_count": len(result_groups),
+            "dirs_total": sum(g["count"] for g in result_groups),
+            "files_seen": st.get("files_seen", 0),
+            "hash_mode": False,
+            "inaccessible": inaccessible,
+        }
 
+    # фаза хэширования кандидатов (с поддержкой паузы/продолжения)
+    st["phase"] = "hash"
+    done = resume["done"] if resume else {}
+    errors = resume["errors"] if resume else {}
     result_groups = []
-    for gkey, members in groups.items():
-        if len(members) < 2:
-            continue
-        # отбрасываем вложенные друг в друга каталоги (каталог не «дубликат» себя же)
-        members.sort(key=lambda m: m["path"])
-        kept = []
-        for m in members:
-            if any(m["path"].startswith(k["path"].rstrip("/") + "/") for k in kept):
+    for gi, (gkey, kept) in enumerate(cands):
+        gdone = done.setdefault(str(gi), {})
+        gerr = errors.setdefault(str(gi), [])
+        by_hash = {}
+        for m in kept:
+            if cancel.is_set():
+                raise Cancelled()
+            if st.get("pause") is not None and st["pause"].is_set():
+                raise Paused({"walk_groups": snapshot, "done": done, "errors": errors})
+            h = gdone.get(m["path"])
+            if h is None:
+                st["message"] = m["path"]
+                try:
+                    h, _n = dir_content_hash(m["path"], st, cancel, hash_mb)
+                except OSError as e:
+                    gerr.append({"path": m["path"], "error": str(e)})
+                    continue
+                gdone[m["path"]] = h
+            by_hash.setdefault(h, []).append(m)
+        for h, bucket in sorted(by_hash.items()):
+            if len(bucket) < 2:
                 continue
-            kept.append(m)
-        if len(kept) < 2:
-            continue
-        name, size = gkey[0], gkey[1]
-        date = gkey[2] if use_date else None
-        result_groups.append({
-            "name": name, "size": size, "date": date,
-            "count": len(kept), "members": kept,
-        })
+            result_groups.append({
+                "name": gkey[0], "size": gkey[1], "date": date_of(gkey),
+                "count": len(bucket), "members": bucket,
+                "hash": h, "errors": gerr,
+            })
     result_groups.sort(key=lambda g: (-g["size"], g["name"]))
     return {
         "kind": "dir",
@@ -364,6 +542,8 @@ def scan_dirs(sources, excludes, min_bytes, use_date, st, cancel):
         "group_count": len(result_groups),
         "dirs_total": sum(g["count"] for g in result_groups),
         "files_seen": st.get("files_seen", 0),
+        "hash_mode": True,
+        "prefix_mb": hash_mb / ONE_MB,
         "inaccessible": inaccessible,
     }
 
@@ -372,55 +552,93 @@ def scan_dirs(sources, excludes, min_bytes, use_date, st, cancel):
 # расширенная проверка (хэш первых 1 МБ)
 # ---------------------------------------------------------------------------
 
-def verify_files(scan_result, st, cancel):
+def verify_files(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
     out_groups = []
-    errors_total = 0
-    for g in scan_result["groups"]:
+    done = resume["done"] if resume else {}
+    errors = resume["errors"] if resume else {}
+    for gi, g in enumerate(scan_result["groups"]):
         by_hash = {}
-        gerrors = []
-        for f in g["files"]:
+        gerrors = errors.setdefault(str(gi), [])
+        gdone = done.setdefault(str(gi), {})
+        for f in (g.get("all_files") or g["files"]):
             if cancel.is_set():
                 raise Cancelled()
-            st["files_seen"] += 1
-            st["message"] = f["path"]
-            try:
-                h = fast_file_hash(f["path"])
-            except OSError as e:
-                gerrors.append({"path": f["path"], "error": str(e)})
-                continue
+            if st.get("pause") is not None and st["pause"].is_set():
+                raise Paused({"done": done, "errors": errors})
+            h = gdone.get(f["path"])
+            if h is None:
+                st["files_seen"] += 1
+                st["message"] = f["path"]
+                try:
+                    h = fast_file_hash(f["path"], hash_mb)
+                except OSError as e:
+                    gerrors.append({"path": f["path"], "error": str(e)})
+                    continue
+                gdone[f["path"]] = h
             by_hash.setdefault(h, []).append(f["path"])
-        errors_total += len(gerrors)
         out_groups.append({
             "name": g["name"], "size": g["size"], "count": g["count"],
             "hashes": [{"hash": h, "files": sorted(paths)} for h, paths in sorted(by_hash.items())],
             "errors": gerrors,
         })
-    return {"kind": "verify_file", "groups": out_groups, "errors_total": errors_total}
+    return {"kind": "verify_file", "groups": out_groups,
+            "errors_total": sum(len(v) for v in errors.values()),
+            "prefix_mb": hash_mb / ONE_MB}
 
 
-def verify_dirs(scan_result, st, cancel):
+def verify_dirs(scan_result, st, cancel, hash_mb=ONE_MB, resume=None):
     out_groups = []
-    errors_total = 0
-    for g in scan_result["groups"]:
+    done = resume["done"] if resume else {}
+    errors = resume["errors"] if resume else {}
+    for gi, g in enumerate(scan_result["groups"]):
         by_hash = {}
-        gerrors = []
+        gerrors = errors.setdefault(str(gi), [])
+        gdone = done.setdefault(str(gi), {})
         for m in g["members"]:
             if cancel.is_set():
                 raise Cancelled()
-            st["message"] = m["path"]
-            try:
-                h, _n = dir_content_hash(m["path"], st, cancel)
-            except OSError as e:
-                gerrors.append({"path": m["path"], "error": str(e)})
-                continue
+            if st.get("pause") is not None and st["pause"].is_set():
+                raise Paused({"done": done, "errors": errors})
+            h = gdone.get(m["path"])
+            if h is None:
+                st["message"] = m["path"]
+                try:
+                    h, _n = dir_content_hash(m["path"], st, cancel, hash_mb)
+                except OSError as e:
+                    gerrors.append({"path": m["path"], "error": str(e)})
+                    continue
+                gdone[m["path"]] = h
             by_hash.setdefault(h, []).append(m["path"])
-        errors_total += len(gerrors)
         out_groups.append({
             "name": g["name"], "size": g["size"], "count": g["count"],
             "hashes": [{"hash": h, "dirs": sorted(paths)} for h, paths in sorted(by_hash.items())],
             "errors": gerrors,
         })
-    return {"kind": "verify_dir", "groups": out_groups, "errors_total": errors_total}
+    return {"kind": "verify_dir", "groups": out_groups,
+            "errors_total": sum(len(v) for v in errors.values()),
+            "prefix_mb": hash_mb / ONE_MB}
+
+
+def synthetic_verify(scan_result):
+    """Результат «проверки» для хэш-режима поиска: группы уже разложены по хэшам."""
+    is_dir = scan_result["kind"] == "dir"
+    out = []
+    uniq_err = set()
+    for g in scan_result["groups"]:
+        errs = g.get("errors") or []
+        for e in errs:
+            uniq_err.add(e["path"])
+        if is_dir:
+            paths = sorted(m["path"] for m in g["members"])
+            bucket = {"hash": g["hash"], "dirs": paths}
+        else:
+            paths = sorted(f["path"] for f in (g.get("all_files") or g["files"]))
+            bucket = {"hash": g["hash"], "files": paths}
+        out.append({"name": g["name"], "size": g["size"], "count": g["count"],
+                    "hashes": [bucket], "errors": errs})
+    return {"kind": "verify_dir" if is_dir else "verify_file", "groups": out,
+            "errors_total": len(uniq_err),
+            "prefix_mb": scan_result.get("prefix_mb")}
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +648,12 @@ def verify_dirs(scan_result, st, cancel):
 TASKS = {}
 _TASKS_LOCK = threading.Lock()
 _task_seq = 0
+
+# последние результаты по каждому виду (для экспорта):
+#   {"file"|"dir": {"scan": результат|None, "verify": результат|None, "params": dict|None}}
+LAST_RESULTS = {"file": {"scan": None, "verify": None, "params": None},
+                "dir":  {"scan": None, "verify": None, "params": None}}
+_LAST_LOCK = threading.Lock()
 
 
 def create_task(kind, verify_of=None):
@@ -443,7 +667,7 @@ def create_task(kind, verify_of=None):
             "files_seen": 0, "dirs_seen": 0,
             "result": None, "error": None,
             "created": time.time(), "finished": None,
-            "cancel": threading.Event(),
+            "cancel": threading.Event(), "pause": threading.Event(),
         }
         TASKS[tid] = task
         done_ids = [k for k in sorted(TASKS) if TASKS[k]["state"] in ("done", "error", "cancelled")]
@@ -454,13 +678,24 @@ def create_task(kind, verify_of=None):
 
 
 def public_task(t):
-    return {k: v for k, v in t.items() if k != "cancel"}
+    return {k: v for k, v in t.items() if k not in ("cancel", "pause", "fn")}
 
 
 def _worker(fn, task):
     try:
         task["result"] = fn(task)
         task["state"] = "done"
+        base = task["kind"].split("_", 1)[1]
+        slot = "scan" if task["kind"].startswith("scan") else "verify"
+        with _LAST_LOCK:
+            LAST_RESULTS[base][slot] = task["result"]
+        if slot == "scan" and task["result"].get("hash_mode"):
+            with _LAST_LOCK:
+                LAST_RESULTS[base]["verify"] = synthetic_verify(task["result"])
+        CKPT.delete(task["id"])
+    except Paused as p:
+        CKPT.save(task["id"], task["kind"], p.ckpt)
+        task["state"] = "paused"
     except Cancelled:
         task["state"] = "cancelled"
     except Exception as e:
@@ -583,6 +818,11 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/browse":
             return self._browse(qs.get("path", [None])[0])
 
+        if p == "/api/export":
+            if method == "GET":
+                return self._export(qs.get("format", ["csv"])[0])
+            return self._err(405, "метод не поддерживается")
+
         if p in ("/api/sources", "/api/excludes"):
             table = "sources" if p == "/api/sources" else "excludes"
             if method == "POST":
@@ -639,6 +879,26 @@ class Handler(BaseHTTPRequestHandler):
             t["cancel"].set()
             return self._json(200, {"ok": True})
 
+        m = re.fullmatch(r"/api/task/([\w-]+)/(pause|resume)", p)
+        if m and method == "POST":
+            t = TASKS.get(m.group(1))
+            if t is None:
+                return self._err(404, "задача не найдена")
+            if m.group(2) == "pause":
+                if t["state"] != "running":
+                    return self._err(409, "задача не выполняется")
+                if t.get("phase") != "hash":
+                    return self._err(409, "пауза доступна только во время хэширования")
+                t["pause"].set()
+                return self._json(200, {"ok": True})
+            if t["state"] != "paused":
+                return self._err(409, "задача не на паузе")
+            t["pause"].clear()
+            t["state"] = "running"
+            t["finished"] = None
+            start_thread(t["fn"], t)
+            return self._json(200, {"ok": True})
+
         return self._err(404, "не найдено")
 
     # ---- обработчики API ----
@@ -668,6 +928,79 @@ class Handler(BaseHTTPRequestHandler):
         parent = None if p == "/" else (os.path.dirname(p.rstrip("/")) or "/")
         return self._json(200, {"path": p, "parent": parent, "dirs": full, "truncated": truncated})
 
+    # ---- экспорт результатов ----
+
+    CSV_HEADER = ["exported_at", "kind", "group_id", "group_name", "group_size_bytes",
+                  "group_date", "min_size_mb", "use_date", "use_hash", "hash_mb",
+                  "verified", "member_path", "member_size_bytes", "member_files_count",
+                  "member_mtime", "hash", "hash_prefix_mb", "match_count", "note"]
+
+    def _export(self, fmt):
+        if fmt not in ("csv", "json"):
+            return self._err(400, "format должен быть csv или json")
+        with _LAST_LOCK:
+            snap = {k: {"scan": v["scan"], "verify": v["verify"], "params": v["params"]}
+                    for k, v in LAST_RESULTS.items() if v["scan"]}
+        if not snap:
+            return self._err(400, "нет результатов для экспорта — сначала выполните поиск")
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        exported_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if fmt == "json":
+            body = json.dumps({"exported_at": exported_at, "results": snap},
+                              ensure_ascii=False).encode("utf-8")
+            ctype = "application/json; charset=utf-8"
+            fname = "dedup-export-%s.json" % ts
+        else:
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(self.CSV_HEADER)
+            for kind in ("file", "dir"):
+                slot = snap.get(kind)
+                if not slot:
+                    continue
+                params = slot["params"] or {}
+                ver = slot["verify"]
+                prefix_mb = params.get("hash_mb", "") if params.get("use_hash") else \
+                    (ver or {}).get("prefix_mb", "")
+                if prefix_mb == "":
+                    prefix_mb = ""
+                for gi, g in enumerate(slot["scan"]["groups"]):
+                    vg = ver["groups"][gi] if ver and gi < len(ver["groups"]) else None
+                    hmap = {}
+                    if vg:
+                        for h in vg["hashes"]:
+                            paths = h.get("files") or h.get("dirs") or []
+                            for pth in paths:
+                                hmap[pth] = (h["hash"], len(paths))
+                    base = [exported_at, kind, gi, g["name"], g["size"],
+                            g["date"] if g["date"] is not None else "",
+                            params.get("min_size_mb", ""), params.get("use_date", ""),
+                            params.get("use_hash", ""), params.get("hash_mb", ""),
+                            "yes" if ver else "no"]
+                    if kind == "file":
+                        entries = [(f["path"], f["size"], "", f["mtime"])
+                                   for f in (g.get("all_files") or g["files"])]
+                    else:
+                        entries = [(m["path"], m["size"], m["files"], m["mtime"])
+                                   for m in g["members"]]
+                    for path, size, cnt, mtime in entries:
+                        h, n = hmap.get(path, ("", ""))
+                        w.writerow(base + [path, size, cnt, mtime, h, prefix_mb, n, ""])
+                    if vg:
+                        for e in vg["errors"]:
+                            w.writerow(base + [e["path"], "", "", "", "", "", "", e["error"]])
+            body = ("\ufeff" + buf.getvalue()).encode("utf-8")
+            ctype = "text/csv; charset=utf-8"
+            fname = "dedup-export-%s.csv" % ts
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def _scan_start(self):
         body = self._read_json()
         if body is None:
@@ -688,20 +1021,38 @@ class Handler(BaseHTTPRequestHandler):
         if min_mb != min_mb or min_mb < 0:
             return self._err(400, "минимальный размер должен быть числом ≥ 0")
         use_date = bool(body.get("use_date"))
+        use_hash = bool(body.get("use_hash"))
+        try:
+            hash_mb = int(body.get("hash_mb", 1))
+        except (TypeError, ValueError):
+            return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
+        if hash_mb < 1:
+            return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
+        hash_bytes = hash_mb * ONE_MB
         excludes = STORE.list("excludes")
         min_bytes = int(min_mb * ONE_MB)
 
+        with _LAST_LOCK:
+            LAST_RESULTS[kind] = {"scan": None, "verify": None,
+                                  "params": {"min_size_mb": min_mb, "use_date": use_date,
+                                             "use_hash": use_hash, "hash_mb": hash_mb}}
+
         task = create_task("scan_" + kind)
+        CKPT.delete_base(task["kind"])  # новый поиск сбрасывает чекпоинты этой вкладки
 
         def fn(t):
             t["phase"] = "walk"
+            ck = CKPT.get(t["id"])
             if kind == "file":
-                return scan_files(sources, excludes, min_bytes, use_date, t, t["cancel"])
-            return scan_dirs(sources, excludes, min_bytes, use_date, t, t["cancel"])
+                return scan_files(sources, excludes, min_bytes, use_date, t, t["cancel"],
+                                  use_hash=use_hash, hash_mb=hash_bytes, resume=ck)
+            return scan_dirs(sources, excludes, min_bytes, use_date, t, t["cancel"],
+                             use_hash=use_hash, hash_mb=hash_bytes, resume=ck)
 
+        task["fn"] = fn
         start_thread(fn, task)
-        log("запуск %s-скана: источников=%d, порог=%.3f МБ, дата=%s"
-            % (kind, len(sources), min_mb, use_date))
+        log("запуск %s-скана: источников=%d, порог=%.3f МБ, дата=%s, хэш=%s (%d МБ)"
+            % (kind, len(sources), min_mb, use_date, use_hash, hash_mb))
         return self._json(200, {"id": task["id"]})
 
     def _verify_start(self):
@@ -715,17 +1066,33 @@ class Handler(BaseHTTPRequestHandler):
         if t["state"] != "done" or not t["result"]:
             return self._err(409, "результаты поиска ещё не готовы")
         base_kind = t["result"]["kind"]
+        if t["result"].get("hash_mode"):
+            return self._err(409, "поиск уже выполнялся с учётом контрольной суммы")
+        try:
+            hash_mb = int(body.get("hash_mb", 1))
+        except (TypeError, ValueError):
+            return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
+        if hash_mb < 1:
+            return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
+        hash_bytes = hash_mb * ONE_MB
         scan_result = t["result"]
+        with _LAST_LOCK:
+            LAST_RESULTS[base_kind]["verify"] = None
+            LAST_RESULTS[base_kind]["params"] = dict(LAST_RESULTS[base_kind]["params"] or {},
+                                                     hash_mb=hash_mb)
         vt = create_task("verify_" + base_kind, verify_of=scan_id)
+        CKPT.delete_base(vt["kind"])
 
         def fn(task):
             task["phase"] = "hash"
+            ck = CKPT.get(task["id"])
             if base_kind == "file":
-                return verify_files(scan_result, task, task["cancel"])
-            return verify_dirs(scan_result, task, task["cancel"])
+                return verify_files(scan_result, task, task["cancel"], hash_bytes, resume=ck)
+            return verify_dirs(scan_result, task, task["cancel"], hash_bytes, resume=ck)
 
+        vt["fn"] = fn
         start_thread(fn, vt)
-        log("запуск расширенной проверки для задачи %s" % scan_id)
+        log("запуск расширенной проверки для задачи %s (хэш %d МБ)" % (scan_id, hash_mb))
         return self._json(200, {"id": vt["id"]})
 
 
@@ -734,10 +1101,11 @@ class Handler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def main():
-    global STORE
+    global STORE, CKPT
     drop_privileges()
     db_path = os.environ.get("DB_PATH") or "/config/dedup.db"
     STORE = Store(db_path)
+    CKPT = Checkpoints(db_path)
     port = int(os.environ.get("PORT") or 9000)
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     httpd.daemon_threads = True

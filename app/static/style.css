@@ -75,12 +75,29 @@ main { max-width: 1150px; margin: 18px auto 40px; padding: 0 16px; }
 }
 .btn.primary:hover { background: #1d49bd; }
 
-.tabs { display: flex; gap: 8px; margin: 18px 0 12px; }
-.tab {
-  border: 1px solid #cfd6e4; background: #fff; border-radius: 8px;
-  padding: 9px 18px; font-size: 15px; cursor: pointer; color: #3c4560;
+.tabswrap { margin-top: 18px; }
+.tabs {
+  display: flex; gap: 6px; padding: 0 14px; position: relative; z-index: 2;
+  margin-bottom: -1px;
 }
-.tab.active { background: #2456d8; border-color: #2456d8; color: #fff; font-weight: 600; }
+.tab {
+  border: 1px solid #cfd6e4; border-bottom: none; background: #e9edf4;
+  border-radius: 9px 9px 0 0; padding: 9px 18px; font-size: 15px;
+  cursor: pointer; color: #68718a;
+}
+.tab:hover { background: #f2f5fa; }
+.tab.active {
+  background: #fff; color: #1c2333; font-weight: 600;
+  border-bottom: 1px solid #fff; padding-bottom: 10px;
+}
+.tabpanel { position: relative; z-index: 1; margin-bottom: 16px; }
+.exportbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 12px; }
+
+.checkline input[type="number"] {
+  width: 84px; padding: 5px 8px; border: 1px solid #cfd6e4; border-radius: 6px;
+  font-size: 14px;
+}
+.checkline input[type="number"]:disabled { background: #f2f4f7; color: #98a0b3; }
 
 .controls { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 10px; }
 .controls label { font-size: 14px; color: #3c4560; display: flex; align-items: center; gap: 8px; }

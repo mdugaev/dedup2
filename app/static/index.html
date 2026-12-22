@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>Поиск дубликатов</h1>
-  <div class="sub">файлы и каталоги · быстрый поиск → расширенная проверка по хэшу первых 1 МБ</div>
+  <div class="sub">файлы и каталоги · быстрый поиск → подтверждение хэшем первых N МБ</div>
 </header>
 
 <main>
@@ -36,46 +36,62 @@
       <input type="checkbox" id="use-date" checked>
       Учитывать дату изменения (до секунды)
     </label>
+    <label class="checkline">
+      <input type="checkbox" id="use-hash">
+      Рассчитывать контрольную сумму первых
+      <input type="number" id="hash-mb" value="1" min="1" step="1" disabled>
+      <span>МБ</span>
+    </label>
+    <div class="hint" id="hash-hint">Если галочка установлена, «Найти дубликаты» сразу подтверждает кандидатов хэшем первых N МБ (для файлов короче N — всего файла); расширенная проверка после поиска не показывается. Для каталогов хэшируется структура: пути, размеры и хэши первых N МБ вложенных файлов.</div>
     <div class="hint" id="db-warn" hidden>Внимание: настройки не сохраняются (База данных недоступна для записи).</div>
   </section>
 
-  <!-- Вкладки -->
-  <nav class="tabs">
-    <button class="tab active" data-tab="file">Дубликаты файлов</button>
-    <button class="tab" data-tab="dir">Дубликаты каталогов</button>
-  </nav>
+  <!-- Экспорт -->
+  <div class="exportbar">
+    <button class="btn" id="export-csv">Экспорт CSV</button>
+    <button class="btn" id="export-json">Экспорт JSON</button>
+    <span class="hint">полный детальный результат всех выполненных режимов поиска (файлы и/или каталоги); файл скачается в браузер</span>
+  </div>
 
-  <!-- Вкладка: файлы -->
-  <section class="card tabpanel" id="tab-file">
-    <div class="controls">
-      <label>Мин. размер, МБ (строго больше)
-        <input type="number" id="file-min" value="1" min="0" step="0.1">
-      </label>
-      <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
-    </div>
-    <div class="progress" id="file-progress" hidden>
-      <div class="bar"><div class="bar-fill indet"></div></div>
-      <div class="ptext"><span id="file-ptext"></span>
-        <button class="btn small" id="file-cancel">Отменить</button></div>
-    </div>
-    <div class="results" id="file-results"></div>
-  </section>
+  <!-- Вкладки-закладки единой секции -->
+  <div class="tabswrap">
+    <nav class="tabs">
+      <button class="tab active" data-tab="file">Дубликаты файлов</button>
+      <button class="tab" data-tab="dir">Дубликаты каталогов</button>
+    </nav>
 
-  <!-- Вкладка: каталоги -->
-  <section class="card tabpanel" id="tab-dir" hidden>
-    <div class="controls">
-      <label>Мин. размер, МБ (строго больше)
-        <input type="number" id="dir-min" value="1" min="0" step="0.1">
-      </label>
-      <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
-    </div>
-    <div class="progress" id="dir-progress" hidden>
-      <div class="bar"><div class="bar-fill indet"></div></div>
-      <div class="ptext"><span id="dir-ptext"></span>
-        <button class="btn small" id="dir-cancel">Отменить</button></div>
-    </div>
-    <div class="results" id="dir-results"></div>
-  </section>
+    <!-- Вкладка: файлы -->
+    <section class="card tabpanel" id="tab-file">
+      <div class="controls">
+        <label>Мин. размер, МБ (строго больше)
+          <input type="number" id="file-min" value="1" min="0" step="0.1">
+        </label>
+        <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
+      </div>
+      <div class="progress" id="file-progress" hidden>
+        <div class="bar"><div class="bar-fill indet"></div></div>
+        <div class="ptext"><span id="file-ptext"></span>
+          <button class="btn small" id="file-slot">Остановить</button></div>
+      </div>
+      <div class="results" id="file-results"></div>
+    </section>
+
+    <!-- Вкладка: каталоги -->
+    <section class="card tabpanel" id="tab-dir" hidden>
+      <div class="controls">
+        <label>Мин. размер, МБ (строго больше)
+          <input type="number" id="dir-min" value="1" min="0" step="0.1">
+        </label>
+        <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
+      </div>
+      <div class="progress" id="dir-progress" hidden>
+        <div class="bar"><div class="bar-fill indet"></div></div>
+        <div class="ptext"><span id="dir-ptext"></span>
+          <button class="btn small" id="dir-slot">Остановить</button></div>
+      </div>
+      <div class="results" id="dir-results"></div>
+    </section>
+  </div>
 </main>
 
 <!-- Пикер папок -->
@@ -97,7 +113,7 @@
   </div>
 </div>
 
-<footer class="foot">Расширенная проверка: SHA-256 от первых 1 МБ каждого файла — это не полная побайтовая идентичность.</footer>
+<footer class="foot">Расширенная проверка и хэш-режим: SHA-256 от первых N МБ каждого файла — это не полная побайтовая идентичность.</footer>
 <script src="/app.js"></script>
 </body>
 </html>
