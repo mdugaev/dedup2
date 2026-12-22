@@ -437,10 +437,11 @@ function updateScanButton(kind) {
   btn.disabled = job.active && !job.paused;
 }
 
-// Галочки, мин. размер и пикер источников блокируются,
-// пока есть активная или приостановленная задача.
-// Поле N МБ активно всегда: изменение во время задачи её не ломает
-// (задача использует N, зафиксированный на старте).
+// Галочки, мин. размер, пикер источников и кнопки «Обновить индекс»/
+// «Удалить индекс» блокируются, пока есть активная или приостановленная
+// задача (сервер в это время отвечает 409 — клиент не должен до него
+// доводить). Поле N МБ активно всегда: изменение во время задачи её не
+// ломает (задача использует N, зафиксированный на старте).
 function lockUI() {
   const locked = anyActive();
   $("use-date").disabled = locked;
@@ -449,6 +450,10 @@ function lockUI() {
   $("dir-min").disabled = locked;
   $("btn-add-source").disabled = locked;
   $("btn-add-exclude").disabled = locked;
+  for (const kind of ["file", "dir"]) {
+    $(kind + "-refresh").disabled = locked;
+    $(kind + "-drop").disabled = locked;
+  }
   updateButtons();
 }
 
