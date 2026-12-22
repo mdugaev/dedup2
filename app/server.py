@@ -402,9 +402,40 @@ class Store:
                 p = nxt
             self._conn.commit()
 
+    def _rebuild_dir_sig(self, d):
+        """H5: восстановление dsig/nsig каталога d из меты индекса
+        (снизу вверх по поддереву). Подписи хранятся только хэшами,
+        поэтому строки восстанавливаются из meta всех каталогов
+        поддерева. Вызывается под _lock (refresh_agg_chain)."""
+        def lines(cur, nsig):
+            row = self._conn.execute(
+                "SELECT meta FROM dirs WHERE path = ?", (cur,)).fetchone()
+            if row is None or not row[0]:
+                return []
+            out = []
+            for name, kind, size, m in json.loads(row[0]):
+                pl = "%s\t%s\t%d" % (name, kind, size if nsig else m)
+                out.append("%d\t%s" % (len(pl.encode("utf-8")), pl))
+                if kind == "d":
+                    for ln in lines(os.path.join(cur, name), nsig):
+                        dl = name + "/" + ln
+                        out.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
+            out.sort()
+            return out
+
+        for nsig in (False, True):
+            h = hashlib.sha256(
+                "\n".join(lines(d, nsig)).encode("utf-8")).hexdigest()
+            self._conn.execute(
+                "UPDATE dirs SET %s = ? WHERE path = ?" % ("nsig" if nsig else "dsig"),
+                (h, d))
+
     def refresh_agg_chain(self, dirpath):
         """Пересчитать size/count предков dirpath по индексу (M10):
-        точечная правка не проходит через post-order обход."""
+        точечная правка не проходит через post-order обход. H5: предки,
+        у которых точечная правка сбросила dsig/nsig в NULL, получают
+        подписи обратно — иначе поиск с датой/игнорированием имён не
+        находил бы их до полного обхода."""
         with self._lock:
             p = os.path.dirname(dirpath.rstrip("/"))
             while p:
@@ -426,6 +457,10 @@ class Store:
                 c += r[1]
                 self._conn.execute(
                     "UPDATE dirs SET size = ?, count = ? WHERE path = ?", (s, c, p))
+                if self._conn.execute(
+                        "SELECT dsig IS NULL OR nsig IS NULL FROM dirs "
+                        "WHERE path = ?", (p,)).fetchone()[0]:
+                    self._rebuild_dir_sig(p)
                 nxt = os.path.dirname(p)
                 if nxt == p:
                     break
@@ -611,6 +646,21 @@ def make_excluder(excludes):
     return excluded
 
 
+def make_cover(sources):
+    """H4: предикат «путь лежит в объединении активных источников» —
+    область индекса равна союзу источников; запросы и сверка не должны
+    трогать пути за её пределами (в т.ч. resurrected точечной сверкой)."""
+    srcs = [s.rstrip("/") for s in sources]
+
+    def covered(path):
+        for s in srcs:
+            if path == s or path.startswith(s + "/"):
+                return True
+        return False
+
+    return covered
+
+
 def fast_file_hash(path, prefix=ONE_MB):
     """SHA-256 от первых prefix байт файла (для меньших файлов — от всего)."""
     h = hashlib.sha256()
@@ -782,10 +832,12 @@ def walk_index(sources, excludes, st, cancel, local=False):
     return inaccessible
 
 
-def query_file_groups(min_bytes, use_date, excludes=()):
+def query_file_groups(min_bytes, use_date, excludes=(), sources=None):
     """Кандидаты на дубликаты из индекса: (gkey, [(path, size, mtime, hash, hash_mb)]).
-    Исключения фильтруются и на уже проиндексированных путях."""
+    Исключения фильтруются и на уже проиндексированных путях; sources —
+    область поиска (H4): члены вне активных источников не предлагаются."""
     excluded = make_excluder(excludes)
+    covered = make_cover(sources) if sources is not None else None
     if use_date:
         rows = STORE.q(
             "SELECT name, size, mtime, COUNT(*) c FROM files WHERE size > ? "
@@ -800,6 +852,8 @@ def query_file_groups(min_bytes, use_date, excludes=()):
             "SELECT path, size, mtime, hash, hash_mb FROM files "
             "WHERE name = ? AND size = ? ORDER BY path", (name, size))
         members = [m for m in members if not excluded(m[0])]
+        if covered is not None:
+            members = [m for m in members if covered(m[0])]
         if use_date:
             members = [m for m in members if m[2] == mtime]
         if len(members) >= 2:
@@ -818,7 +872,7 @@ def _nested_under(path, prefixes):
 
 
 def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
-                     ignore_names=False):
+                     ignore_names=False, sources=None):
     """Кандидаты из индекса каталогов.
     use_date — группировка по датовой подписи dsig: mtime ВСЕХ вложенных
     элементов, а не только верхнего каталога (C1); строки со старым
@@ -832,8 +886,11 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     вложенные члены отбрасываются после хэширования по подтверждённым
     корзинам; в быстром режиме схлопывание выполняется здесь. В обоих
     режимах вложенность схлопывается между любыми группами (ревью C2:
-    эталон — «показывать только верхний дубликат»)."""
+    эталон — «показывать только верхний дубликат»).
+    sources — область поиска (H4): каталоги вне активных источников не
+    предлагаются."""
     excluded = make_excluder(excludes)
+    covered = make_cover(sources) if sources is not None else None
     cands = []
     if ignore_names:
         sig = "dsig" if use_date else "nsig"
@@ -847,6 +904,8 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
                 "SELECT path, size, count, mtime FROM dirs "
                 "WHERE size = ? AND %s = ? ORDER BY path" % sig, (size, s))
             members = [m for m in members if not excluded(m[0])]
+            if covered is not None:
+                members = [m for m in members if covered(m[0])]
             if len(members) >= 2:
                 # имя группы — имя первого члена (сортировка по пути
                 # детерминирована); сами пути видны в составе группы
@@ -875,6 +934,8 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
                     "SELECT path, size, count, mtime FROM dirs "
                     "WHERE name = ? AND size = ? ORDER BY path", (name, size))
             members = [m for m in members if not excluded(m[0])]
+            if covered is not None:
+                members = [m for m in members if covered(m[0])]
             cands.append(((name, size, None), members))
     if hash_mode:
         return [(gk, ms) for gk, ms in cands if len(ms) >= 2]
@@ -1267,16 +1328,20 @@ def scan_task(t):
     indexed = STORE.index_stats()
     if params.get("walk"):
         t["phase"] = "walk"
+        # H3: признак незавершённого обхода коммитится ДО его начала —
+        # при гибели процесса посреди обхода индекс будет считаться
+        # неполным при следующем запуске (снимается walk_index по успехе)
+        STORE.set_meta("walk_incomplete", 1)
         inaccessible = walk_index(sources, excludes, t, t["cancel"])
         STORE.set_meta("walked_excludes", sorted(excludes))  # ревью M5: dsig зависит от исключений
         indexed = STORE.index_stats()
     else:
         inaccessible = []
     if kind == "file":
-        cands = query_file_groups(min_bytes, use_date, excludes)
+        cands = query_file_groups(min_bytes, use_date, excludes, sources=sources)
     else:
         cands = query_dir_groups(min_bytes, use_date, excludes, hash_mode=use_hash,
-                                 ignore_names=ignore_names)
+                                 ignore_names=ignore_names, sources=sources)
     if use_hash:
         hashed, errors = hash_groups(kind, cands, hash_mb, t, t["cancel"],
                                      resume=t.get("resume"),
@@ -1400,6 +1465,7 @@ def verify_index(tab, groups, mb, use_date=False):
     cancel = threading.Event()
     now = time.time()
     excluded = make_excluder(STORE.list("excludes"))
+    covered = make_cover(STORE.list("sources"))  # H4: область сверки
     out = []
 
     def sync_parent(p):
@@ -1444,6 +1510,13 @@ def verify_index(tab, groups, mb, use_date=False):
                     continue
                 fp = _fp_of_stat(info)
                 if row is None:
+                    if not covered(p):
+                        # H4: сверка не воскрешает пути вне текущей
+                        # области источников (старые группы могли
+                        # содержать их)
+                        entry["status"] = "out_of_scope"
+                        statuses.append(entry)
+                        continue
                     STORE.upsert_file(p, os.path.basename(p), fp[0], fp[1],
                                       fp[2], now, fp[3], fp[4], fp[5])
                     sync_parent(p)
@@ -1493,6 +1566,11 @@ def verify_index(tab, groups, mb, use_date=False):
                     # M5: поддерево существует, но не читается — запись не
                     # удаляем и не трогаем (полный обход починит позже)
                     entry["status"] = "inaccessible"
+                    statuses.append(entry)
+                    continue
+                if d is None and not covered(p):
+                    # H4: каталог вне области — не вносим в индекс
+                    entry["status"] = "out_of_scope"
                     statuses.append(entry)
                     continue
                 idx_sig = _subtree_sig_index(p)
@@ -1569,25 +1647,41 @@ _LAST_LOCK = threading.Lock()
 DEFAULT_SHARED = {"use_date": True, "use_hash": False, "hash_mb": 1}
 
 
-def create_task(kind, verify_of=None):
+def _draft_scope_ok(payload):
+    """H6: область черновика (источники+исключения на момент паузы)
+    совпадает с текущей? Нет — продолжение возможно только с обходом."""
+    scope = payload.get("scope") if isinstance(payload, dict) else None
+    if not isinstance(scope, dict):
+        return False
+    return (sorted(scope.get("sources") or []) == sorted(STORE.list("sources"))
+            and sorted(scope.get("excludes") or []) == sorted(STORE.list("excludes")))
+
+
+def _create_task_locked(kind, verify_of=None):
+    """Создать задачу; вызывать под _TASKS_LOCK (H8: проверка «есть ли
+    выполняющаяся задача» и создание — одно атомарное действие)."""
     global _task_seq
-    with _TASKS_LOCK:
-        _task_seq += 1
-        tid = "%05d" % _task_seq
-        task = {
-            "id": tid, "kind": kind, "verify_of": verify_of,
-            "state": "running", "phase": "", "message": "",
-            "files_seen": 0, "dirs_seen": 0,
-            "result": None, "error": None,
-            "created": time.time(), "finished": None,
-            "cancel": threading.Event(), "pause": threading.Event(),
-        }
-        TASKS[tid] = task
-        done_ids = [k for k in sorted(TASKS) if TASKS[k]["state"] in ("done", "error", "cancelled")]
-        excess = len(TASKS) - TASKS_LIMIT
-        for k in done_ids[:max(0, excess)]:
-            del TASKS[k]
+    _task_seq += 1
+    tid = "%05d" % _task_seq
+    task = {
+        "id": tid, "kind": kind, "verify_of": verify_of,
+        "state": "running", "phase": "", "message": "",
+        "files_seen": 0, "dirs_seen": 0,
+        "result": None, "error": None,
+        "created": time.time(), "finished": None,
+        "cancel": threading.Event(), "pause": threading.Event(),
+    }
+    TASKS[tid] = task
+    done_ids = [k for k in sorted(TASKS) if TASKS[k]["state"] in ("done", "error", "cancelled")]
+    excess = len(TASKS) - TASKS_LIMIT
+    for k in done_ids[:max(0, excess)]:
+        del TASKS[k]
     return task
+
+
+def create_task(kind, verify_of=None):
+    with _TASKS_LOCK:
+        return _create_task_locked(kind, verify_of)
 
 
 def public_task(t):
@@ -1607,14 +1701,20 @@ def _worker(fn, task):
         task["result"] = fn(task)
         task["state"] = "done"
         base = task["kind"].split("_", 1)[1]
-        with _LAST_LOCK:
-            LAST_RESULTS[base]["scan"] = task["result"]
-            LAST_RESULTS[base]["params"] = task.get("params")
-        STORE.delete_paused(base)
+        if not task.get("refresh_only"):
+            # M6: служебное обновление индекса не затирает последний результат
+            with _LAST_LOCK:
+                LAST_RESULTS[base]["scan"] = task["result"]
+                LAST_RESULTS[base]["params"] = task.get("params")
+            STORE.delete_paused(base)
     except Paused as p:
         base = task["kind"].split("_", 1)[1]
         STORE.save_paused(base, task["kind"], task.get("params") or {},
-                          {"ckpt": p.ckpt})
+                          {"ckpt": p.ckpt,
+                           # H6: черновик привязан к области поиска —
+                           # при её изменении продолжение требует обхода
+                           "scope": {"sources": STORE.list("sources"),
+                                     "excludes": STORE.list("excludes")}})
         task["state"] = "paused"
     except Cancelled:
         if task["phase"] == "walk":
@@ -1824,12 +1924,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(400, str(e))
                 removed = STORE.remove(table, norm)
                 if table == "sources" and removed:
-                    # записи удалённого источника больше не актуальны
-                    STORE.drop_path(norm)
-                    lst = STORE.get_meta("indexed_sources") or []
-                    if norm in lst:
-                        lst.remove(norm)
-                        STORE.set_meta("indexed_sources", lst)
+                    # H4: поддерево удаляем только если оно не покрыто
+                    # оставшимися источниками (подпапка живого источника
+                    # сохраняет индекс); несовпадение indexed_sources не
+                    # «гасим» — следующий поиск принудительно обйдёт
+                    # область заново
+                    remaining = STORE.list("sources")
+                    if not any(norm == s or norm.startswith(s.rstrip("/") + "/")
+                               for s in remaining):
+                        STORE.drop_path(norm)
                 if table == "excludes" and removed:
                     STORE.clear_dir_hashes()  # M5
                 return self._json(200, {"ok": True, "removed": removed})
@@ -1845,6 +1948,14 @@ class Handler(BaseHTTPRequestHandler):
             if _any_running():
                 return self._err(409, "индекс занят: выполняется поиск")
             STORE.clear_index()
+            # M1: старые результаты и задачи недействительны вместе с
+            # индексом — иначе экспорт и loadState показывают устаревшее
+            with _TASKS_LOCK:
+                TASKS.clear()
+            with _LAST_LOCK:
+                for k in LAST_RESULTS:
+                    LAST_RESULTS[k] = {"scan": None, "verify": None,
+                                       "params": None}
             return self._json(200, {"ok": True})
 
         m = re.fullmatch(r"/api/task/([\w-]+)", p)
@@ -1886,9 +1997,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(409, "задача не на паузе")
             base = t["kind"].split("_", 1)[1]
             with _TASKS_LOCK:
-                if any(x["state"] == "running" and x["kind"] == t["kind"]
-                       for x in TASKS.values() if x is not t):
-                    return self._err(409, "поиск %s уже выполняется" % base)
+                # H8: единый writer-guard — resume меняет индекс, поэтому
+                # запрещён при ЛЮБОЙ выполняющейся задаче
+                if any(x["state"] == "running" for x in TASKS.values()):
+                    return self._err(409, "индекс занят: выполняется поиск")
             rec = STORE.get_paused(base)
             if rec is None:
                 return self._err(409, "черновик задачи утрачен — запустите заново")
@@ -1899,7 +2011,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = rec["payload"] if isinstance(rec["payload"], dict) else {}
             ck = payload.get("ckpt")
             t["resume"] = ck if isinstance(ck, dict) else None
-            t["params"] = dict(rec["params"], walk=False)
+            # H6: область изменилась — продолжение с принудительным обходом
+            t["params"] = dict(rec["params"], walk=not _draft_scope_ok(payload))
             t["cancel"].clear()  # L5: отменённая задача не продолжается отменённой
             t["pause"].clear()
             t["state"] = "running"
@@ -1931,13 +2044,16 @@ class Handler(BaseHTTPRequestHandler):
             if not kind.startswith("scan_"):
                 return self._err(400, "черновик повреждён")
             with _TASKS_LOCK:
-                if any(x["state"] == "running" and x["kind"] == kind
-                       for x in TASKS.values()):
-                    return self._err(409, "поиск уже выполняется")
+                # H8: единый writer-guard — проверка и создание атомарны
+                if any(x["state"] == "running" for x in TASKS.values()):
+                    return self._err(409, "индекс занят: выполняется поиск")
+                t = _create_task_locked(kind)
             ck = payload.get("ckpt")
             ck = ck if isinstance(ck, dict) else None  # ревью: ckpt не-словарь → заново
-            t = create_task(kind)
-            t["params"] = dict(params, walk=False)
+            # H6: область черновика устарела — продолжаем с обходом;
+            # чекпоинт хэшей переиспользуется только при совпадении
+            # состояния с индексом (_clean_ckpt_done)
+            t["params"] = dict(params, walk=not _draft_scope_ok(payload))
             t["resume"] = ck
             t["fn"] = scan_task
             # ревью (гонка): удаляем ДО запуска — иначе задача, успевшая
@@ -2135,10 +2251,10 @@ class Handler(BaseHTTPRequestHandler):
         if kind not in ("file", "dir"):
             return self._err(400, "kind должен быть file или dir")
         with _TASKS_LOCK:
-            if any(t["state"] == "running" and t["kind"] == "scan_" + kind
-                   for t in TASKS.values()):
-                return self._err(409, "поиск %s уже выполняется — дождитесь завершения"
-                                 % kind)
+            # H8: единый writer-guard — пока идёт ЛЮБАЯ задача (любой
+            # вкладки), индекс изменяется; параллельный старт запрещён
+            if any(t["state"] == "running" for t in TASKS.values()):
+                return self._err(409, "индекс занят: выполняется поиск — дождитесь завершения")
         sources = STORE.list("sources")
         excludes = STORE.list("excludes")
         if not sources:
@@ -2156,6 +2272,9 @@ class Handler(BaseHTTPRequestHandler):
         use_hash = bool(body.get("use_hash"))
         # «Игнорировать имена папок» — галочка вкладки dir; для file игнорируется
         ignore_names = bool(body.get("ignore_names"))
+        # M6: «Обновить индекс» — служебный обход: не сохраняет настройки
+        # пользователя и не затирает последний результат
+        refresh_only = bool(body.get("refresh_only"))
         try:
             hash_mb = int(body.get("hash_mb", 1))
         except (TypeError, ValueError, OverflowError):
@@ -2180,19 +2299,31 @@ class Handler(BaseHTTPRequestHandler):
                           or sorted(excludes) != walked_excludes
                           or bool(STORE.get_meta("walk_incomplete")))
         with _LAST_LOCK:
-            LAST_RESULTS[kind] = {"scan": None, "verify": None, "params": params}
+            # M6: служебное обновление индекса не затирает последний
+            # результат — он остаётся и помечается устаревшим на клиенте
+            if not refresh_only:
+                LAST_RESULTS[kind] = {"scan": None, "verify": None,
+                                      "params": params}
         # M2: глобальные настройки — общий ключ, порог — по вкладке;
         # «Игнорировать имена папок» хранится только в настройке вкладки dir
-        tab_settings = {"min_size_mb": min_mb}
-        if kind == "dir":
-            tab_settings["ignore_names"] = ignore_names
-        STORE.save_setting(kind, tab_settings)
-        STORE.save_setting("shared", {"use_date": use_date,
-                                      "use_hash": use_hash, "hash_mb": hash_mb})
-        STORE.delete_paused(kind)  # новый поиск сбрасывает черновик этой вкладки
+        # M6: служебное обновление не сохраняет настройки пользователя
+        if not refresh_only:
+            tab_settings = {"min_size_mb": min_mb}
+            if kind == "dir":
+                tab_settings["ignore_names"] = ignore_names
+            STORE.save_setting(kind, tab_settings)
+            STORE.save_setting("shared", {"use_date": use_date,
+                                          "use_hash": use_hash,
+                                          "hash_mb": hash_mb})
+            STORE.delete_paused(kind)  # новый поиск сбрасывает черновик этой вкладки
 
-        task = create_task("scan_" + kind)
+        with _TASKS_LOCK:
+            # H8: повторная проверка под той же блокировкой, что и создание
+            if any(t["state"] == "running" for t in TASKS.values()):
+                return self._err(409, "индекс занят: выполняется поиск — дождитесь завершения")
+            task = _create_task_locked("scan_" + kind)
         task["params"] = params
+        task["refresh_only"] = refresh_only
         task["fn"] = scan_task
         start_thread(scan_task, task)
         log("запуск %s-скана: источников=%d, порог=%.3f МБ, дата=%s, хэш=%s (%d МБ), обход=%s"

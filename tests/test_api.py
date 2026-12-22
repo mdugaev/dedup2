@@ -1940,6 +1940,323 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(st["settings"]["shared"],
                          {"use_date": True, "use_hash": False, "hash_mb": 1})
 
+    # ---- регрессии аудита, батч 2 (H3–H6, H8, M1, M6) ----
+
+    def test_h3_walk_flag_set_before_walk(self):
+        # H3: walk_incomplete коммитится ДО начала обхода — при гибели
+        # процесса посреди обхода индекс будет считаться неполным
+        orig_walk = server.walk_index
+        seen = []
+
+        def spy_walk(sources, excludes, st, cancel, local=False):
+            seen.append(server.STORE.get_meta("walk_incomplete"))
+            raise RuntimeError("стоп на входе в обход")
+
+        server.walk_index = spy_walk
+        files = os.path.join(FIX, "files")
+        try:
+            self.add_source(files)
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1,
+                                "use_date": False, "walk": True})
+            self.assertEqual(code, 200)
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "error", task)
+            self.assertEqual(seen, [1])  # флаг уже выставлен на входе
+            self.assertEqual(server.STORE.get_meta("walk_incomplete"), 1)
+        finally:
+            server.walk_index = orig_walk
+
+    def test_h4_delete_source_keeps_covered_subtree(self):
+        # H4: удаление под-источника, покрытого оставшимся источником,
+        # не стирает его поддерево из индекса; удаление родителя — стирает
+        from urllib.parse import quote
+        h = os.path.join(FIX, "h4s")
+        try:
+            par = os.path.join(h, "parent")
+            fx = os.path.join(par, "a", "dup.bin")
+            fy = os.path.join(par, "b", "dup.bin")
+            mk(fx, b"R" * ONE_MB)
+            mk(fy, b"R" * ONE_MB)
+            self.add_source(par)
+            self.add_source(os.path.join(par, "b"))
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1)
+            # удаляем под-источник: родитель остаётся → индекс сохраняется
+            code, b = self.req("DELETE", "/api/sources?path="
+                               + quote(os.path.join(par, "b"), safe=""))
+            self.assertEqual(code, 200, b)
+            self.assertTrue(b["removed"])
+            self.assertIsNotNone(server.STORE.get_file(fy))
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1,
+                             task["result"]["groups"])
+            # удаляем родителя: покрытием не приходится → поддерево удалится
+            code, b = self.req("DELETE", "/api/sources?path="
+                               + quote(par, safe=""))
+            self.assertEqual(code, 200, b)
+            self.assertTrue(b["removed"])
+            self.assertIsNone(server.STORE.get_file(fx))
+            self.assertIsNone(server.STORE.get_file(fy))
+        finally:
+            shutil.rmtree(h)
+
+    def test_h4_verify_out_of_scope(self):
+        # H4: сверка не воскрешает пути вне текущей области источников
+        from urllib.parse import quote
+        h = os.path.join(FIX, "h4v")
+        try:
+            a = os.path.join(h, "a")
+            bdir = os.path.join(h, "b")
+            fa = os.path.join(a, "f.bin")
+            fb = os.path.join(bdir, "f.bin")
+            mk(fa, b"R" * ONE_MB)
+            mk(fb, b"R" * ONE_MB)
+            self.add_source(a)
+            self.add_source(bdir)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1)
+            code, b = self.req("DELETE", "/api/sources?path="
+                               + quote(bdir, safe=""))
+            self.assertEqual(code, 200, b)
+            self.assertIsNone(server.STORE.get_file(fb))  # поддерево удалено
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "file",
+                                  "groups": [{"name": "f.bin",
+                                              "paths": [fa, fb]}],
+                                  "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            st = {s["path"]: s for s in rep["groups"][0]["statuses"]}
+            self.assertEqual(st[fb]["status"], "out_of_scope")
+            self.assertIsNone(server.STORE.get_file(fb))  # не воскрешён
+            self.assertIsNotNone(server.STORE.get_file(fa))
+        finally:
+            shutil.rmtree(h)
+
+    def test_h5_verify_restores_parent_sigs(self):
+        # H5: точечная правка сбрасывает dsig/nsig предков — сверка
+        # обязана восстановить их, иначе датовый поиск теряет группы
+        h = os.path.join(FIX, "h5v")
+        try:
+            trees = [os.path.join(h, n) for n in ("one", "two")]
+            for t in trees:
+                mk(os.path.join(t, "data", "a.txt"), b"A" * ONE_MB)
+                mk(os.path.join(t, "data", "sub", "f.bin"), b"F" * ONE_MB)
+            # выравниваем mtime каталогов — деревья идентичны для dsig
+            for d in ([h] + trees
+                      + [os.path.join(t, "data") for t in trees]
+                      + [os.path.join(t, "data", "sub") for t in trees]):
+                os.utime(d, (T, T))
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1,
+                             task["result"]["groups"])
+            fx = os.path.join(trees[0], "data", "sub", "f.bin")
+            fy = os.path.join(trees[1], "data", "sub", "f.bin")
+            # правим одинаковые вложенные файлы (содержимое и время)
+            mk(fx, b"G" * ONE_MB, T + 100)
+            mk(fy, b"G" * ONE_MB, T + 100)
+            os.utime(os.path.join(trees[0], "data", "sub"), (T + 100, T + 100))
+            os.utime(os.path.join(trees[1], "data", "sub"), (T + 100, T + 100))
+            # точечная сверка: ветка файлов сбрасывает подписи предков
+            code, rep = self.req("POST", "/api/index/verify",
+                                 {"tab": "file",
+                                  "groups": [{"name": "f.bin",
+                                              "paths": [fx, fy]}],
+                                  "hash_mb": 1})
+            self.assertEqual(code, 200, rep)
+            for d in [h] + trees + [os.path.join(t, "data") for t in trees]:
+                r = server.STORE._conn.execute(
+                    "SELECT dsig, nsig FROM dirs WHERE path = ?",
+                    (d,)).fetchone()
+                self.assertIsNotNone(r, d)
+                self.assertIsNotNone(r[0], "dsig NULL: " + d)
+                self.assertIsNotNone(r[1], "nsig NULL: " + d)
+            # датовый поиск по-прежнему находит пару
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            members = sorted(m["path"] for g in task["result"]["groups"]
+                             for m in g["members"])
+            self.assertEqual(members,
+                             sorted(os.path.join(t, "data") for t in trees))
+        finally:
+            shutil.rmtree(h)
+
+    def test_h6_resume_walks_on_scope_change(self):
+        # H6: область черновика устарела (добавился источник) —
+        # продолжение обязано идти с полным обходом
+        gate = threading.Event()
+        orig_hash = server.fast_file_hash
+        orig_walk = server.walk_index
+        calls = []
+
+        def gated_hash(path, prefix=server.ONE_MB):
+            gate.wait(10)
+            return orig_hash(path, prefix)
+
+        def spy_walk(sources, excludes, st, cancel, local=False):
+            calls.append(list(sources))
+            return orig_walk(sources, excludes, st, cancel, local=local)
+
+        server.fast_file_hash = gated_hash
+        server.walk_index = spy_walk
+        ha = os.path.join(FIX, "h6a")
+        hb = os.path.join(FIX, "h6b")
+        try:
+            # дубликаты внутри первого источника — иначе задача завершится
+            # раньше фазы хэширования и пауза будет гонкой
+            mk(os.path.join(ha, "a", "f.bin"), b"R" * ONE_MB)
+            mk(os.path.join(ha, "b", "f.bin"), b"R" * ONE_MB)
+            mk(os.path.join(hb, "b", "f.bin"), b"R" * ONE_MB)
+            self.add_source(ha)
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 0,
+                                "use_date": False, "use_hash": True,
+                                "hash_mb": 1})
+            self.assertEqual(code, 200)
+            tid = t["id"]
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + tid)
+                if task["phase"] == "hash":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["phase"], "hash")
+            code, _ = self.req("POST", "/api/task/%s/pause" % tid)
+            self.assertEqual(code, 200)
+            gate.set()
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + tid)
+                if task["state"] == "paused":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["state"], "paused")
+            self.add_source(hb)  # область черновика устарела
+            calls.clear()
+            code, t = self.req("POST", "/api/draft/file/resume")
+            self.assertEqual(code, 200, t)
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertTrue(any(hb in c for c in calls),
+                            "возобновление без обхода нового источника: %s"
+                            % calls)
+            self.assertEqual(task["result"]["group_count"], 1)
+            self.assertEqual(task["result"]["groups"][0]["count"], 3)
+        finally:
+            gate.set()
+            server.fast_file_hash = orig_hash
+            server.walk_index = orig_walk
+            shutil.rmtree(ha, ignore_errors=True)
+            shutil.rmtree(hb, ignore_errors=True)
+
+    def test_h8_second_tab_blocked_while_running(self):
+        # H8: пока выполняется ЛЮБАЯ задача, запуск вкладки-соседа
+        # отклоняется (единый writer-guard)
+        gate = threading.Event()
+        orig = server.fast_file_hash
+
+        def gated_hash(path, prefix=server.ONE_MB):
+            gate.wait(10)
+            return orig(path, prefix)
+
+        server.fast_file_hash = gated_hash
+        files = os.path.join(FIX, "files")
+        try:
+            self.add_source(files)
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 1,
+                                "use_date": False, "use_hash": True,
+                                "hash_mb": 1})
+            self.assertEqual(code, 200)
+            end = time.time() + 10
+            while time.time() < end:
+                _, task = self.req("GET", "/api/task/" + t["id"])
+                if task["phase"] == "hash":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["phase"], "hash")
+            code, b = self.req("POST", "/api/scan",
+                               {"kind": "dir", "min_size_mb": 1,
+                                "use_date": False})
+            self.assertEqual(code, 409, b)
+            code, st = self.req("GET", "/api/state")
+            self.assertEqual(code, 200)
+            # TASKS глобален между тестами: важна не пустота, а отсутствие
+            # НОВОЙ выполняющейся dir-задачи
+            d = st["tasks"].get("dir")
+            self.assertFalse(d and d["state"] == "running",
+                             "dir-задача запущена вопреки guard: %s" % d)
+            self.assertEqual(st["tasks"]["file"]["state"], "running")
+            gate.set()
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+        finally:
+            gate.set()
+            server.fast_file_hash = orig
+
+    def test_m1_index_delete_clears_results(self):
+        # M1: удаление индекса гасит задачи и последние результаты —
+        # экспорт и loadState не показывают устаревшее
+        files = os.path.join(FIX, "files")
+        self.add_source(files)
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 1,
+                                    "use_date": False})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertIsNotNone(server.LAST_RESULTS["file"]["scan"])
+        self.assertTrue(server.TASKS)
+        code, b = self.req("POST", "/api/index/delete")
+        self.assertEqual(code, 200, b)
+        self.assertEqual(server.TASKS, {})
+        self.assertIsNone(server.LAST_RESULTS["file"]["scan"])
+        self.assertIsNone(server.LAST_RESULTS["file"]["params"])
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertFalse(st["tasks"])
+        code, b = self.req("GET", "/api/export?format=json")
+        self.assertEqual(code, 400, b)
+
+    def test_m6_refresh_keeps_settings_and_results(self):
+        # M6: «Обновить индекс» не сохраняет настройки, не затирает
+        # последний результат и не трогает черновик вкладки
+        files = os.path.join(FIX, "files")
+        self.add_source(files)
+        task = self.start_and_wait({"kind": "file", "min_size_mb": 2,
+                                    "use_date": True, "use_hash": True,
+                                    "hash_mb": 2})
+        self.assertEqual(task["state"], "done", task.get("error"))
+        shared_before = server.STORE.get_setting("shared")
+        file_before = server.STORE.get_setting("file")
+        last_before = server.LAST_RESULTS["file"]["scan"]
+        params_before = server.LAST_RESULTS["file"]["params"]
+        self.assertIsNotNone(shared_before)
+        lw0 = server.STORE.get_meta("last_walk")
+        code, t = self.req("POST", "/api/scan",
+                           {"kind": "file", "min_size_mb": 99,
+                            "use_date": False, "use_hash": False,
+                            "hash_mb": 1, "walk": True,
+                            "refresh_only": True})
+        self.assertEqual(code, 200)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        # обход действительно случился
+        self.assertGreater(server.STORE.get_meta("last_walk"), lw0)
+        # настройки не изменились
+        self.assertEqual(server.STORE.get_setting("shared"), shared_before)
+        self.assertEqual(server.STORE.get_setting("file"), file_before)
+        # последний результат — прежний (тот же объект), не результат обновления
+        self.assertIs(last_before, server.LAST_RESULTS["file"]["scan"])
+        self.assertIs(params_before, server.LAST_RESULTS["file"]["params"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

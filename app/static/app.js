@@ -45,9 +45,11 @@ const state = {
   index: { files: 0, dirs: 0, last_walk: null },
   jobs: {
     file: { taskId: null, scanResult: null, timer: null,
-            active: false, paused: false, stopping: false, phase: "" },
+            active: false, paused: false, stopping: false, phase: "",
+            refreshOnly: false, stale: false },
     dir:  { taskId: null, scanResult: null, timer: null,
-            active: false, paused: false, stopping: false, phase: "" },
+            active: false, paused: false, stopping: false, phase: "",
+            refreshOnly: false, stale: false },
   },
   picker: { target: null, path: null },
 };
@@ -442,6 +444,8 @@ async function startScan(kind) {
   const params = scanParams(kind, false);
   if (!params) return;
   job.scanResult = null;
+  job.refreshOnly = false;  // M6: обычный поиск снимает пометки обновления
+  job.stale = false;
   job.paused = false;
   job.stopping = false;
   job.phase = "walk";
@@ -472,8 +476,11 @@ async function refreshIndex(kind) {
   const params = scanParams(kind, true);
   if (!params) return;
   params.use_hash = false;  // обновление индекса хэши не считает
-  job.scanResult = null;    // прежние результаты устарели вместе с индексом
-  renderResults(kind);
+  // M6: служебное обновление — прежний результат НЕ затираем; он
+  // останется показанным с пометкой «устарел», настройки и последний
+  // результат сервера не меняются
+  params.refresh_only = true;
+  job.refreshOnly = true;
   job.paused = false;
   job.stopping = false;
   job.phase = "walk";
@@ -489,6 +496,7 @@ async function refreshIndex(kind) {
     poll(kind);
   } catch (e) {
     job.active = false;
+    job.refreshOnly = false;  // не запущено — пометку обновления не держим
     showProgress(kind, false);
     updateScanButton(kind);
     lockUI();
@@ -571,6 +579,8 @@ async function dropIndex(kind) {
     await api("/api/index/delete", "POST");
     for (const k of ["file", "dir"]) {
       state.jobs[k].scanResult = null;
+      state.jobs[k].stale = false;        // M1: результаты недействительны
+      state.jobs[k].refreshOnly = false;
       renderResults(k);
     }
     await loadState();
@@ -663,8 +673,17 @@ function poll(kind) {
       renderError(kind, "Ошибка: " + (t.error || "неизвестная"));
     } else {
       // done
-      job.scanResult = t.result;
-      renderResults(kind);
+      const wasRefresh = job.refreshOnly;
+      job.refreshOnly = false;
+      if (wasRefresh) {
+        // M6: служебное обновление не даёт нового списка групп —
+        // прежний результат остаётся, помеченный устаревшим
+        job.stale = true;
+        renderResults(kind);
+      } else {
+        job.scanResult = t.result;
+        renderResults(kind);
+      }
       updateButtons();
     }
     // подсказку свежести обновляем при любом исходе: прерванный обход
@@ -713,6 +732,16 @@ function renderResults(kind) {
 
   const res = job.scanResult;
   if (!res) return;
+
+  // M6: после служебного обновления индекс изменился — прежний список
+  // групп уже не отражает текущее состояние; явно предупреждаем
+  if (job.stale) {
+    const warn = document.createElement("div");
+    warn.className = "error";
+    warn.textContent = "Результат устарел: индекс обновлён, список групп ниже " +
+                       "построен до обновления. Запустите поиск заново для актуального результата.";
+    box.appendChild(warn);
+  }
 
   // сводка
   const sum = document.createElement("div");
