@@ -14,6 +14,8 @@
   PORT      — порт HTTP (по умолчанию 9000)
   DB_PATH   — файл базы настроек (по умолчанию /config/dedup.db;
               если недоступен для записи — работа без сохранения)
+  LOG_PATH  — файл журнала (по умолчанию dedup.log рядом с БД;
+              два файла по 5 МБ с ротацией)
   PUID/PGID/PGIDS — UID/GID/доп. группы, от которых работает процесс
               (переключение происходит на старте, если процесс от root)
 """
@@ -32,6 +34,7 @@ import stat
 import threading
 import time
 import traceback
+from collections import deque
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -47,7 +50,63 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 
 
 def log(msg):
-    print("[dedup %s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+    line = "[dedup %s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    with _LOG_LOCK:
+        global _LOG_SEQ
+        _LOG_SEQ += 1
+        _LOG_BUF.append((_LOG_SEQ, line))
+        if LOG_PATH:
+            _log_file(line)
+    print(line, flush=True)
+
+
+# --- журнал (P3): кольцевой буфер для терминальной панели + ротируемый файл ---
+_LOG_BUF = deque(maxlen=2000)   # последние 2000 строк — источник /api/logs
+_LOG_SEQ = 0
+_LOG_LOCK = threading.Lock()
+LOG_PATH = None                 # файл журнала; None — не писать (тесты)
+_LOG_MAX = 5 * 1024 * 1024      # 5 МБ на файл, два файла (текущий + .1)
+
+
+def _log_file(line):
+    """Ротируемый файл журнала: при >=5 МБ сдвиг в .1. Вызывать под _LOG_LOCK.
+    Недоступный файл не должен ронять основной путь — глотаем OSError."""
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) >= _LOG_MAX:
+            try:
+                os.replace(LOG_PATH, LOG_PATH + ".1")
+            except OSError:
+                pass
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def logs_since(seq):
+    """Строки журнала с seq > seq и текущий номер — для терминальной панели."""
+    with _LOG_LOCK:
+        return [ln for s, ln in _LOG_BUF if s > seq], _LOG_SEQ
+
+
+def rss_mb():
+    """Текущий RSS процесса в МБ строкой; '—' если не удалось прочитать.
+    /proc/self/status (Linux/NAS) — текущий; fallback — maxrss (macOS: байты,
+    Linux: КБ). Для журнала памяти, не для точных замеров."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return "%.0f" % (int(line.split()[1]) / 1024.0)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import resource
+        import sys
+        r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return "%.0f" % (r / 1048576.0 if sys.platform == "darwin" else r / 1024.0)
+    except Exception:
+        return "—"
 
 
 class Cancelled(Exception):
@@ -584,6 +643,25 @@ class Store:
                                (ok, path))
             self._conn.commit()
 
+    def set_dir_agg_sig(self, path, size, count, dsig, nsig, read_ok):
+        """B: один UPDATE + один commit на каталог вместо четырёх
+        (agg/dsig/nsig/read_ok) — post-order обход на миллионах каталогов
+        делал 4 commit'а на каталог (~6 млн на дерево)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE dirs SET size = ?, count = ?, dsig = ?, nsig = ?, "
+                "read_ok = ? WHERE path = ?",
+                (size, count, dsig, nsig, read_ok, path))
+            self._conn.commit()
+
+    def get_dir_agg(self, path):
+        """B: лёгкий запрос (size, count) без разбора meta — для агрегации
+        предка по детям (meta детей для строк подписи не нужна)."""
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT size, count FROM dirs WHERE path = ?", (path,)).fetchone()
+            return (r[0], r[1]) if r else None
+
     def _drop_subtree_locked(self, root):
         """H9: удалить из индекса запись каталога root и всё её содержимое
         по индексирующему ключу parent_path (вместо префиксного сканирования
@@ -867,11 +945,15 @@ def walk_index(sources, excludes, st, cancel, local=False):
     children = {}
     own = {}
     dread = {}    # path -> каталог успешно прочитан
-    dlines = {}   # path -> строки всех вложенных элементов (для dsig);
-                  # запись удаляется, когда родитель поглотил её в свою
-                  # подпись — в памяти только фронт обхода, а не всё дерево
-    nlines = {}   # path -> строки всех вложенных элементов (для nsig:
-                  # имя+тип+размер, без дат — режим игнорирования имён)
+    # B: прогоны подписей — отсортированные строки как ОДИН bytes-блоб на
+    # каталог (не список Python-строк): ~5× меньше памяти на строку. Прогон
+    # потребляется родителем (pop) и освобождается — пик без удвоения
+    # (старый код держал и список родителя, и прогоны детей → 2T).
+    drun = {}     # path -> bytes: отсортированный прогон dsig (поддерево)
+    nrun = {}     # path -> bytes: отсортированный прогон nsig (поддерево)
+    dagg = {}     # path -> (size, count): агрегат поддерева (для предка)
+    dok = {}      # path -> 0/1: полнота чтения поддерева (для предка)
+    log("обход: старт%s, источников=%d" % (" (local)" if local else "", len(sources)))
     while stack:
         if cancel.is_set():
             raise Cancelled()
@@ -885,6 +967,9 @@ def walk_index(sources, excludes, st, cancel, local=False):
         stack.append((d, True))  # маркер ниже детей → извлечётся после них
         st["dirs_seen"] += 1
         st["message"] = d
+        if (st["dirs_seen"] & 65535) == 0:
+            log("обход: раскрытие %d каталогов, %d записей, RSS %s МБ"
+                % (st["dirs_seen"], st["files_seen"], rss_mb()))
         kids = []
         own_files = []
         meta = []
@@ -940,71 +1025,94 @@ def walk_index(sources, excludes, st, cancel, local=False):
                 STORE.invalidate_ancestors(pth)
         if read_ok:
             STORE.sweep_dir(d, [f[0] for f in own_files], set(kids))
-    for d in postorder:  # дети раньше родителей (postorder уже правильный)
+    log("обход: раскрытие завершено — %d каталогов, %d записей; начинается "
+        "агрегация подписей" % (len(postorder), st["files_seen"]))
+    n_post = len(postorder)
+    run_live = 0  # живые байты прогонов в RAM (для журнала памяти, P3)
+    for i, d in enumerate(postorder):  # дети раньше родителей (postorder правильный)
+        if cancel.is_set():
+            raise Cancelled()
+        if (i & 1023) == 0:
+            st["message"] = "агрегация подписей: %d из %d каталогов" % (i, n_post)
+        kids = children[d]
         if not dread[d]:
             # H4: запись и агрегаты недоступного каталога не трогаем;
             # C1: помечаем поддерево неполным (предки унаследуют отметку)
             STORE.set_dir_read_ok(d, 0)
+            dok[d] = 0
             continue
+        # B: агрегат предка = свой + агрегаты детей. Для прочитанных детей
+        # агрегат уже накоплен (dagg) — без SELECT; для непрочитанных
+        # (dagg нет) берём прежний из БД лёгким запросом (сохраняет
+        # поведение: старое поддерево входит в агрегат предка).
         s, c = own[d]
-        for k in children[d]:
-            kd = STORE.get_dir(k)
-            if kd:
-                s += kd["size"] or 0
-                c += kd["count"] or 0
-        STORE.set_dir_agg(d, s, c)
-        kmap = {os.path.basename(k): k for k in children[d]}
-        # RAM: meta детей уже записана обходом (upsert_dir) — в postorder
-        # читаем её из индекса, не копя dict на весь обход
+        ok = 1
+        for k in kids:
+            ka = dagg.get(k)
+            if ka is not None:
+                s += ka[0]
+                c += ka[1]
+            else:
+                kd = STORE.get_dir_agg(k)
+                if kd:
+                    s += kd[0] or 0
+                    c += kd[1] or 0
+            if not dok.get(k, 0):
+                ok = 0
+        kmap = {os.path.basename(k): k for k in kids}
+        # meta своего каталога читаем из индекса (уже записана обходом)
         dm = STORE.get_dir(d)
-        lines = []
+        dlines = []
         nls = []
         for name, kind, size, m in (dm["meta"] if dm else []):
             # ревью (аналог M12): префикс длины делает строку
             # неоднозначной только при равных кортежах — \t и \n в
             # именах не склеивают разные поддерева в одну подпись
             pl = "%s\t%s\t%d" % (name, kind, m)
-            lines.append("%d\t%s" % (len(pl.encode("utf-8")), pl))
+            dlines.append(("%d\t%s" % (len(pl.encode("utf-8")), pl)).encode("utf-8"))
             npl = "%s\t%s\t%d" % (name, kind, size)
-            nls.append("%d\t%s" % (len(npl.encode("utf-8")), npl))
+            nls.append(("%d\t%s" % (len(npl.encode("utf-8")), npl)).encode("utf-8"))
             if kind == "d":
                 kp = kmap.get(name)
-                if kp is not None and kp in dlines:
-                    for ln in dlines[kp]:
-                        dl = name + "/" + ln
-                        lines.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
-                if kp is not None and kp in nlines:
-                    for ln in nlines[kp]:
-                        dl = name + "/" + ln
-                        nls.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
-        lines.sort()
-        STORE.set_dir_dsig(d, hashlib.sha256(
-            "\n".join(lines).encode("utf-8")).hexdigest())
-        dlines[d] = lines
+                if kp is not None:
+                    # B: прогон ребёнка поглощается сразу (pop) — пик без
+                    # удвоения; байтовый порядок UTF-8 == порядок кодовых
+                    # точек, поэтому подпись побайтово эквивалентна коду до B
+                    nb = name.encode("utf-8") + b"/"
+                    kr = drun.pop(kp, None)
+                    if kr:
+                        run_live -= len(kr)
+                        for ln in kr.split(b"\n"):
+                            dl = nb + ln
+                            dlines.append(("%d\t" % len(dl)).encode("ascii") + dl)
+                    kn = nrun.pop(kp, None)
+                    if kn:
+                        run_live -= len(kn)
+                        for ln in kn.split(b"\n"):
+                            dl = nb + ln
+                            nls.append(("%d\t" % len(dl)).encode("ascii") + dl)
+        dlines.sort()
         nls.sort()
-        STORE.set_dir_nsig(d, hashlib.sha256(
-            "\n".join(nls).encode("utf-8")).hexdigest())
-        nlines[d] = nls
-        # RAM: строки детей поглощены подписями этого каталога и больше
-        # не нужны — удаляем сразу (отчёт пользователя: 5,5 ГБ на
-        # миллионы файлов)
-        for k in children[d]:
-            dlines.pop(k, None)
-            nlines.pop(k, None)
-        # C1: полнота поддерева — 0, если любой непосредственный потомок
-        # не прочитан полностью (дети уже обработаны: postorder)
-        ok = 1
-        for k in children[d]:
-            kr = STORE.q("SELECT read_ok FROM dirs WHERE path = ?", (k,))
-            if not kr or kr[0][0] != 1:
-                ok = 0
-                break
-        STORE.set_dir_read_ok(d, ok)
+        dblob = b"\n".join(dlines)
+        nblob = b"\n".join(nls)
+        # B: один UPDATE+commit на каталог (agg+dsig+nsig+read_ok)
+        STORE.set_dir_agg_sig(d, s, c, hashlib.sha256(dblob).hexdigest(),
+                              hashlib.sha256(nblob).hexdigest(), ok)
+        drun[d] = dblob
+        nrun[d] = nblob
+        dagg[d] = (s, c)
+        dok[d] = ok
+        run_live += len(dblob) + len(nblob)
+        if (i & 16383) == 0:
+            log("обход: агрегация %d/%d каталогов, прогоны в RAM %.1f МБ, "
+                "RSS %s" % (i, n_post, run_live / 1048576.0, rss_mb()))
     if not local:
         STORE.set_meta("indexed_sources", sorted(sources))
         STORE.set_meta("last_walk", now)
         # обход завершён целиком — индекс снова полон
         STORE.set_meta("walk_incomplete", 0)
+    log("обход: готов — %d каталогов, %d записей, непрочитано %d, RSS %s МБ"
+        % (len(postorder), st["files_seen"], len(inaccessible), rss_mb()))
     return inaccessible
 
 
@@ -1980,7 +2088,12 @@ def _worker(fn, task):
             STORE.set_meta("walk_incomplete", 1)
         task["state"] = "error"
         task["error"] = "%s: %s" % (type(e).__name__, e)
-        log("ошибка задачи %s:\n%s" % (task["id"], traceback.format_exc()))
+        # P3: полный контекст смерти — фаза, счётчики, RSS. Следующая
+        # ошибка сама объясняет себя, без скриншотов и гаданий по фазе
+        log("ошибка задачи %s (фаза=%s, просмотрено %d записей / %d каталогов, "
+            "RSS %s МБ):\n%s" % (task["id"], task.get("phase"),
+                                 task.get("files_seen", 0), task.get("dirs_seen", 0),
+                                 rss_mb(), traceback.format_exc()))
     finally:
         task["finished"] = time.time()
 
@@ -2118,6 +2231,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/state":
             return self._json(200, self._state())
+
+        if p == "/api/logs":
+            # P3: журнал для терминальной панели — строки с seq > since
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except (TypeError, ValueError):
+                since = 0
+            lines, seq = logs_since(since)
+            return self._json(200, {"lines": lines, "seq": seq})
 
         if p == "/api/browse":
             return self._browse(qs.get("path", [None])[0])
@@ -2346,6 +2468,13 @@ class Handler(BaseHTTPRequestHandler):
                 if cur is None or t["created"] > cur["created"]:
                     tasks[base] = {"id": tid, "state": t["state"], "kind": t["kind"],
                                    "created": t["created"]}
+                    # P3: живая фаза и счётчики — видны без опроса задачи
+                    if t["state"] == "running":
+                        tasks[base].update({
+                            "phase": t.get("phase", ""),
+                            "message": t.get("message", ""),
+                            "files_seen": t.get("files_seen", 0),
+                            "dirs_seen": t.get("dirs_seen", 0)})
         drafts = {}
         for tab in ("file", "dir"):
             rec = STORE.get_paused(tab)
@@ -2649,6 +2778,10 @@ def main():
     global STORE
     drop_privileges()
     db_path = os.environ.get("DB_PATH") or "/config/dedup.db"
+    # P3: журнал-файл рядом с БД (2×5 МБ); LOG_PATH может быть задан явно
+    global LOG_PATH
+    LOG_PATH = os.environ.get("LOG_PATH") or \
+        os.path.join(os.path.dirname(db_path) or ".", "dedup.log")
     STORE = Store(db_path)
     port = int(os.environ.get("PORT") or 9000)
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)

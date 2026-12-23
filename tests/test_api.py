@@ -2729,6 +2729,142 @@ class TestDedup(unittest.TestCase):
         self.assertIn("db_check", st)
         self.assertIsNone(st["db_check"])  # свежая БД, проверка не запускалась
 
+    def test_logs_endpoint(self):
+        # P3: журнал отдаёт строки с seq > since и текущий номер
+        server.log("тест-журнал-%d" % int(time.time()))
+        code, body = self.req("GET", "/api/logs?since=0")
+        self.assertEqual(code, 200)
+        self.assertTrue(any("тест-журнал" in ln for ln in body["lines"]))
+        seq = body["seq"]
+        code2, body2 = self.req("GET", "/api/logs?since=%d" % seq)
+        self.assertEqual(code2, 200)
+        self.assertNotIn("тест-журнал", " ".join(body2["lines"]))
+
+
+def ref_dir_sig(root):
+    """B: независимая reference-реализация ОРИГИНАЛЬНОГО алгоритма подписей:
+    списки Python-строк, префикс «имя/» на полную строку ребёнка, сортировка
+    строк, join "\\n", sha256. Возвращает {path: (size, count, dsig, nsig,
+    read_ok, dlines, nlines)} — строки детей нужны только для проверки.
+    Путь допустим только для полного чтения дерева (без excluded/symlink)."""
+    out = {}
+
+    def rec(d):
+        entries = []
+        kids = []
+        own_s = own_c = 0
+        for ent in os.scandir(d):
+            if ent.is_symlink():
+                continue
+            if ent.is_dir(follow_symlinks=False):
+                kids.append(ent.path)
+                rec(ent.path)
+                try:
+                    cmt = int(os.stat(ent.path).st_mtime)
+                except OSError:
+                    cmt = 0
+                entries.append([ent.name, "d", 0, cmt])
+            elif ent.is_file(follow_symlinks=False):
+                info = ent.stat(follow_symlinks=False)
+                own_s += info.st_size
+                own_c += 1
+                entries.append([ent.name, "f", info.st_size, int(info.st_mtime)])
+        entries.sort(key=lambda e: (e[0], e[1]))
+        kmap = {os.path.basename(k): k for k in kids}
+        dlines = []
+        nls = []
+        s, c = own_s, own_c
+        for name, kind, size, m in entries:
+            pl = "%s\t%s\t%d" % (name, kind, m)
+            dlines.append("%d\t%s" % (len(pl.encode("utf-8")), pl))
+            npl = "%s\t%s\t%d" % (name, kind, size)
+            nls.append("%d\t%s" % (len(npl.encode("utf-8")), npl))
+            if kind == "d":
+                kp = kmap.get(name)
+                if kp in out:
+                    s += out[kp][0]
+                    c += out[kp][1]
+                    for ln in out[kp][5]:
+                        dl = name + "/" + ln
+                        dlines.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
+                    for ln in out[kp][6]:
+                        dl = name + "/" + ln
+                        nls.append("%d\t%s" % (len(dl.encode("utf-8")), dl))
+        dlines.sort()
+        nls.sort()
+        dsig = hashlib.sha256("\n".join(dlines).encode("utf-8")).hexdigest()
+        nsig = hashlib.sha256("\n".join(nls).encode("utf-8")).hexdigest()
+        out[d] = (s, c, dsig, nsig, 1, dlines, nls)
+
+    rec(root)
+    return out
+
+
+class TestBoundedSignatures(unittest.TestCase):
+    """B: побайтовая эквивалентность подписей, отмена в агрегации, журнал."""
+
+    @classmethod
+    def setUpClass(cls):
+        build_fixtures()
+
+    @classmethod
+    def tearDownClass(cls):
+        _rmtree_fix(FIX)
+
+    def setUp(self):
+        db = os.path.join(FIX, "db_%s.db" % self._testMethodName)
+        if os.path.exists(db):
+            os.remove(db)
+        server.STORE = server.Store(db)
+        self.db = db
+
+    def test_signatures_match_reference(self):
+        # B: dsig/nsig/size/count/read_ok побайтово равны старому алгоритму
+        # на дереве с юникодом, \t в именах, пустым каталогом, вложенностью
+        # и широкими соседями (путь поглощения прогонов через pop)
+        root = os.path.join(FIX, "golden_sig")
+        mk(os.path.join(root, "a", "x", "inner.txt"), b"D" * 10, T - 5)
+        mk(os.path.join(root, "a", "b.txt"), b"B" * 20)
+        os.makedirs(os.path.join(root, "a", "empty"), exist_ok=True)
+        mk(os.path.join(root, "a\ttab.txt"), b"t", T + 3)
+        os.makedirs(os.path.join(root, "папка", "вложенный"), exist_ok=True)
+        mk(os.path.join(root, "папка", "файл.txt"), "у".encode("utf-8"), T - 1)
+        for i in range(40):
+            mk(os.path.join(root, "wide", "f%02d.bin" % i), bytes([i]) * (i + 1))
+        lw = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+        server.walk_index([root], [], lw, threading.Event())
+        ref = ref_dir_sig(root)
+        for path, vals in ref.items():
+            row = server.STORE.q(
+                "SELECT size, count, dsig, nsig, read_ok FROM dirs "
+                "WHERE path = ?", (path,))
+            self.assertEqual(len(row), 1, path)
+            self.assertEqual(
+                (row[0][0], row[0][1], row[0][2], row[0][3], row[0][4]),
+                vals[:5], path)
+
+    def test_cancel_during_signature_aggregation(self):
+        # B: отмена проверяется в агрегации — обход прерывается, а не
+        # доводит миллионы каталогов до конца
+        root = os.path.join(FIX, "cancel_agg")
+        for i in range(3):
+            mk(os.path.join(root, "d%d" % i, "f.txt"), b"x" * (i + 1))
+        cancel = threading.Event()
+        real = server.STORE.set_dir_agg_sig
+
+        def wrapped(*a, **kw):
+            real(*a, **kw)
+            cancel.set()  # отмена сразу после первого каталога
+
+        server.STORE.set_dir_agg_sig = wrapped
+        try:
+            with self.assertRaises(server.Cancelled):
+                server.walk_index([root], [],
+                                  {"files_seen": 0, "dirs_seen": 0, "message": ""},
+                                  cancel)
+        finally:
+            server.STORE.set_dir_agg_sig = real
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

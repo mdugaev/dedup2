@@ -889,12 +889,59 @@ function renderResults(kind) {
 }
 
 // ---------------------------------------------------------------------------
+// Журнал: терминальная панель (P3) — опрос /api/logs?since=N
+// ---------------------------------------------------------------------------
+
+const logState = { seq: 0, timer: null, atBottom: true, maxLines: 2000 };
+
+function appendLogLines(lines) {
+  const term = $("term");
+  if (!lines || !lines.length) return;
+  const stick = logState.atBottom;  // автоскролл только если пользователь внизу
+  for (const ln of lines) {
+    const div = document.createElement("div");
+    div.className = "tline" + (/ошибка|Error|Traceback/.test(ln) ? " t-err" : "");
+    div.textContent = ln;
+    term.appendChild(div);
+  }
+  while (term.childElementCount > logState.maxLines) term.firstChild.remove();
+  if (stick) term.scrollTop = term.scrollHeight;
+}
+
+async function pollLogs() {
+  try {
+    const data = await api("/api/logs?since=" + logState.seq);
+    logState.seq = data.seq;
+    appendLogLines(data.lines);
+  } catch (e) { /* журнал не критичен — повторим на следующем тике */ }
+}
+
+function initLog() {
+  const term = $("term");
+  term.addEventListener("scroll", () => {
+    logState.atBottom =
+      term.scrollHeight - term.scrollTop - term.clientHeight < 24;
+  });
+  $("btn-log-toggle").onclick = () => {
+    term.hidden = !term.hidden;
+    $("btn-log-toggle").textContent = term.hidden ? "Показать" : "Свернуть";
+    if (!term.hidden) {
+      logState.atBottom = true;
+      term.scrollTop = term.scrollHeight;
+    }
+  };
+  pollLogs();
+  logState.timer = setInterval(pollLogs, 700);
+}
+
+// ---------------------------------------------------------------------------
 // Старт
 // ---------------------------------------------------------------------------
 
 function init() {
   initTabs();
   initPicker();
+  initLog();
   $("file-scan").onclick = () => {
     const job = state.jobs.file;
     if (job.paused &&
