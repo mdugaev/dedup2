@@ -76,6 +76,7 @@ async function loadState() {
   renderList("sources", st.sources);
   renderList("excludes", st.excludes);
   $("db-warn").hidden = !!st.db_persistent;
+  renderDbCheck(st.db_check);
   applySettings(st.settings);
   state.index = st.index || state.index;
   renderFresh();
@@ -87,6 +88,23 @@ async function loadState() {
   }
   lockUI();
   updateButtons();
+}
+
+// Целостность базы после нечистого завершения (был убит процесс/пропало
+// питание): pending — проверка идёт в фоне, corrupt — плашка восстановления,
+// ok/нет данных — молчим (успешная проверка не требует реакции)
+function renderDbCheck(info) {
+  const box = $("db-check-warn");
+  if (!info || info.status === "ok") { box.hidden = true; return; }
+  box.hidden = false;
+  if (info.status === "pending") {
+    box.className = "hint";
+    box.textContent = "Идёт фоновая проверка целостности базы после неполного завершения…";
+  } else {
+    box.className = "warnbox";
+    box.textContent = "Индекс повреждён" + (info.detail ? ": " + info.detail : "") +
+      ". Нажмите «Удалить индекс», затем «Обновить индекс» — индекс пересоберётся обходом.";
+  }
 }
 
 function applySettings(settings) {

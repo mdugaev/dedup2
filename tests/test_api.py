@@ -2629,5 +2629,106 @@ class TestDedup(unittest.TestCase):
             shutil.rmtree(h)
 
 
+    # ---- Целостность базы: защита старта, проверка после аварии ----
+
+    def test_schema_failure_falls_back_to_memory(self):
+        # Битая схема (миграция не проходит): ошибка не роняет приложение —
+        # деградация в память; иначе на NAS контейнер ушёл бы в crash-loop
+        db = os.path.join(FIX, "db_schema_fail.db")
+
+        def boom(self):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        orig = server.Store._ensure_schema
+        server.Store._ensure_schema = boom
+        try:
+            s = server.Store(db)
+        finally:
+            server.Store._ensure_schema = orig
+        self.assertFalse(s.persistent)
+        s.add("sources", "/x")
+        self.assertEqual(s.list("sources"), ["/x"])
+
+    def test_garbage_db_falls_back_to_memory(self):
+        # Файл БД — мусор: connect ленив, ошибка вылезает на первом запросе;
+        # Store обязан выжить и работать в памяти
+        db = os.path.join(FIX, "db_garbage.db")
+        with open(db, "wb") as f:
+            f.write(b"not a sqlite database at all" * 64)
+        s = server.Store(db)
+        self.assertFalse(s.persistent)
+        s.add("sources", "/x")
+        self.assertEqual(s.list("sources"), ["/x"])
+
+    def test_close_removes_wal_clean_restart_skips_check(self):
+        # Аккуратное закрытие: checkpoint + удаление -wal; на чистом
+        # рестарте проверять нечего (триггер честный, не на каждом старте)
+        db = os.path.join(FIX, "db_clean_restart.db")
+        s = server.Store(db)
+        s.add("sources", "/x")
+        self.assertTrue(os.path.getsize(db + "-wal") > 0)
+        s.close()
+        self.assertFalse(os.path.exists(db + "-wal"))
+        s2 = server.Store(db)
+        s2.startup_db_check()  # синхронно: нет WAL → нет проверки
+        self.assertIsNone(s2.db_check)
+
+    def test_startup_db_check_runs_after_dirty_shutdown(self):
+        # Процесс убит: -wal ненулевой → проверка запускается и даёт ok
+        db = os.path.join(FIX, "db_dirty_ok.db")
+        s = server.Store(db)
+        s.add("sources", "/x")
+        self.assertTrue(os.path.getsize(db + "-wal") > 0)
+        s2 = server.Store(db)  # «перезапуск» без закрытия первой БД
+        s2.startup_db_check()
+        self.assertIsNotNone(s2.db_check)
+        self.assertEqual(s2.db_check["status"], "ok")
+
+    def test_startup_db_check_detects_corruption(self):
+        # Повреждение страницы таблицы, не читаемой при инициализации
+        # (sources): init выживает, quick_check находит битую страницу
+        db = os.path.join(FIX, "db_corrupt_check.db")
+        s = server.Store(db)
+        s.add("sources", "/x")
+        s.close()  # чисто: WAL удалён — триггер будет создан заново записью
+        s2 = server.Store(db)
+        s2.add("excludes", "/y")  # запись → ненулевой -wal остался
+        self.assertTrue(os.path.getsize(db + "-wal") > 0)
+        raw = sqlite3.connect(db)
+        try:
+            page_size = raw.execute("PRAGMA page_size").fetchone()[0]
+            root = raw.execute(
+                "SELECT rootpage FROM sqlite_master "
+                "WHERE name = 'sources'").fetchone()[0]
+        finally:
+            raw.close()
+        self.assertGreater(root, 1)  # страницу 1 (заголовок+схема) не трогаем
+        with open(db, "r+b") as f:
+            f.seek(root * page_size)
+            f.write(b"\xff" * 64)
+        s2.startup_db_check()
+        self.assertIsNotNone(s2.db_check)
+        self.assertEqual(s2.db_check["status"], "corrupt")
+        self.assertTrue(s2.db_check.get("detail"))
+
+    def test_index_delete_recovers_from_corrupt_db(self):
+        # «Удалить индекс» на повреждённой БД обязан завершиться успехом —
+        # это путь восстановления из плашки «индекс повреждён»
+        def boom():
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        server.STORE.clear_index = boom
+        code, body = self.req("POST", "/api/index/delete")
+        self.assertEqual(code, 200, body)
+        self.assertFalse(server.STORE.persistent)
+        self.assertIsNone(server.STORE.db_check)
+
+    def test_state_includes_db_check(self):
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertIn("db_check", st)
+        self.assertIsNone(st["db_check"])  # свежая БД, проверка не запускалась
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import signal
 import sqlite3
 import stat
 import threading
@@ -106,6 +107,7 @@ class Store:
         self._conn = None
         self._path = None
         self._stats = None  # кэш счётчиков; None — ещё не считали
+        self._db_check = None  # проверка целостности после аварии (startup_db_check)
         try:
             d = os.path.dirname(path)
             if d:
@@ -148,26 +150,15 @@ class Store:
                     "CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT)")
         except (OSError, sqlite3.Error) as e:
             log("ВНИМАНИЕ: база %s недоступна (%s) — настройки не будут сохраняться" % (path, e))
-            self.persistent = False
-            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
-            with self._conn:
-                self._conn.execute("CREATE TABLE sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
-                self._conn.execute("CREATE TABLE excludes (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
-                self._conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
-                self._conn.execute("CREATE TABLE paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
-                                   "params TEXT, payload TEXT, created REAL)")
-                self._conn.execute("CREATE TABLE files (path TEXT PRIMARY KEY, name TEXT, "
-                                   "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL, "
-                                   "ctime_ns INTEGER, ino INTEGER, dev INTEGER, parent_path TEXT)")
-                self._conn.execute("CREATE INDEX ix_files_name ON files (name, size)")
-                self._conn.execute("CREATE INDEX ix_files_parent ON files (parent_path)")
-                self._conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
-                                   "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                                   "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER, parent_path TEXT)")
-                self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
-                self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
-                self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
-        self._ensure_schema()
+            self._fallback_memory()
+        # Защита от повреждённой схемы: если миграцию применить нельзя
+        # (битые страницы, чужой файл), деградируем в память, а не падаем —
+        # иначе на NAS контейнер ушёл бы в crash-loop и интерфейс не открылся
+        try:
+            self._ensure_schema()
+        except (OSError, sqlite3.Error) as e:
+            log("ВНИМАНИЕ: схема базы %s повреждена (%s) — работаем в памяти" % (path, e))
+            self._fallback_memory()
         if self.persistent:
             # счётчики индекса из index_meta — /api/state не должен делать
             # COUNT(*) по гигабайтной таблице под записью обхода
@@ -180,6 +171,40 @@ class Store:
                     self._stats = {"files": int(row[0]), "dirs": int(row2[0])}
             except (sqlite3.Error, ValueError):
                 self._stats = None
+
+    def _fallback_memory(self):
+        """Деградация в in-memory: старое соединение (если было) закрыть,
+        создать полную схему в памяти. persistent=False — UI покажет плашку
+        «настройки не сохраняются»; индекс пересоберётся обходом в рамках
+        сессии. Вызывается при недоступной БД и при неприменимой схеме —
+        приложение обязано остаться живым (без crash-loop на NAS)."""
+        try:
+            if self._conn is not None:
+                self._conn.close()
+        except sqlite3.Error:
+            pass
+        self.persistent = False
+        self._path = None
+        self._stats = None
+        self._db_check = None
+        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        with self._conn:
+            self._conn.execute("CREATE TABLE sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
+            self._conn.execute("CREATE TABLE excludes (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
+            self._conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+            self._conn.execute("CREATE TABLE paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
+                               "params TEXT, payload TEXT, created REAL)")
+            self._conn.execute("CREATE TABLE files (path TEXT PRIMARY KEY, name TEXT, "
+                               "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL, "
+                               "ctime_ns INTEGER, ino INTEGER, dev INTEGER, parent_path TEXT)")
+            self._conn.execute("CREATE INDEX ix_files_name ON files (name, size)")
+            self._conn.execute("CREATE INDEX ix_files_parent ON files (parent_path)")
+            self._conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
+                               "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
+                               "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER, parent_path TEXT)")
+            self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
+            self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
+            self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
 
     def _ensure_schema(self):
         """Идемпотентная миграция: БД, созданной старой версией, могут не
@@ -252,7 +277,10 @@ class Store:
                 self._conn.execute("PRAGMA user_version = 2")
                 self._conn.commit()
         except sqlite3.Error as e:
+            # не глотаем: __init__ по этой ошибке деградирует в память —
+            # БД с битой схемой роняла бы каждый запрос
             log("ВНИМАНИЕ: не удалось применить схему (H6/C1/nsig): %s" % e)
+            raise
 
     def list(self, table):
         with self._lock:
@@ -687,6 +715,63 @@ class Store:
                 "INSERT OR REPLACE INTO index_meta (key, value) "
                 "VALUES ('stat_dirs', '0')")
             self._conn.commit()
+
+    # ---- целостность и аккуратное завершение ----
+
+    def close(self):
+        """Аккуратное закрытие: SQLite при закрытии последнего соединения
+        делает checkpoint и удаляет -wal. Без этого любой docker stop
+        оставлял бы ненулевой WAL и проверка целостности на старте срабатывала
+        бы на каждом рестарте. При OOM/SIGKILL хендлер не выполняется — WAL
+        остаётся, проверка запустится (безопасная сторона)."""
+        acquired = self._lock.acquire(timeout=10)
+        try:
+            self._conn.close()
+        except sqlite3.Error as e:
+            log("ВНИМАНИЕ: не удалось закрыть базу аккуратно: %s" % e)
+        finally:
+            if acquired:
+                self._lock.release()
+
+    def startup_db_check(self):
+        """Проверка целостности после нечистого завершения: если рядом с БД
+        остался ненулевой -wal (процесс убит, питание пропало), фоновым
+        потоком гоняем PRAGMA quick_check. Полный integrity_check на гигабайтах
+        идёт минутами — тот же класс боли, что и висевший COUNT; quick_check
+        проверяет структуру страниц без полного обхода содержимого. Результат
+        в _db_check:
+        None (проверка не нужна) / {"status": "pending"} / ok / corrupt —
+        читает /api/state, UI показывает плашку. Соединение отдельное от
+        рабочего (WAL: чтение не блокирует запись и наоборот)."""
+        if not self.persistent or not self._path:
+            return
+        wal = self._path + "-wal"
+        try:
+            if not os.path.exists(wal) or os.path.getsize(wal) == 0:
+                return  # чистое завершение — проверять нечего
+        except OSError:
+            return
+        self._db_check = {"status": "pending"}
+        try:
+            conn = sqlite3.connect(self._path, timeout=60)
+            try:
+                rows = conn.execute("PRAGMA quick_check").fetchall()
+            finally:
+                conn.close()
+            bad = [str(r[0]) for r in rows if r and str(r[0]).lower() != "ok"]
+            if bad:
+                self._db_check = {"status": "corrupt", "detail": "; ".join(bad[:5])}
+            else:
+                self._db_check = {"status": "ok"}
+        except (OSError, sqlite3.Error) as e:
+            self._db_check = {"status": "corrupt", "detail": str(e)[:300]}
+        log("Проверка целостности после нечистого завершения: %s"
+            % self._db_check["status"])
+
+    @property
+    def db_check(self):
+        """Копия результата проверки для /api/state (None — не требуется)."""
+        return dict(self._db_check) if self._db_check else None
 
 
 STORE = None  # инициализируется в main()
@@ -2116,8 +2201,17 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/index/delete" and method == "POST":
             if _any_running():
                 return self._err(409, "индекс занят: выполняется поиск")
-            STORE.clear_index()
-            STORE.zero_stats()  # индекс пуст — счётчики тоже
+            try:
+                STORE.clear_index()
+            except sqlite3.Error as e:
+                # Повреждённая база: «Удалить индекс» обязан завершиться
+                # успехом — это путь восстановления из плашки «индекс
+                # повреждён». Индекс производный (пересобирается обходом),
+                # поэтому деградируем в память; файл на диске не трогаем.
+                log("ВНИМАНИЕ: индекс не очищен (%s) — деградация в память" % e)
+                STORE._fallback_memory()
+            STORE.zero_stats()
+            STORE._db_check = None  # прежний результат проверки неактуален
             # M1: старые результаты и задачи недействительны вместе с
             # индексом — иначе экспорт и loadState показывают устаревшее
             with _TASKS_LOCK:
@@ -2290,6 +2384,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"sources": STORE.list("sources"),
                 "excludes": STORE.list("excludes"),
                 "db_persistent": STORE.persistent,
+                "db_check": STORE.db_check,
                 "version": VERSION,
                 "settings": settings,
                 "tasks": tasks, "drafts": drafts,
@@ -2562,7 +2657,23 @@ def main():
     log("слушаем 0.0.0.0:%d; БД: %s (%s); uid=%s gid=%s"
         % (actual, db_path, "постоянная" if STORE.persistent else "в памяти",
            os.getuid(), os.getgid()))
+
+    def _shutdown(signum, frame):
+        # аккуратное завершение: checkpoint + удаление WAL, иначе каждый
+        # docker stop оставлял бы ненулевой -wal и проверка целостности
+        # срабатывала бы на каждом рестарте; os._exit — поток с обходом
+        # может держать лок, а нам нужно завершиться до SIGKILL от docker
+        try:
+            STORE.close()
+        except Exception:
+            pass
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     try:
+        if STORE.persistent:
+            threading.Thread(target=STORE.startup_db_check, daemon=True).start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
