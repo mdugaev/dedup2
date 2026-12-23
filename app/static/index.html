@@ -59,6 +59,7 @@
     <nav class="tabs">
       <button class="tab active" data-tab="file">Дубликаты файлов</button>
       <button class="tab" data-tab="dir">Дубликаты каталогов</button>
+      <button class="tab" data-tab="settings">Настройки</button>
     </nav>
 
     <!-- Вкладка: файлы -->
@@ -104,6 +105,21 @@
           <button class="btn small" id="dir-slot">Остановить</button></div>
       </div>
       <div class="results" id="dir-results"></div>
+    </section>
+
+    <!-- Вкладка: настройки -->
+    <section class="card tabpanel" id="tab-settings" hidden>
+      <h2>Настройки</h2>
+      <div class="hint" id="ver-line"></div>
+      <div class="controls">
+        <button class="btn primary" id="btn-update">Загрузить новую версию</button>
+      </div>
+      <div class="hint" id="update-status"></div>
+      <div class="hint">Кнопка скачивает новый код с GitHub, проверяет его,
+        делает бэкап прежнего кода (<code>/config/app/prev</code>) и перезапускает
+        приложение на месте. Если перезапуск не случится — перезапустите
+        контейнер в DSM; прежний код лежит в <code>/config/app/prev</code>,
+        вернуть его можно копированием файлов через File Station.</div>
     </section>
   </div>
 

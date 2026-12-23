@@ -2740,6 +2740,90 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(code2, 200)
         self.assertNotIn("тест-журнал", " ".join(body2["lines"]))
 
+    # ---- v2: обновление кода из UI ----
+
+    def test_update_refused_while_task_running(self):
+        # своп кода под пишущим обходом недопустим — 409
+        server.TASKS["fake-running"] = {
+            "id": "fake-running", "kind": "file_scan", "state": "running",
+            "created": time.time()}
+        try:
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 409, body)
+        finally:
+            server.TASKS.pop("fake-running", None)
+
+    def test_update_swaps_backs_up_and_restarts(self):
+        root = server.update_root()
+        shutil.rmtree(root, ignore_errors=True)
+        cur = os.path.join(root, "current")
+        os.makedirs(cur)
+        with open(os.path.join(cur, "server.py"), "w") as f:
+            f.write("OLD = 1\n")
+        real_fetch, real_execv = server.fetch_url, server.os.execv
+        real_delay = server.RESTART_DELAY
+        server.RESTART_DELAY = 0.05
+        calls = []
+        server.os.execv = lambda exe, args: calls.append(args)
+
+        def fake_fetch(url, timeout=30):
+            if url.endswith("FILES"):
+                return b"server.py\n"
+            return b"STUB = 1\n"
+
+        server.fetch_url = fake_fetch
+        try:
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 200, body)
+            self.assertTrue(body["restarting"])
+            # новый код на месте, прежний — бэкап в prev (только кода)
+            with open(os.path.join(cur, "server.py")) as f:
+                self.assertEqual(f.read(), "STUB = 1\n")
+            self.assertTrue(os.path.isdir(os.path.join(root, "prev")))
+            time.sleep(0.4)  # даём таймеру перезапуска сработать
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0],
+                             [sys.executable, os.path.join(cur, "server.py")])
+        finally:
+            server.fetch_url = real_fetch
+            server.os.execv = real_execv
+            server.RESTART_DELAY = real_delay
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_update_broken_code_not_swapped(self):
+        # сломанный код не становится current: compile-проверка до подмены
+        root = server.update_root()
+        shutil.rmtree(root, ignore_errors=True)
+        real_fetch = server.fetch_url
+        server.fetch_url = lambda url, timeout=30: (
+            b"server.py\n" if url.endswith("FILES") else b"def broken(:\n")
+        try:
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 500, body)
+            self.assertIn("compile", body["error"])
+            self.assertFalse(os.path.isdir(os.path.join(root, "current")))
+            self.assertEqual(os.listdir(root), [])  # staging убран
+        finally:
+            server.fetch_url = real_fetch
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_walk_heartbeat(self):
+        # хартбит: при HB_INTERVAL=0 пишется на каждой итерации — журнал
+        # всегда имеет свежий контекст рядом с возможной точкой смерти
+        root = os.path.join(FIX, "hb_tree")
+        for i in range(5):
+            mk(os.path.join(root, "d%d" % i, "f.txt"), b"x")
+        real = server.HB_INTERVAL
+        server.HB_INTERVAL = 0
+        try:
+            server.walk_index([root], [],
+                              {"files_seen": 0, "dirs_seen": 0, "message": ""},
+                              threading.Event())
+            lines, _seq = server.logs_since(0)
+            self.assertTrue(any("хартбит" in ln for ln in lines))
+        finally:
+            server.HB_INTERVAL = real
+
 
 def ref_dir_sig(root):
     """B: независимая reference-реализация ОРИГИНАЛЬНОГО алгоритма подписей:

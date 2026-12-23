@@ -28,18 +28,22 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import time
 import traceback
+import urllib.request
 from collections import deque
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
@@ -107,6 +111,95 @@ def rss_mb():
         return "%.0f" % (r / 1048576.0 if sys.platform == "darwin" else r / 1024.0)
     except Exception:
         return "—"
+
+
+# --- обновление из UI (v2): код живёт в томе, образ замирает ---
+# Контейнер запускает launcher.py: если есть <config>/app/current/server.py —
+# исполняет его, иначе встроенную копию. Поэтому образ пересобирается один
+# раз (launcher), все обновления — кнопкой в «Настройках»: скачать в
+# staging → проверить (compile+import) → бэкап кода в prev → swap → execv.
+GH_RAW = "https://raw.githubusercontent.com/mdugaev/dedup2/main/app/"
+DEFAULT_FILES = ("server.py", "static/app.js", "static/index.html",
+                 "static/style.css")
+HB_INTERVAL = 60        # хартбит журнала: строка не реже раза в минуту
+RESTART_DELAY = 1.0     # пауза перед execv — дать ответу дойти до клиента
+
+
+def fetch_url(url, timeout=30):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read()
+
+
+def update_root():
+    base = os.path.dirname(getattr(STORE, "_path", None) or "") or "/config"
+    return os.path.join(base, "app")
+
+
+def _check_code(d):
+    """Проверка скачанного кода ДО подмены: py_compile + импорт модуля в
+    дочернем процессе. Сломанный код не станет current."""
+    py = os.path.join(d, "server.py")
+    r = subprocess.run([sys.executable, "-m", "py_compile", py],
+                       capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("compile: %s" % r.stderr.decode("utf-8", "replace")[-400:])
+    r = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; sys.path.insert(0, %r); import server" % d],
+        capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("import: %s" % r.stderr.decode("utf-8", "replace")[-400:])
+
+
+def do_update():
+    """Скачать новую версию в staging, проверить, заменить current
+    (бэкап кода в prev), вернуть путь к новому server.py. Бэкап — только
+    кода: индекс производный, худший случай лечится пересборкой обходом."""
+    root = update_root()
+    os.makedirs(root, exist_ok=True)
+    staging = os.path.join(root, "staging-" + time.strftime("%Y%m%d-%H%M%S"))
+    cur = os.path.join(root, "current")
+    prev = os.path.join(root, "prev")
+    os.makedirs(staging)
+    try:
+        try:
+            manifest = fetch_url(GH_RAW + "FILES").decode("utf-8")
+            files = [x.strip() for x in manifest.splitlines() if x.strip()]
+        except Exception:
+            files = list(DEFAULT_FILES)
+            log("update: манифест не получен, список файлов по умолчанию")
+        for rel in files:
+            dst = os.path.join(staging, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(fetch_url(GH_RAW + rel))
+            log("update: скачан %s" % rel)
+        _check_code(staging)
+        log("update: код проверен (compile+import)")
+        if os.path.isdir(cur):
+            if os.path.isdir(prev):
+                shutil.rmtree(prev)
+            os.replace(cur, prev)
+            log("update: бэкап прежнего кода в prev")
+        os.replace(staging, cur)
+        log("update: новый код — current")
+        return os.path.join(cur, "server.py")
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def restart_into(path):
+    """Перезапуск на месте: checkpoint WAL и execv нового server.py.
+    Для контейнера процесс не умирал — DSM-кнопка Restart не нужна."""
+    def _go():
+        try:
+            STORE.close()
+        except Exception:
+            pass
+        log("update: execv %s" % path)
+        os.execv(sys.executable, [sys.executable, path])
+    threading.Timer(RESTART_DELAY, _go).start()
 
 
 class Cancelled(Exception):
@@ -954,6 +1047,7 @@ def walk_index(sources, excludes, st, cancel, local=False):
     dagg = {}     # path -> (size, count): агрегат поддерева (для предка)
     dok = {}      # path -> 0/1: полнота чтения поддерева (для предка)
     log("обход: старт%s, источников=%d" % (" (local)" if local else "", len(sources)))
+    last_hb = time.time()
     while stack:
         if cancel.is_set():
             raise Cancelled()
@@ -969,6 +1063,12 @@ def walk_index(sources, excludes, st, cancel, local=False):
         st["message"] = d
         if (st["dirs_seen"] & 65535) == 0:
             log("обход: раскрытие %d каталогов, %d записей, RSS %s МБ"
+                % (st["dirs_seen"], st["files_seen"], rss_mb()))
+        # Хартбит: тишина дольше HB_INTERVAL — сама по себе сигнал зависания;
+        # рядом с точкой смерти в журнале всегда есть свежий контекст
+        if time.time() - last_hb >= HB_INTERVAL:
+            last_hb = time.time()
+            log("хартбит: раскрытие — %d каталогов, %d записей, RSS %s МБ"
                 % (st["dirs_seen"], st["files_seen"], rss_mb()))
         kids = []
         own_files = []
@@ -1106,6 +1206,10 @@ def walk_index(sources, excludes, st, cancel, local=False):
         if (i & 16383) == 0:
             log("обход: агрегация %d/%d каталогов, прогоны в RAM %.1f МБ, "
                 "RSS %s" % (i, n_post, run_live / 1048576.0, rss_mb()))
+        if time.time() - last_hb >= HB_INTERVAL:
+            last_hb = time.time()
+            log("хартбит: агрегация %d/%d каталогов, прогоны в RAM %.1f МБ, "
+                "RSS %s МБ" % (i, n_post, run_live / 1048576.0, rss_mb()))
     if not local:
         STORE.set_meta("indexed_sources", sorted(sources))
         STORE.set_meta("last_walk", now)
@@ -2241,6 +2345,21 @@ class Handler(BaseHTTPRequestHandler):
             lines, seq = logs_since(since)
             return self._json(200, {"lines": lines, "seq": seq})
 
+        if p == "/api/update" and method == "POST":
+            # v2: обновление кода из UI. Пока идёт задача — отказ: своп
+            # кода под пишущим обходом недопустим
+            with _TASKS_LOCK:
+                busy = any(t["state"] == "running" for t in TASKS.values())
+            if busy:
+                return self._err(409, "идёт задача — дождитесь завершения")
+            try:
+                path = do_update()
+            except Exception as e:
+                return self._err(500, "обновление: %s: %s"
+                                 % (type(e).__name__, e))
+            restart_into(path)
+            return self._json(200, {"ok": True, "restarting": True})
+
         if p == "/api/browse":
             return self._browse(qs.get("path", [None])[0])
 
@@ -2515,6 +2634,8 @@ class Handler(BaseHTTPRequestHandler):
                 "db_persistent": STORE.persistent,
                 "db_check": STORE.db_check,
                 "version": VERSION,
+                "code_path": os.path.join(APP_DIR, "server.py"),
+                "code_mtime": int(os.path.getmtime(os.path.join(APP_DIR, "server.py"))),
                 "settings": settings,
                 "tasks": tasks, "drafts": drafts,
                 "index": {"files": stats["files"], "dirs": stats["dirs"],

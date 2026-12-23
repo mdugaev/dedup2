@@ -43,6 +43,7 @@ async function api(path, method, body) {
 const state = {
   tab: "file",
   index: { files: 0, dirs: 0, last_walk: null },
+  code_mtime: 0,
   jobs: {
     file: { taskId: null, scanResult: null, timer: null,
             active: false, paused: false, stopping: false, phase: "",
@@ -79,6 +80,9 @@ async function loadState() {
   renderDbCheck(st.db_check);
   applySettings(st.settings);
   state.index = st.index || state.index;
+  state.code_mtime = st.code_mtime || 0;
+  $("ver-line").textContent = "Запущена версия " + st.version + " от " +
+    fmtDate(st.code_mtime) + " (" + (st.code_path || "") + ")";
   renderFresh();
   for (const kind of ["file", "dir"]) {
     renderDraft(kind, st.tasks[kind] ? null : st.drafts[kind]);
@@ -381,8 +385,10 @@ function initTabs() {
     btn.onclick = () => {
       state.tab = btn.dataset.tab;
       document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
-      $("tab-file").hidden = state.tab !== "file";
-      $("tab-dir").hidden = state.tab !== "dir";
+      // панели переключаются по id: новая вкладка не требует правок здесь
+      document.querySelectorAll(".tabpanel").forEach((p) => {
+        p.hidden = p.id !== "tab-" + state.tab;
+      });
     };
   });
 }
@@ -935,6 +941,45 @@ function initLog() {
 }
 
 // ---------------------------------------------------------------------------
+// Настройки (v2): версия запущенного кода и обновление из UI
+// ---------------------------------------------------------------------------
+
+function initSettings() {
+  $("btn-update").onclick = async () => {
+    if (!confirm("Скачать новую версию, сделать бэкап прежнего кода " +
+                 "и перезапустить приложение?")) return;
+    const box = $("update-status");
+    const before = state.code_mtime || 0;
+    box.textContent = "скачиваю и проверяю код…";
+    try {
+      await api("/api/update", "POST");
+      box.textContent = "перезапускаюсь…";
+      if (await waitNewCode(before)) {
+        window.location.reload();
+        return;
+      }
+      box.textContent = "приложение не перезапустилось — перезапустите " +
+        "контейнер в DSM; прежний код в /config/app/prev";
+    } catch (e) {
+      box.textContent = "ошибка: " + e.message;
+    }
+  };
+}
+
+// Ждём, пока процесс перезапустится на новом коде (mtime server.py
+// изменился); во время перезапуска /api/state недоступен — это норма
+async function waitNewCode(oldMtime) {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const st = await api("/api/state");
+      if (st.code_mtime !== oldMtime) return true;
+    } catch (e) { /* процесс перезапускается */ }
+    await new Promise((r) => setTimeout(r, 700));
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // Старт
 // ---------------------------------------------------------------------------
 
@@ -942,6 +987,7 @@ function init() {
   initTabs();
   initPicker();
   initLog();
+  initSettings();
   $("file-scan").onclick = () => {
     const job = state.jobs.file;
     if (job.paused &&
