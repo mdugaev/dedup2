@@ -104,11 +104,14 @@ class Store:
         self._lock = threading.Lock()
         self.persistent = True
         self._conn = None
+        self._path = None
+        self._stats = None  # кэш счётчиков; None — ещё не считали
         try:
             d = os.path.dirname(path)
             if d:
                 os.makedirs(d, exist_ok=True)
             self._conn = sqlite3.connect(path, check_same_thread=False)
+            self._path = path
             # производительность: WAL + synchronous=NORMAL убирают fsync
             # на каждый коммит (обход 3000+ файлов с commit на вставку
             # занимал минуты на медленных дисках); при падении процесса
@@ -165,6 +168,18 @@ class Store:
                 self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
                 self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
         self._ensure_schema()
+        if self.persistent:
+            # счётчики индекса из index_meta — /api/state не должен делать
+            # COUNT(*) по гигабайтной таблице под записью обхода
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM index_meta WHERE key = 'stat_files'").fetchone()
+                row2 = self._conn.execute(
+                    "SELECT value FROM index_meta WHERE key = 'stat_dirs'").fetchone()
+                if row and row2:
+                    self._stats = {"files": int(row[0]), "dirs": int(row2[0])}
+            except (sqlite3.Error, ValueError):
+                self._stats = None
 
     def _ensure_schema(self):
         """Идемпотентная миграция: БД, созданной старой версией, могут не
@@ -625,10 +640,53 @@ class Store:
             return json.loads(r[0]) if r else None
 
     def index_stats(self):
+        """Счётчики индекса без полного COUNT(*) в запросах: кэш
+        обновляет refresh_stats (обход, сверка, удаления), при первом
+        вызове на старой БД — один COUNT. Отчёт пользователя: COUNT под
+        записью обхода на 9,5 ГБ подвисал на минуты и блокировал
+        и обход, и загрузку страницы (прогресс «пропадал» после
+        перезагрузки)."""
+        if self._stats is None:
+            self.refresh_stats()
+        return dict(self._stats)
+
+    def refresh_stats(self):
+        """Пересчитать счётчики после изменения индекса: COUNT отдельным
+        read-соединением (WAL: чтение не блокирует запись обхода), затем
+        счётчики в index_meta — быстрые для /api/state."""
+        if not self.persistent:
+            with self._lock:
+                nf = self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+                nd = self._conn.execute("SELECT COUNT(*) FROM dirs").fetchone()[0]
+            self._stats = {"files": nf, "dirs": nd}
+            return
+        conn = sqlite3.connect(self._path, timeout=60)
+        try:
+            nf = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            nd = conn.execute("SELECT COUNT(*) FROM dirs").fetchone()[0]
+        finally:
+            conn.close()
         with self._lock:
-            nf = self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-            nd = self._conn.execute("SELECT COUNT(*) FROM dirs").fetchone()[0]
-            return {"files": nf, "dirs": nd}
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) "
+                "VALUES ('stat_files', ?)", (str(nf),))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) "
+                "VALUES ('stat_dirs', ?)", (str(nd),))
+            self._conn.commit()
+        self._stats = {"files": nf, "dirs": nd}
+
+    def zero_stats(self):
+        """«Удалить индекс»: счётчики — ноль."""
+        self._stats = {"files": 0, "dirs": 0}
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) "
+                "VALUES ('stat_files', '0')")
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) "
+                "VALUES ('stat_dirs', '0')")
+            self._conn.commit()
 
 
 STORE = None  # инициализируется в main()
@@ -723,9 +781,10 @@ def walk_index(sources, excludes, st, cancel, local=False):
     postorder = []
     children = {}
     own = {}
-    dmeta = {}    # path -> meta непосредственных детей
     dread = {}    # path -> каталог успешно прочитан
-    dlines = {}   # path -> строки всех вложенных элементов (для dsig)
+    dlines = {}   # path -> строки всех вложенных элементов (для dsig);
+                  # запись удаляется, когда родитель поглотил её в свою
+                  # подпись — в памяти только фронт обхода, а не всё дерево
     nlines = {}   # path -> строки всех вложенных элементов (для nsig:
                   # имя+тип+размер, без дат — режим игнорирования имён)
     while stack:
@@ -778,7 +837,6 @@ def walk_index(sources, excludes, st, cancel, local=False):
         meta.sort(key=lambda e: (e[0], e[1]))
         children[d] = kids
         own[d] = (sum(f[2] for f in own_files), len(own_files))
-        dmeta[d] = meta
         dread[d] = read_ok
         try:
             dmtime = int(os.stat(d).st_mtime)
@@ -811,9 +869,12 @@ def walk_index(sources, excludes, st, cancel, local=False):
                 c += kd["count"] or 0
         STORE.set_dir_agg(d, s, c)
         kmap = {os.path.basename(k): k for k in children[d]}
+        # RAM: meta детей уже записана обходом (upsert_dir) — в postorder
+        # читаем её из индекса, не копя dict на весь обход
+        dm = STORE.get_dir(d)
         lines = []
         nls = []
-        for name, kind, size, m in dmeta[d]:
+        for name, kind, size, m in (dm["meta"] if dm else []):
             # ревью (аналог M12): префикс длины делает строку
             # неоднозначной только при равных кортежах — \t и \n в
             # именах не склеивают разные поддерева в одну подпись
@@ -839,6 +900,12 @@ def walk_index(sources, excludes, st, cancel, local=False):
         STORE.set_dir_nsig(d, hashlib.sha256(
             "\n".join(nls).encode("utf-8")).hexdigest())
         nlines[d] = nls
+        # RAM: строки детей поглощены подписями этого каталога и больше
+        # не нужны — удаляем сразу (отчёт пользователя: 5,5 ГБ на
+        # миллионы файлов)
+        for k in children[d]:
+            dlines.pop(k, None)
+            nlines.pop(k, None)
         # C1: полнота поддерева — 0, если любой непосредственный потомок
         # не прочитан полностью (дети уже обработаны: postorder)
         ok = 1
@@ -1403,6 +1470,7 @@ def scan_task(t):
         STORE.set_meta("walk_incomplete", 1)
         inaccessible = walk_index(sources, excludes, t, t["cancel"])
         STORE.set_meta("walked_excludes", sorted(excludes))  # ревью M5: dsig зависит от исключений
+        STORE.refresh_stats()  # состав индекса изменился — кэш счётчиков
         indexed = STORE.index_stats()
     else:
         inaccessible = []
@@ -1703,6 +1771,7 @@ def verify_index(tab, groups, mb, use_date=False):
             left = [p for p in paths if p not in confirm]
         out.append({"name": g.get("name"), "statuses": statuses,
                     "still_duplicate": still, "left": left})
+    STORE.refresh_stats()  # удаления и локальные обходы меняли состав индекса
     return {"tab": tab, "groups": out, "checked_at": now,
             "hash_mb": mb, "use_date": bool(use_date)}
 
@@ -2032,6 +2101,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not any(norm == s or norm.startswith(s.rstrip("/") + "/")
                                for s in remaining):
                         STORE.drop_path(norm)
+                        STORE.refresh_stats()
                 if table == "excludes" and removed:
                     STORE.clear_dir_hashes()  # M5
                 return self._json(200, {"ok": True, "removed": removed})
@@ -2047,6 +2117,7 @@ class Handler(BaseHTTPRequestHandler):
             if _any_running():
                 return self._err(409, "индекс занят: выполняется поиск")
             STORE.clear_index()
+            STORE.zero_stats()  # индекс пуст — счётчики тоже
             # M1: старые результаты и задачи недействительны вместе с
             # индексом — иначе экспорт и loadState показывают устаревшее
             with _TASKS_LOCK:

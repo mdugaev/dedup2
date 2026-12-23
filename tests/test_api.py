@@ -2564,5 +2564,70 @@ class TestDedup(unittest.TestCase):
             shutil.rmtree(h)
 
 
+    # ---- регрессии отчёта пользователя: кэш счётчиков, RAM обхода ----
+
+    def test_stats_cache_avoids_count_per_request(self):
+        # /api/state не должен делать COUNT(*) на каждый запрос: счётчики
+        # кэшируются, refresh_stats их обновляет. Отчёт: COUNT по 9,5 ГБ
+        # под записью обхода подвисал на минуты и блокировал и обход,
+        # и загрузку страницы (прогресс «пропадал» после перезагрузки)
+        import sqlite3
+        st = server.STORE
+        st.upsert_file("/c1", "c1", 10, 1, 1000, 2.0)
+        st.upsert_file("/c2", "c2", 10, 1, 1000, 2.0)
+        st.refresh_stats()
+        self.assertEqual(st.index_stats(), {"files": 2, "dirs": 0})
+        # строка, вставленная в обход Store, невидима до refresh —
+        # доказательство, что index_stats не делает COUNT
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT INTO files (path, name, size, mtime, mtime_ns, "
+                     "updated) VALUES ('/c3', 'c3', 10, 1, 1000, 2.0)")
+        conn.commit()
+        conn.close()
+        self.assertEqual(st.index_stats(), {"files": 2, "dirs": 0})
+        st.refresh_stats()
+        self.assertEqual(st.index_stats(), {"files": 3, "dirs": 0})
+        # после перезапуска счётчики восстанавливаются из index_meta
+        st2 = server.Store(self.db)
+        self.assertEqual(st2.index_stats(), {"files": 3, "dirs": 0})
+
+    def test_stats_refresh_points(self):
+        # счётчики согласованы с индексом в точках мутаций: обход (скан),
+        # удаление источника, «Удалить индекс» — /api/state не врёт
+        from urllib.parse import quote
+        h = os.path.join(FIX, "statsr")
+        try:
+            mk(os.path.join(h, "a", "x.bin"), b"X" * ONE_MB)
+            mk(os.path.join(h, "a", "y.bin"), b"Y" * ONE_MB)
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False, "walk": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            code, stt = self.req("GET", "/api/state")
+            self.assertEqual(stt["index"]["files"], 2)
+            # удаление источника стирает непокрытое поддерево → счётчик
+            # обновляется сразу
+            code, b = self.req("DELETE", "/api/sources?path="
+                               + quote(h, safe=""))
+            self.assertEqual(code, 200, b)
+            code, stt = self.req("GET", "/api/state")
+            self.assertEqual(stt["index"]["files"], 0)
+            # повторный обход — счётчик снова совпадает с реальностью
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False, "walk": True})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            code, stt = self.req("GET", "/api/state")
+            self.assertEqual(stt["index"]["files"], 2)
+            # «Удалить индекс» обнуляет счётчики
+            code, b = self.req("POST", "/api/index/delete")
+            self.assertEqual(code, 200, b)
+            code, stt = self.req("GET", "/api/state")
+            self.assertEqual(stt["index"]["files"], 0)
+            self.assertEqual(stt["index"]["dirs"], 0)
+        finally:
+            shutil.rmtree(h)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
