@@ -42,7 +42,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
@@ -259,6 +259,25 @@ def _parent_of(path):
     return p if p != path else None
 
 
+def scope_sql(sources, column="path"):
+    """SQL-условие «путь принадлежит одному из активных источников» через
+    диапазоны по индексу path (BINARY): строки старых/отключённых
+    источников не читаются запросом. Возвращает (clause, args)."""
+    if not sources:
+        return "1=0", []
+    parts = []
+    args = []
+    for s in sources:
+        root = str(s).rstrip("/")
+        if not root:
+            parts.append("(%s >= '/' AND %s < '0')" % (column, column))
+        else:
+            parts.append("(%s = ? OR (%s >= ? AND %s < ?))"
+                         % (column, column, column))
+            args.extend([root, root + "/", root + "0"])
+    return "(" + " OR ".join(parts) + ")", args
+
+
 class Store:
     def __init__(self, path):
         self._lock = threading.Lock()
@@ -332,9 +351,16 @@ class Store:
                     "SELECT value FROM index_meta WHERE key = 'stat_files'").fetchone()
                 row2 = self._conn.execute(
                     "SELECT value FROM index_meta WHERE key = 'stat_dirs'").fetchone()
-                if row and row2:
+                row3 = self._conn.execute(
+                    "SELECT value FROM index_meta WHERE key = 'stat_scope'").fetchone()
+                scope = sorted(self.list("sources"))
+                cached_scope = json.loads(row3[0]) if row3 and row3[0] else None
+                if row and row2 and isinstance(cached_scope, list) \
+                        and sorted(cached_scope) == scope:
                     self._stats = {"files": int(row[0]), "dirs": int(row2[0])}
-            except (sqlite3.Error, ValueError):
+                else:
+                    self._stats = None
+            except (sqlite3.Error, ValueError, TypeError):
                 self._stats = None
 
     def _fallback_memory(self):
@@ -460,6 +486,23 @@ class Store:
     def q(self, sql, args=()):
         with self._lock:
             return self._conn.execute(sql, args).fetchall()
+
+    def q_cancel(self, sql, args=(), cancel=None):
+        """Запрос с поддержкой отмены: SQLite progress-handler прерывает
+        длинный запрос, если задача отменена."""
+        if cancel is None:
+            return self.q(sql, args)
+        with self._lock:
+            self._conn.set_progress_handler(
+                lambda: 1 if cancel.is_set() else 0, 10000)
+            try:
+                return self._conn.execute(sql, args).fetchall()
+            except sqlite3.OperationalError:
+                if cancel.is_set():
+                    raise Cancelled()
+                raise
+            finally:
+                self._conn.set_progress_handler(None, 0)
 
     def add(self, table, path):
         with self._lock:
@@ -910,20 +953,47 @@ class Store:
             self.refresh_stats()
         return dict(self._stats)
 
-    def refresh_stats(self):
-        """Пересчитать счётчики после изменения индекса: COUNT отдельным
-        read-соединением (WAL: чтение не блокирует запись обхода), затем
-        счётчики в index_meta — быстрые для /api/state."""
+    def refresh_stats(self, sources=None, cancel=None):
+        """Пересчитать счётчики активных источников (или переданного
+        списка). Старые строки отключённых источников остаются в базе,
+        но в COUNT не попадают благодаря диапазонам по индексу path.
+        COUNT идёт отдельным read-соединением (WAL: чтение не блокирует
+        запись обхода), затем кэш в index_meta — быстрые для /api/state."""
+        srcs = self.list("sources") if sources is None else list(sources)
+        clause, sargs = scope_sql(srcs)
         if not self.persistent:
             with self._lock:
-                nf = self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-                nd = self._conn.execute("SELECT COUNT(*) FROM dirs").fetchone()[0]
+                if cancel is not None:
+                    self._conn.set_progress_handler(
+                        lambda: 1 if cancel.is_set() else 0, 10000)
+                try:
+                    nf = self._conn.execute(
+                        "SELECT COUNT(*) FROM files WHERE " + clause, sargs).fetchone()[0]
+                    nd = self._conn.execute(
+                        "SELECT COUNT(*) FROM dirs WHERE " + clause, sargs).fetchone()[0]
+                except sqlite3.OperationalError:
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    raise
+                finally:
+                    if cancel is not None:
+                        self._conn.set_progress_handler(None, 0)
             self._stats = {"files": nf, "dirs": nd}
             return
         conn = sqlite3.connect(self._path, timeout=60)
         try:
-            nf = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-            nd = conn.execute("SELECT COUNT(*) FROM dirs").fetchone()[0]
+            if cancel is not None:
+                conn.set_progress_handler(
+                    lambda: 1 if cancel.is_set() else 0, 10000)
+            try:
+                nf = conn.execute(
+                    "SELECT COUNT(*) FROM files WHERE " + clause, sargs).fetchone()[0]
+                nd = conn.execute(
+                    "SELECT COUNT(*) FROM dirs WHERE " + clause, sargs).fetchone()[0]
+            except sqlite3.OperationalError:
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                raise
         finally:
             conn.close()
         with self._lock:
@@ -933,11 +1003,15 @@ class Store:
             self._conn.execute(
                 "INSERT OR REPLACE INTO index_meta (key, value) "
                 "VALUES ('stat_dirs', ?)", (str(nd),))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) "
+                "VALUES ('stat_scope', ?)", (json.dumps(sorted(srcs)),))
             self._conn.commit()
         self._stats = {"files": nf, "dirs": nd}
 
     def zero_stats(self):
         """«Удалить индекс»: счётчики — ноль."""
+        srcs = sorted(self.list("sources"))
         self._stats = {"files": 0, "dirs": 0}
         with self._lock:
             self._conn.execute(
@@ -946,6 +1020,9 @@ class Store:
             self._conn.execute(
                 "INSERT OR REPLACE INTO index_meta (key, value) "
                 "VALUES ('stat_dirs', '0')")
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) "
+                "VALUES ('stat_scope', ?)", (json.dumps(srcs),))
             self._conn.commit()
 
     # ---- целостность и аккуратное завершение ----
@@ -1287,27 +1364,43 @@ def walk_index(sources, excludes, st, cancel, local=False):
     return inaccessible
 
 
-def query_file_groups(min_bytes, use_date, excludes=(), sources=None):
+def query_file_groups(min_bytes, use_date, excludes=(), sources=None, cancel=None):
     """Кандидаты на дубликаты из индекса: (gkey, [(path, size, mtime,
     hash, hash_mb, ino, dev)]). Исключения фильтруются и на уже
-    проиндексированных путях; sources — область поиска (H4): члены вне
-    активных источников не предлагаются. ino/dev — идентичность для M3
-    (жёсткие ссылки: одно физическое содержимое под разными именами)."""
+    проиндексированных путях; sources — область поиска (H4): запрос
+    ограничен активными источниками на уровне SQL (старые строки вне
+    источников не читаются). ino/dev — идентичность для M3 (жёсткие
+    ссылки: одно физическое содержимое под разными именами)."""
     excluded = make_excluder(excludes)
     covered = make_cover(sources) if sources is not None else None
-    if use_date:
-        rows = STORE.q(
-            "SELECT name, size, mtime, COUNT(*) c FROM files WHERE size > ? "
-            "GROUP BY name, size, mtime HAVING c >= 2 ORDER BY name, size", (min_bytes,))
+    if sources is not None:
+        scope, sargs = scope_sql(sources)
     else:
-        rows = STORE.q(
+        scope, sargs = "1=1", []
+
+    def q(sql, args=()):
+        if cancel is not None:
+            return STORE.q_cancel(sql, args, cancel)
+        return STORE.q(sql, args)
+
+    if use_date:
+        rows = q(
+            "SELECT name, size, mtime, COUNT(*) c FROM files WHERE size > ? "
+            "AND " + scope + " GROUP BY name, size, mtime HAVING c >= 2 "
+            "ORDER BY name, size", (min_bytes,) + tuple(sargs))
+    else:
+        rows = q(
             "SELECT name, size, MAX(mtime), COUNT(*) c FROM files WHERE size > ? "
-            "GROUP BY name, size HAVING c >= 2 ORDER BY name, size", (min_bytes,))
+            "AND " + scope + " GROUP BY name, size HAVING c >= 2 "
+            "ORDER BY name, size", (min_bytes,) + tuple(sargs))
     cands = []
     for name, size, mtime, _c in rows:
-        members = STORE.q(
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        members = q(
             "SELECT path, size, mtime, hash, hash_mb, ino, dev FROM files "
-            "WHERE name = ? AND size = ? ORDER BY path", (name, size))
+            "WHERE name = ? AND size = ? AND " + scope + " ORDER BY path",
+            (name, size) + tuple(sargs))
         members = [m for m in members if not excluded(m[0])]
         if covered is not None:
             members = [m for m in members if covered(m[0])]
@@ -1329,7 +1422,7 @@ def _nested_under(path, prefixes):
 
 
 def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
-                     ignore_names=False, sources=None):
+                     ignore_names=False, sources=None, cancel=None):
     """Кандидаты из индекса каталогов.
     use_date — группировка по датовой подписи dsig: mtime ВСЕХ вложенных
     элементов, а не только верхнего каталога (C1); строки со старым
@@ -1348,18 +1441,31 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     предлагаются."""
     excluded = make_excluder(excludes)
     covered = make_cover(sources) if sources is not None else None
+    if sources is not None:
+        scope, sargs = scope_sql(sources)
+    else:
+        scope, sargs = "1=1", []
+
+    def q(sql, args=()):
+        if cancel is not None:
+            return STORE.q_cancel(sql, args, cancel)
+        return STORE.q(sql, args)
+
     cands = []
     if ignore_names:
         sig = "dsig" if use_date else "nsig"
-        rows = STORE.q(
+        rows = q(
             "SELECT size, MAX(mtime), %s, COUNT(*) c FROM dirs "
-            "WHERE size > ? AND %s IS NOT NULL "
-            "GROUP BY size, %s HAVING c >= 2 ORDER BY size" % (sig, sig, sig),
-            (min_bytes,))
+            "WHERE size > ? AND %s IS NOT NULL AND %s "
+            "GROUP BY size, %s HAVING c >= 2 ORDER BY size" % (sig, sig, scope, sig),
+            (min_bytes,) + tuple(sargs))
         for size, _mtime, s, _c in rows:
-            members = STORE.q(
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            members = q(
                 "SELECT path, size, count, mtime FROM dirs "
-                "WHERE size = ? AND %s = ? ORDER BY path" % sig, (size, s))
+                "WHERE size = ? AND %s = ? AND %s ORDER BY path" % (sig, scope),
+                (size, s) + tuple(sargs))
             members = [m for m in members if not excluded(m[0])]
             if covered is not None:
                 members = [m for m in members if covered(m[0])]
@@ -1370,26 +1476,29 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
                               members))
     else:
         if use_date:
-            rows = STORE.q(
+            rows = q(
                 "SELECT name, size, dsig, COUNT(*) c FROM dirs "
-                "WHERE size > ? AND dsig IS NOT NULL "
+                "WHERE size > ? AND dsig IS NOT NULL AND " + scope + " "
                 "GROUP BY name, size, dsig HAVING c >= 2 ORDER BY name, size",
-                (min_bytes,))
+                (min_bytes,) + tuple(sargs))
         else:
-            rows = STORE.q(
+            rows = q(
                 "SELECT name, size, MAX(mtime), COUNT(*) c FROM dirs "
-                "WHERE size > ? GROUP BY name, size HAVING c >= 2 "
-                "ORDER BY name, size", (min_bytes,))
+                "WHERE size > ? AND " + scope + " GROUP BY name, size "
+                "HAVING c >= 2 ORDER BY name, size", (min_bytes,) + tuple(sargs))
         for name, size, sig, _c in rows:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
             if use_date:
-                members = STORE.q(
+                members = q(
                     "SELECT path, size, count, mtime FROM dirs "
-                    "WHERE name = ? AND size = ? AND dsig = ? ORDER BY path",
-                    (name, size, sig))
+                    "WHERE name = ? AND size = ? AND dsig = ? AND " + scope +
+                    " ORDER BY path", (name, size, sig) + tuple(sargs))
             else:
-                members = STORE.q(
+                members = q(
                     "SELECT path, size, count, mtime FROM dirs "
-                    "WHERE name = ? AND size = ? ORDER BY path", (name, size))
+                    "WHERE name = ? AND size = ? AND " + scope +
+                    " ORDER BY path", (name, size) + tuple(sargs))
             members = [m for m in members if not excluded(m[0])]
             if covered is not None:
                 members = [m for m in members if covered(m[0])]
@@ -1762,7 +1871,7 @@ def _member_incomplete(path, sources):
     return True
 
 
-def _mark_incomplete(kind, res, hash_mode):
+def _mark_incomplete(kind, res, hash_mode, cancel=None):
     """C1: группа с членом из неполно прочитанного поддерева не считается
     подтверждённым дубликатом. В хэш-режиме такие группы переносятся в
     incomplete_groups (не учитываются в итогах); в быстром режиме —
@@ -1770,7 +1879,9 @@ def _mark_incomplete(kind, res, hash_mode):
     sources = set(STORE.list("sources"))
     keep = []
     inc = []
-    for g in res.get("groups", []):
+    for gi, g in enumerate(res.get("groups", [])):
+        if cancel is not None and (gi & 1023) == 0 and cancel.is_set():
+            raise Cancelled()
         if kind == "file":
             paths = [f["path"] for f in (g.get("all_files") or g["files"])]
         else:
@@ -1813,6 +1924,40 @@ def _dir_post_containment(hashed):
     return out
 
 
+def _walk_meta():
+    """Накопленные сведения об обойдённых источниках. Удаление источника
+    из активного списка их не стирает — повторное подключение переиспользует
+    индекс. Возвращает (set(путей), {путь: отсортированные исключения})."""
+    raw = STORE.get_meta("indexed_sources")
+    known = [s for s in raw if isinstance(s, str)] if isinstance(raw, list) else []
+    per_raw = STORE.get_meta("source_walked_excludes")
+    old_ex = STORE.get_meta("walked_excludes")
+    old_ex = sorted(old_ex) if isinstance(old_ex, list) else []
+    if isinstance(per_raw, dict):
+        per = {}
+        for k, v in per_raw.items():
+            if isinstance(k, str):
+                per[k] = sorted(v) if isinstance(v, list) else []
+    else:
+        per = {s: list(old_ex) for s in known}
+    return set(known), per
+
+
+def _walk_sources_for_scan(sources, excludes, explicit=False):
+    """Какие активные источники нужно обойти. Уже проиндексированные
+    (в т.ч. ранее отключённые и снова подключённые) не переобходятся;
+    новый источник или изменившиеся исключения — только их."""
+    known, per = _walk_meta()
+    stats = STORE.index_stats()
+    last_walk = STORE.get_meta("last_walk")
+    ex_sig = sorted(excludes)
+    if explicit or bool(STORE.get_meta("walk_incomplete")) or not last_walk \
+            or (stats["files"] == 0 and stats["dirs"] == 0) or not known:
+        return list(sources)
+    return [s for s in sources
+            if s not in known or per.get(s) != ex_sig]
+
+
 def scan_task(t):
     """Задача вкладки: обход индекса (если нужно) → запрос групп → хэш (если нужно)."""
     kind = t["kind"].split("_", 1)[1]
@@ -1827,22 +1972,48 @@ def scan_task(t):
     excludes = STORE.list("excludes")
     indexed = STORE.index_stats()
     if params.get("walk"):
+        ws = params.get("walk_sources") or sources
         t["phase"] = "walk"
         # H3: признак незавершённого обхода коммитится ДО его начала —
         # при гибели процесса посреди обхода индекс будет считаться
-        # неполным при следующем запуске (снимается walk_index по успехе)
+        # неполным при следующем запуске (снимается после успеха)
         STORE.set_meta("walk_incomplete", 1)
-        inaccessible = walk_index(sources, excludes, t, t["cancel"])
-        STORE.set_meta("walked_excludes", sorted(excludes))  # ревью M5: dsig зависит от исключений
-        STORE.refresh_stats()  # состав индекса изменился — кэш счётчиков
+        # local=True: обход не перезаписывает глобальные метаданные сам —
+        # ниже объединяем накопленный список обойдённых источников.
+        inaccessible = walk_index(ws, excludes, t, t["cancel"], local=True)
+        if t["cancel"].is_set():
+            raise Cancelled()
+        known, per = _walk_meta()
+        for s in ws:
+            known.add(s)
+            per[s] = sorted(excludes)
+        now = time.time()
+        STORE.set_meta("indexed_sources", sorted(known))
+        STORE.set_meta("source_walked_excludes", per)
+        STORE.set_meta("walked_excludes", sorted(excludes))
+        STORE.set_meta("last_walk", now)
+        STORE.set_meta("walk_incomplete", 0)
+        t["phase"] = "query"
+        t["message"] = "подсчёт активного индекса…"
+        if t["cancel"].is_set():
+            raise Cancelled()
+        STORE.refresh_stats(sources=sources, cancel=t["cancel"])
         indexed = STORE.index_stats()
     else:
         inaccessible = []
+    if t["cancel"].is_set():
+        raise Cancelled()
+    t["phase"] = "query"
+    t["message"] = "группировка дубликатов…"
     if kind == "file":
-        cands = query_file_groups(min_bytes, use_date, excludes, sources=sources)
+        cands = query_file_groups(min_bytes, use_date, excludes,
+                                  sources=sources, cancel=t["cancel"])
     else:
         cands = query_dir_groups(min_bytes, use_date, excludes, hash_mode=use_hash,
-                                 ignore_names=ignore_names, sources=sources)
+                                 ignore_names=ignore_names, sources=sources,
+                                 cancel=t["cancel"])
+    if t["cancel"].is_set():
+        raise Cancelled()
     if use_hash:
         hashed, errors = hash_groups(kind, cands, hash_mb, t, t["cancel"],
                                      resume=t.get("resume"),
@@ -1853,7 +2024,9 @@ def scan_task(t):
                            errors=errors)
     else:
         res = build_result(kind, cands, None, hash_mb, inaccessible, indexed)
-    _mark_incomplete(kind, res, use_hash)
+    if t["cancel"].is_set():
+        raise Cancelled()
+    _mark_incomplete(kind, res, use_hash, cancel=t["cancel"])
     return res
 
 
@@ -1994,6 +2167,12 @@ def verify_index(tab, groups, mb, use_date=False):
         confirm = {}  # path → подтверждённый хэш при mb
         for p in g.get("paths", []):
             entry = {"path": p}
+            if not covered(p):
+                # индекс хранит строки и отключённых источников, но сверка
+                # работает только в активной области и не трогает их
+                entry["status"] = "out_of_scope"
+                statuses.append(entry)
+                continue
             if tab == "file":
                 row = STORE.get_file(p)
                 try:
@@ -2077,11 +2256,6 @@ def verify_index(tab, groups, mb, use_date=False):
                     # M5: поддерево существует, но не читается — запись не
                     # удаляем и не трогаем (полный обход починит позже)
                     entry["status"] = "inaccessible"
-                    statuses.append(entry)
-                    continue
-                if d is None and not covered(p):
-                    # H4: каталог вне области — не вносим в индекс
-                    entry["status"] = "out_of_scope"
                     statuses.append(entry)
                     continue
                 idx_sig = _subtree_sig_index(p)
@@ -2625,6 +2799,12 @@ class Handler(BaseHTTPRequestHandler):
                     STORE.clear_dir_hashes()
                     return self._json(200, {"ok": True, "path": norm})
                 STORE.add(table, norm)
+                if table == "sources":
+                    # активная область изменилась — обновить счётчики
+                    try:
+                        STORE.refresh_stats()
+                    except sqlite3.Error:
+                        STORE._stats = None
                 return self._json(200, {"ok": True, "path": norm})
             if method == "DELETE":
                 if _any_running():
@@ -2638,16 +2818,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(400, str(e))
                 removed = STORE.remove(table, norm)
                 if table == "sources" and removed:
-                    # H4: поддерево удаляем только если оно не покрыто
-                    # оставшимися источниками (подпапка живого источника
-                    # сохраняет индекс); несовпадение indexed_sources не
-                    # «гасим» — следующий поиск принудительно обйдёт
-                    # область заново
-                    remaining = STORE.list("sources")
-                    if not any(norm == s or norm.startswith(s.rstrip("/") + "/")
-                               for s in remaining):
-                        STORE.drop_path(norm)
+                    # Строки индекса сохраняются для повторного подключения
+                    # источника (без переобхода). Активная область изменилась —
+                    # пересчитываем только активные счётчики.
+                    try:
                         STORE.refresh_stats()
+                    except sqlite3.Error:
+                        STORE._stats = None
                 if table == "excludes" and removed:
                     STORE.clear_dir_hashes()  # M5
                 return self._json(200, {"ok": True, "removed": removed})
@@ -2736,8 +2913,18 @@ class Handler(BaseHTTPRequestHandler):
             payload = rec["payload"] if isinstance(rec["payload"], dict) else {}
             ck = payload.get("ckpt")
             t["resume"] = ck if isinstance(ck, dict) else None
-            # H6: область изменилась — продолжение с принудительным обходом
-            t["params"] = dict(rec["params"], walk=not _draft_scope_ok(payload))
+            # H6: область изменилась — продолжение с обходом только тех
+            # активных источников, которые ещё не обойдены/устарели
+            params = dict(rec["params"])
+            if not _draft_scope_ok(payload):
+                ws = _walk_sources_for_scan(STORE.list("sources"),
+                                            STORE.list("excludes"))
+                params["walk"] = bool(ws)
+                params["walk_sources"] = ws
+            else:
+                params["walk"] = False
+                params["walk_sources"] = []
+            t["params"] = params
             t["cancel"].clear()  # L5: отменённая задача не продолжается отменённой
             t["pause"].clear()
             t["state"] = "running"
@@ -2775,10 +2962,19 @@ class Handler(BaseHTTPRequestHandler):
                 t = _create_task_locked(kind)
             ck = payload.get("ckpt")
             ck = ck if isinstance(ck, dict) else None  # ревью: ckpt не-словарь → заново
-            # H6: область черновика устарела — продолжаем с обходом;
-            # чекпоинт хэшей переиспользуется только при совпадении
-            # состояния с индексом (_clean_ckpt_done)
-            t["params"] = dict(params, walk=not _draft_scope_ok(payload))
+            # H6: область черновика устарела — продолжаем с обходом только
+            # недостающих/устаревших активных источников; чекпоинт хэшей
+            # переиспользуется при совпадении состояния с индексом
+            rparams = dict(params)
+            if not _draft_scope_ok(payload):
+                ws = _walk_sources_for_scan(STORE.list("sources"),
+                                            STORE.list("excludes"))
+                rparams["walk"] = bool(ws)
+                rparams["walk_sources"] = ws
+            else:
+                rparams["walk"] = False
+                rparams["walk_sources"] = []
+            t["params"] = rparams
             t["resume"] = ck
             t["fn"] = scan_task
             # ревью (гонка): удаляем ДО запуска — иначе задача, успевшая
@@ -3192,19 +3388,15 @@ class Handler(BaseHTTPRequestHandler):
         params = {"min_size_mb": min_mb, "use_date": use_date,
                   "use_hash": use_hash, "hash_mb": hash_mb,
                   "ignore_names": ignore_names}
-        # «Обновить индекс» принудительно проходит обход; иначе обход только
-        # при пустом индексе, когда список источников изменился (иначе
-        # новый источник остался бы без индексации), список исключений
-        # изменился (иначе dsig/агрегаты устарели — ревью M5) или предыдущий
-        # обход был прерван (индекс помечен неполным — достраиваем)
-        stats = STORE.index_stats()
-        indexed_sources = STORE.get_meta("indexed_sources") or []
-        walked_excludes = STORE.get_meta("walked_excludes") or []
-        params["walk"] = (bool(body.get("walk"))
-                          or (stats["files"] == 0 and stats["dirs"] == 0)
-                          or sorted(sources) != indexed_sources
-                          or sorted(excludes) != walked_excludes
-                          or bool(STORE.get_meta("walk_incomplete")))
+        # «Обновить индекс» принудительно обходит активные источники; иначе
+        # обходятся только новые источники и источники с изменившимися
+        # исключениями. Отключённые источники остаются в индексе — их
+        # повторное подключение не требует обхода. Прерванный обход
+        # достраивается по активным источникам.
+        walk_sources = _walk_sources_for_scan(
+            sources, excludes, explicit=bool(body.get("walk")))
+        params["walk"] = bool(walk_sources)
+        params["walk_sources"] = walk_sources
         with _LAST_LOCK:
             # M6: служебное обновление индекса не затирает последний
             # результат — он остаётся и помечается устаревшим на клиенте

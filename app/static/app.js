@@ -152,8 +152,9 @@ function renderFresh() {
     }
     box.hidden = false;
     box.className = "hint";
-    box.textContent = `Индекс: ${ix.files} файлов, ${ix.dirs} каталогов; обход от ${fmtDate(ix.last_walk)}. ` +
-      "Новые файлы не учтены — «Обновить индекс» (хэши не пересчитывает).";
+    box.textContent = `Индекс по активным источникам: ${ix.files} файлов, ${ix.dirs} каталогов; обход от ${fmtDate(ix.last_walk)}. ` +
+      "Новые файлы не учтены — «Обновить индекс» (хэши не пересчитывает). " +
+      "Строки отключённых источников сохраняются в базе для повторного подключения.";
   }
 }
 
@@ -445,7 +446,9 @@ function progressText(t) {
     return `хэширование: ${done} из ${t.total} (${pct}%)` +
            (t.message ? " · " + t.message : "");
   }
-  const phase = t.phase === "hash" ? "хэширование" : "обход";
+  const phase = t.phase === "hash" ? "хэширование" :
+                t.phase === "query" ? "поиск" : "обход";
+  if (t.phase === "query") return t.message || "поиск по индексу…";
   return `${phase}: просмотрено ${t.files_seen} записей, каталогов ${t.dirs_seen}` +
          (t.message ? " · " + t.message : "");
 }

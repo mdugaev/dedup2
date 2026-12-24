@@ -2001,13 +2001,16 @@ class TestDedup(unittest.TestCase):
             self.assertEqual(task["state"], "done", task.get("error"))
             self.assertEqual(task["result"]["group_count"], 1,
                              task["result"]["groups"])
-            # удаляем родителя: покрытием не приходится → поддерево удалится
+            # удаляем родителя: индекс НЕ удаляется — источник можно
+            # подключить повторно и переиспользовать готовые строки
             code, b = self.req("DELETE", "/api/sources?path="
                                + quote(par, safe=""))
             self.assertEqual(code, 200, b)
             self.assertTrue(b["removed"])
-            self.assertIsNone(server.STORE.get_file(fx))
-            self.assertIsNone(server.STORE.get_file(fy))
+            self.assertIsNotNone(server.STORE.get_file(fx))
+            self.assertIsNotNone(server.STORE.get_file(fy))
+            code, stt = self.req("GET", "/api/state")
+            self.assertEqual(stt["index"]["files"], 0)  # активных источников нет
         finally:
             shutil.rmtree(h)
 
@@ -2031,7 +2034,7 @@ class TestDedup(unittest.TestCase):
             code, b = self.req("DELETE", "/api/sources?path="
                                + quote(bdir, safe=""))
             self.assertEqual(code, 200, b)
-            self.assertIsNone(server.STORE.get_file(fb))  # поддерево удалено
+            self.assertIsNotNone(server.STORE.get_file(fb))  # индекс сохранён
             code, rep = self.req("POST", "/api/index/verify",
                                  {"tab": "file",
                                   "groups": [{"name": "f.bin",
@@ -2040,7 +2043,7 @@ class TestDedup(unittest.TestCase):
             self.assertEqual(code, 200, rep)
             st = {s["path"]: s for s in rep["groups"][0]["statuses"]}
             self.assertEqual(st[fb]["status"], "out_of_scope")
-            self.assertIsNone(server.STORE.get_file(fb))  # не воскрешён
+            self.assertIsNotNone(server.STORE.get_file(fb))   # не тронут
             self.assertIsNotNone(server.STORE.get_file(fa))
         finally:
             shutil.rmtree(h)
@@ -2541,6 +2544,202 @@ class TestDedup(unittest.TestCase):
             shutil.rmtree(h)
 
 
+    # ---- регрессии отчёта пользователя: старый индекс и активные источники ----
+
+    def test_source_remove_preserves_index_and_readd_reuses(self):
+        from urllib.parse import quote
+        h = os.path.join(FIX, "keepidx")
+        try:
+            fa = os.path.join(h, "a", "f.bin")
+            fb = os.path.join(h, "b", "f.bin")
+            mk(fa, b"K" * ONE_MB)
+            mk(fb, b"K" * ONE_MB)
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["result"]["group_count"], 1)
+            walk_before = server.STORE.get_meta("last_walk")
+            # удаляем источник: строки индекса в БД остаются, активные
+            # счётчики становятся нулевыми, список источников сразу пуст
+            code, b = self.req("DELETE", "/api/sources?path="
+                               + quote(h, safe=""))
+            self.assertEqual(code, 200, b)
+            self.assertTrue(b["removed"])
+            self.assertIsNotNone(server.STORE.get_file(fa))
+            self.assertIsNotNone(server.STORE.get_file(fb))
+            code, stt = self.req("GET", "/api/state")
+            self.assertNotIn(h, stt["sources"])
+            self.assertEqual(stt["index"]["files"], 0)
+            self.assertEqual(stt["index"]["dirs"], 0)
+            # повторно подключаем: индекс переиспользуется, обхода нет
+            calls = []
+            orig = server.walk_index
+
+            def spy(*a, **kw):
+                calls.append(list(a[0]) if a else kw.get("sources"))
+                return orig(*a, **kw)
+
+            server.walk_index = spy
+            try:
+                self.add_source(h)
+                code, stt = self.req("GET", "/api/state")
+                self.assertEqual(stt["index"]["files"], 2)
+                task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                            "use_date": False})
+                self.assertEqual(task["result"]["group_count"], 1)
+                self.assertEqual(task["result"]["files_total"], 2)
+                self.assertEqual(calls, [], "обход при повторном подключении: %s" % calls)
+                self.assertEqual(server.STORE.get_meta("last_walk"), walk_before)
+            finally:
+                server.walk_index = orig
+            # только явное «Удалить индекс» очищает сохранённые строки
+            code, b = self.req("POST", "/api/index/delete")
+            self.assertEqual(code, 200, b)
+            self.assertIsNone(server.STORE.get_file(fa))
+            self.assertIsNone(server.STORE.get_file(fb))
+        finally:
+            shutil.rmtree(h)
+
+    def test_adding_source_walks_only_new_source(self):
+        h1 = os.path.join(FIX, "addwalk1")
+        h2 = os.path.join(FIX, "addwalk2")
+        try:
+            mk(os.path.join(h1, "a", "f.bin"), b"W" * ONE_MB)
+            mk(os.path.join(h2, "b", "f.bin"), b"W" * ONE_MB)
+            self.add_source(h1)
+            calls = []
+            orig = server.walk_index
+
+            def spy(*a, **kw):
+                calls.append(list(a[0]) if a else kw.get("sources"))
+                return orig(*a, **kw)
+
+            server.walk_index = spy
+            try:
+                self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                     "use_date": False})
+                self.assertEqual(calls, [[h1]])
+                calls.clear()
+                self.add_source(h2)
+                task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                            "use_date": False})
+                self.assertEqual(task["result"]["group_count"], 1)
+                self.assertEqual(task["result"]["files_total"], 2)
+                self.assertEqual(calls, [[h2]],
+                                 "должен обходиться только новый источник: %s" % calls)
+            finally:
+                server.walk_index = orig
+        finally:
+            shutil.rmtree(h1)
+            shutil.rmtree(h2)
+
+    def test_old_index_rows_outside_active_sources_ignored(self):
+        from urllib.parse import quote
+        old = os.path.join(FIX, "oldscope")
+        new = os.path.join(FIX, "newscope")
+        try:
+            mk(os.path.join(old, "a", "old.bin"), b"O" * ONE_MB)
+            mk(os.path.join(old, "b", "old.bin"), b"O" * ONE_MB)
+            mk(os.path.join(new, "c", "new.bin"), b"N" * ONE_MB)
+            mk(os.path.join(new, "d", "new.bin"), b"N" * ONE_MB)
+            self.add_source(old)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(self.by_name(task["result"]["groups"], "old.bin")["count"], 2)
+            code, _b = self.req("DELETE", "/api/sources?path=" + quote(old, safe=""))
+            self.assertEqual(code, 200)
+            self.add_source(new)
+            calls = []
+            orig = server.walk_index
+
+            def spy(*a, **kw):
+                calls.append(list(a[0]) if a else kw.get("sources"))
+                return orig(*a, **kw)
+
+            server.walk_index = spy
+            try:
+                task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                            "use_date": False})
+            finally:
+                server.walk_index = orig
+            self.assertEqual(calls, [[new]])
+            groups = task["result"]["groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0]["name"], "new.bin")
+            self.assertEqual(groups[0]["count"], 2)
+            # старые строки целы, но в активные счётчики не входят
+            self.assertIsNotNone(server.STORE.get_file(
+                os.path.join(old, "a", "old.bin")))
+            code, stt = self.req("GET", "/api/state")
+            self.assertEqual(stt["index"]["files"], 2)
+        finally:
+            shutil.rmtree(old)
+            shutil.rmtree(new)
+
+    def test_cancel_after_walk_finishes_task(self):
+        h = os.path.join(FIX, "cancelpost")
+        try:
+            mk(os.path.join(h, "a", "f.bin"), b"C" * ONE_MB)
+            mk(os.path.join(h, "b", "f.bin"), b"C" * ONE_MB)
+            self.add_source(h)
+            orig = server.query_file_groups
+
+            def slow_query(*a, **kw):
+                cancel = kw.get("cancel")
+                if cancel is not None:
+                    cancel.wait(5)
+                    return []
+                return orig(*a, **kw)
+
+            server.query_file_groups = slow_query
+            try:
+                code, t = self.req("POST", "/api/scan",
+                                   {"kind": "file", "min_size_mb": 0,
+                                    "use_date": False})
+                self.assertEqual(code, 200, t)
+                tid = t["id"]
+                end = time.time() + 10
+                while time.time() < end:
+                    _, task = self.req("GET", "/api/task/" + tid)
+                    if task.get("phase") == "query":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(task.get("phase"), "query", task)
+                self.assertEqual(task["state"], "running")
+                code, _ = self.req("POST", "/api/task/%s/cancel" % tid)
+                self.assertEqual(code, 200)
+                task = self.wait_task(tid, timeout=10)
+            finally:
+                server.query_file_groups = orig
+            self.assertEqual(task["state"], "cancelled", task)
+            # обход был завершён до отмены — индекс не помечен неполным
+            self.assertEqual(server.STORE.get_meta("walk_incomplete"), 0)
+        finally:
+            shutil.rmtree(h)
+
+    def test_q_cancel_interrupts_long_sql(self):
+        ev = threading.Event()
+        caught = []
+
+        def run():
+            try:
+                server.STORE.q_cancel(
+                    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL "
+                    "SELECT x+1 FROM cnt WHERE x < 100000000) "
+                    "SELECT SUM(x) FROM cnt", cancel=ev)
+            except server.Cancelled:
+                caught.append("cancelled")
+            except Exception as e:
+                caught.append("err:%s" % e)
+
+        th = threading.Thread(target=run)
+        th.start()
+        time.sleep(0.05)
+        ev.set()
+        th.join(5)
+        self.assertFalse(th.is_alive(), "q_cancel не прервал длинный SQL")
+        self.assertEqual(caught, ["cancelled"])
+
     # ---- регрессии отчёта пользователя: кэш счётчиков, RAM обхода ----
 
     def test_stats_cache_avoids_count_per_request(self):
@@ -2550,6 +2749,7 @@ class TestDedup(unittest.TestCase):
         # и загрузку страницы (прогресс «пропадал» после перезагрузки)
         import sqlite3
         st = server.STORE
+        st.add("sources", "/")  # активная область — все абсолютные пути /c*
         st.upsert_file("/c1", "c1", 10, 1, 1000, 2.0)
         st.upsert_file("/c2", "c2", 10, 1, 1000, 2.0)
         st.refresh_stats()
@@ -2582,8 +2782,8 @@ class TestDedup(unittest.TestCase):
             self.assertEqual(task["state"], "done", task.get("error"))
             code, stt = self.req("GET", "/api/state")
             self.assertEqual(stt["index"]["files"], 2)
-            # удаление источника стирает непокрытое поддерево → счётчик
-            # обновляется сразу
+            # удаление источника исключает его из активной области: строки
+            # индекса сохраняются, активный счётчик становится 0
             code, b = self.req("DELETE", "/api/sources?path="
                                + quote(h, safe=""))
             self.assertEqual(code, 200, b)
