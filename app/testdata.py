@@ -9,6 +9,7 @@
 
 import json
 import os
+import secrets
 import shutil
 import time
 
@@ -104,14 +105,23 @@ def _mk_files(root):
     for sub in ("a", "b"):
         _write_file(os.path.join(root, "08-changed-file", sub, "chg.bin"),
                     1160 * 1024, 20)
-    # 09: специальные имена (дубликаты с одинаковыми именами в разных папках)
+    # 09: специальные имена, в том числе русские (дубликаты с одинаковыми
+    # именами в разных папках). Имя файла с UTF-8 должно укладываться в
+    # 255 байт (ограничение Linux/ext4/btrfs): 110 кириллических букв +
+    # расширение = 224 байта.
     special = [
         ("имя, с запятой.txt", 21),
         ("=формула.txt", 22),
         ('имя с "кавычками" и пробелами.txt', 23),
-        ("Д" * 150 + ".txt", 24),
+        ("Д" * 110 + ".txt", 24),
+        ("Отчёт за 2026 год.txt", 50),
+        ("фото — весна.jpg", 51),
+        ("данные (копия).csv", 52),
     ]
     for name, seed in special:
+        raw = name.encode("utf-8")
+        if len(raw) > 255:
+            raise TestDataError("имя файла длиннее 255 байт: %r" % name)
         for sub in ("a", "b"):
             _write_file(os.path.join(root, "09-special", sub, name),
                         1060 * 1024, seed)
@@ -198,10 +208,19 @@ def _mk_dirs(root):
         f.write(b"\xef\xbb\xbf" + (
             "!DEDUP.txt — что перемещено из этой папки\r\n"
             "Обновлено: 01.01.2026 10:00\r\n").encode("utf-8"))
+    # 10: русские имена каталогов и вложенных файлов (обычная пара дубликатов)
+    for sub in ("a", "b"):
+        d = os.path.join(root, "10-russian-names", sub, "Отпуск 2026")
+        _write_file(os.path.join(d, "Фото 1.jpg"), 1160 * 1024, 44)
+        _write_file(os.path.join(d, "Заметка к поездке.txt"),
+                    70 * 1024, 45)
+        _fix_dir_mtimes(d)
 
 
 def generate(base_dir, overwrite=False):
-    """Создать тестовый набор в base_dir. Возвращает словарь путей."""
+    """Создать тестовый набор в base_dir. Возвращает словарь путей.
+    Генерация идёт во временные папки и подменяет итоговые только после
+    успеха — при ошибке (например, ENAMETOOLONG) не остаётся полунабора."""
     base = os.path.abspath(base_dir)
     if not os.path.isdir(base):
         raise TestDataError("папка не существует: %s" % base)
@@ -214,29 +233,39 @@ def generate(base_dir, overwrite=False):
             raise TestDataError(
                 "тестовый набор уже существует в %s (acceptance-files/ "
                 "acceptance-dirs/); подтвердите перезапись" % base)
-        # перезаписываем только собственный набор, помеченный маркером
-        if not os.path.isfile(marker):
-            raise TestDataError(
-                "в папке есть acceptance-files/acceptance-dirs/ без маркера "
-                "тестового набора — удалите их вручную, чтобы не потерять данные")
         for p in existing:
             if os.path.islink(p):
                 raise TestDataError("нельзя перезаписать симлинк: %s" % p)
-            if os.path.isdir(p):
+            if not os.path.isdir(p):
+                raise TestDataError(
+                    "существующий путь не является каталогом: %s" % p)
+    token = "%d-%s" % (os.getpid(), secrets.token_hex(4))
+    tfdir = os.path.join(base, ".dedup-testdata-tmp-files-" + token)
+    tddir = os.path.join(base, ".dedup-testdata-tmp-dirs-" + token)
+    try:
+        os.makedirs(tfdir, exist_ok=False)
+        os.makedirs(tddir, exist_ok=False)
+        _mk_files(tfdir)
+        _mk_dirs(tddir)
+        _fix_dir_mtimes(tfdir)
+        _fix_dir_mtimes(tddir)
+        if existing:
+            for p in existing:
                 shutil.rmtree(p)
-    os.makedirs(fdir, exist_ok=True)
-    os.makedirs(ddir, exist_ok=True)
-    _mk_files(fdir)
-    _mk_dirs(ddir)
-    _fix_dir_mtimes(fdir)
-    _fix_dir_mtimes(ddir)
-    meta = {
-        "version": 1, "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "files_dir": FILES_DIR, "dirs_dir": DIRS_DIR,
-        "note": "Тестовые данные для приёмки dedup2; можно удалить вручную",
-    }
-    with open(marker, "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.rename(tfdir, fdir)
+        os.rename(tddir, ddir)
+        meta = {
+            "version": 1, "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "files_dir": FILES_DIR, "dirs_dir": DIRS_DIR,
+            "note": "Тестовые данные для приёмки dedup2; можно удалить вручную",
+        }
+        with open(marker, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+    except BaseException:
+        for p in (tfdir, tddir):
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+        raise
     nf = sum(len(fs) for _r, _d, fs in os.walk(fdir))
     nd = sum(len(ds) for _r, ds, _f in os.walk(ddir))
     return {"files_dir": fdir, "dirs_dir": ddir, "marker": marker,

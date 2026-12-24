@@ -885,7 +885,62 @@ class TestMove(unittest.TestCase):
         code, res2 = self.req("POST", "/api/testdata/generate",
                               {"path": target, "overwrite": True})
         self.assertEqual(code, 200, res2)
+        # имена файлов/каталогов укладываются в 255 байт (ext4/btrfs)
+        for root, dirs, files in os.walk(target):
+            for name in dirs + files:
+                self.assertLessEqual(len(os.fsencode(name)), 255,
+                                     "имя длиннее 255 байт: %r" % name)
+        # русские имена файлов и каталогов присутствуют
+        self.assertTrue(os.path.isfile(os.path.join(
+            res["files_dir"], "09-special", "a", "Отчёт за 2026 год.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(
+            res["files_dir"], "09-special", "a", "фото — весна.jpg")))
+        self.assertTrue(os.path.isfile(os.path.join(
+            res["dirs_dir"], "10-russian-names", "a", "Отпуск 2026",
+            "Фото 1.jpg")))
+        self.assertTrue(os.path.isfile(os.path.join(
+            res["dirs_dir"], "10-russian-names", "a", "Отпуск 2026",
+            "Заметка к поездке.txt")))
+        # набор реально находится поиском (файлы и каталоги, русские имена)
+        self.add_source(res["files_dir"])
+        self.add_source(res["dirs_dir"])
+        fres = self.scan("file", min_size_mb=1, use_date=True)
+        fnames = {g["name"] for g in fres["groups"]}
+        self.assertTrue({"Отчёт за 2026 год.txt", "фото — весна.jpg",
+                         "данные (копия).csv", "photo.jpg", "diff.bin",
+                         "alpha.bin", "svc.bin"}.issubset(fnames), fnames)
+        dres = self.scan("dir", min_size_mb=1, use_date=True)
+        dnames = {g["name"] for g in dres["groups"]}
+        self.assertTrue({"Отпуск 2026", "Album", "Triple", "WithService",
+                         "Copy", "ChangeMe", "KeepMe", "Gone"}.issubset(dnames),
+                        dnames)
+        g_ru = [g for g in dres["groups"] if g["name"] == "Отпуск 2026"]
+        self.assertEqual(len(g_ru), 1)
+        self.assertEqual(g_ru[0]["count"], 2)
         # чек-лист доступен
         code, _hdr, raw = self.raw_get("/api/testdata/checklist")
         self.assertEqual(code, 200)
         self.assertIn("Чек-лист", raw.decode("utf-8")[:200])
+
+    def test_testdata_failure_leaves_no_partial_set(self):
+        target = os.path.join(self.case, "badgen")
+        os.makedirs(target)
+        orig = testdata._mk_files
+
+        def broken(root):
+            os.makedirs(os.path.join(root, "partial"), exist_ok=True)
+            raise OSError(36, "File name too long (test)")
+
+        testdata._mk_files = broken
+        try:
+            with self.assertRaises(OSError):
+                testdata.generate(target)
+        finally:
+            testdata._mk_files = orig
+        self.assertFalse(os.path.exists(os.path.join(target, "acceptance-files")))
+        self.assertFalse(os.path.exists(os.path.join(target, "acceptance-dirs")))
+        self.assertEqual([n for n in os.listdir(target)
+                          if n.startswith(".dedup-testdata-tmp-")], [])
+        # после сбоя генерация проходит нормально
+        res = testdata.generate(target)
+        self.assertTrue(os.path.isdir(res["files_dir"]))
