@@ -1,0 +1,1134 @@
+# -*- coding: utf-8 -*-
+"""Проверка XLSX-разметки и безопасное перемещение дубликатов в корзину.
+
+Модуль не импортирует server.py: все операции с индексом/BД идут через
+переданный store; проверка на диск читает файлы заново.
+"""
+
+import errno
+import gzip
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import time
+
+import xlsx_io
+
+SERVICE_BIN = "!DEDUP-RECYCLE-BIN"
+SERVICE_NOTE = "!DEDUP.txt"
+SERVICE_LOG = "!DEDUP-LOG.txt"
+_SERVICE_CASEFOLD = {SERVICE_BIN.casefold(), SERVICE_NOTE.casefold(),
+                     SERVICE_LOG.casefold()}
+_SERVICE_PREFIXES = ("!dedup.txt.tmp-", "!dedup-log.txt.tmp-")
+ONE_MB = 1024 * 1024
+
+MARK_HEADER = "Удалить (1 — да; 0 или пусто — нет)"
+EXPORT_HEADERS = [
+    MARK_HEADER, "Путь", "Тип", "Группа", "Размер", "Файлов",
+    "ID строки", "Примечание",
+]
+
+
+class MoveCancelled(Exception):
+    pass
+
+
+class SnapshotError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# служебные имена и пути
+# ---------------------------------------------------------------------------
+
+def is_service_name(name):
+    n = str(name).casefold()
+    return n in _SERVICE_CASEFOLD or n.startswith(_SERVICE_PREFIXES)
+
+
+def is_service_path(path):
+    """True, если в пути есть служебный компонент (файл/каталог)."""
+    for part in str(path).replace("\\", "/").split("/"):
+        if is_service_name(part):
+            return True
+    return False
+
+
+def source_write_error(source):
+    """Проверка возможности записи в корень источника и корзину без
+    создания файлов (check ничего не меняет на диске)."""
+    try:
+        stv = os.statvfs(source)
+        ro = getattr(os, "ST_RDONLY", 1)
+        if getattr(stv, "f_flag", 0) & ro:
+            return "источник смонтирован только для чтения (ro)"
+    except OSError as e:
+        return "нет доступа к источнику: %s" % e
+    if not os.access(source, os.W_OK | os.X_OK):
+        return "нет прав на запись в корень источника"
+    binp = os.path.join(source.rstrip("/"), SERVICE_BIN)
+    if os.path.lexists(binp):
+        if os.path.islink(binp) or not os.path.isdir(binp):
+            return "путь корзины существует, но не является каталогом: %s" % binp
+        if not os.access(binp, os.W_OK | os.X_OK):
+            return "нет прав на запись в корзину %s" % binp
+    return None
+
+
+def source_of(path, sources):
+    """Самый длинный корень источника, в который строго вложен path."""
+    best = None
+    for s in sources:
+        sr = s.rstrip("/")
+        if path != sr and path.startswith(sr + "/"):
+            if best is None or len(sr) > len(best.rstrip("/")):
+                best = s
+    return best
+
+
+# ---------------------------------------------------------------------------
+# снимки экспорта
+# ---------------------------------------------------------------------------
+
+def exports_dir(store):
+    base = os.path.dirname(getattr(store, "_path", None) or "") or "/config"
+    return os.path.join(base, "exports")
+
+
+def snapshot_path(store, export_id):
+    return os.path.join(exports_dir(store), "%s.json.gz" % export_id)
+
+
+def save_snapshot(store, snapshot):
+    d = exports_dir(store)
+    os.makedirs(d, exist_ok=True)
+    eid = snapshot["export_id"]
+    path = snapshot_path(store, eid)
+    tmp = path + ".tmp-" + secrets.token_hex(4)
+    try:
+        with gzip.open(tmp, "wb") as f:
+            f.write(json.dumps(snapshot, ensure_ascii=False,
+                               separators=(",", ":")).encode("utf-8"))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def load_snapshot(store, export_id):
+    path = snapshot_path(store, export_id)
+    if not os.path.isfile(path):
+        raise SnapshotError("снимок экспорта не найден: %s — выполните экспорт заново" % path)
+    try:
+        with gzip.open(path, "rb") as f:
+            data = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError, EOFError) as e:
+        raise SnapshotError("снимок экспорта повреждён (%s): %s" % (path, e))
+    if not isinstance(data, dict) or data.get("export_id") != export_id \
+            or not isinstance(data.get("rows"), list):
+        raise SnapshotError("снимок экспорта повреждён: %s" % path)
+    return data
+
+
+def sig_digest(sig):
+    raw = json.dumps(sig, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def human_size(n):
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        return ""
+    if n >= 1024 ** 3:
+        return "%.2f ГБ" % (n / 1024.0 ** 3)
+    if n >= 1024 ** 2:
+        return "%.2f МБ" % (n / 1024.0 ** 2)
+    if n >= 1024:
+        return "%.1f КБ" % (n / 1024.0)
+    return "%d Б" % n
+
+
+# ---------------------------------------------------------------------------
+# свежее хэширование с диска
+# ---------------------------------------------------------------------------
+
+def _check_cancel(cancel_check):
+    if cancel_check is not None and cancel_check():
+        raise MoveCancelled()
+
+
+def fresh_file_hash(path, prefix_bytes, cancel_check=None):
+    h = hashlib.sha256()
+    left = prefix_bytes
+    with open(path, "rb") as f:
+        while left > 0:
+            _check_cancel(cancel_check)
+            chunk = f.read(min(ONE_MB, left))
+            if not chunk:
+                break
+            h.update(chunk)
+            left -= len(chunk)
+    return h.hexdigest()
+
+
+def fresh_dir_hash(path, prefix_bytes, cancel_check=None, excluded=None):
+    """Рекурсивный SHA-256 структуры каталога: для каждого вложенного файла
+    относительный путь, размер и SHA-256 первых N МБ. Служебные файлы,
+    корзина, исключения и симлинки пропускаются. Имя корня не входит."""
+    base = path.rstrip("/")
+    lines = []
+    stack = [path]
+    while stack:
+        _check_cancel(cancel_check)
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            raise
+        for ent in entries:
+            _check_cancel(cancel_check)
+            if is_service_name(ent.name):
+                continue
+            try:
+                if ent.is_symlink():
+                    continue
+                if excluded is not None and excluded(ent.path):
+                    continue
+                if ent.is_dir(follow_symlinks=False):
+                    stack.append(ent.path)
+                elif ent.is_file(follow_symlinks=False):
+                    info = ent.stat(follow_symlinks=False)
+                    rel = ent.path[len(base) + 1:].replace(os.sep, "/")
+                    fh = fresh_file_hash(ent.path, prefix_bytes, cancel_check)
+                    lines.append("%d\t%s\t%d\t%s" % (len(rel), rel,
+                                                      info.st_size, fh))
+            except OSError:
+                raise
+    lines.sort()
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# проверка разметки
+# ---------------------------------------------------------------------------
+
+def _err(errors, code, message, row_id=None, path=None, row=None):
+    errors.append({"code": code, "message": message,
+                   "row_id": row_id, "path": path, "row": row})
+
+
+def _warn(warnings, code, message, row_id=None, path=None, row=None,
+          group_id=None):
+    warnings.append({"code": code, "message": message,
+                     "row_id": row_id, "path": path, "row": row,
+                     "group_id": group_id})
+
+
+def _is_within(path, root):
+    r = root.rstrip("/")
+    return path != r and path.startswith(r + "/")
+
+
+def _has_symlink_component(path, source):
+    """Проверить симлинки в компонентах от корня источника до path."""
+    rel = os.path.relpath(path, source)
+    if rel == ".":
+        return False
+    cur = source.rstrip("/")
+    for part in rel.split(os.sep):
+        cur = cur + "/" + part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return False
+
+
+def _static_path_error(path, sources, excluded):
+    """Проверки пути без обращения к цели: источник, исключения, служебные
+    имена, симлинки в компонентах, realpath-граница. Возвращает (source, err)."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return None, "некорректный путь"
+    if os.path.normpath(path) != path:
+        return None, "путь не нормализован: %s" % path
+    if is_service_path(path):
+        return None, "служебный файл или корзина не может быть целью: %s" % path
+    src = source_of(path, sources)
+    if src is None:
+        if any(path == s.rstrip("/") for s in sources):
+            return None, "нельзя перемещать корень источника: %s" % path
+        return None, "путь вне разрешённых источников: %s" % path
+    if excluded is not None and excluded(path):
+        return None, "путь находится в исключениях: %s" % path
+    if _has_symlink_component(path, src):
+        return None, "в пути есть симлинк: %s" % path
+    try:
+        rpath = os.path.realpath(path)
+        rsrc = os.path.realpath(src)
+    except OSError:
+        return None, "не удалось определить реальный путь: %s" % path
+    if not (rpath.startswith(rsrc.rstrip("/") + os.sep)):
+        return None, "путь выходит за пределы источника: %s" % path
+    return src, None
+
+
+def _expected_type(kind):
+    return stat.S_ISDIR if kind == "dir" else stat.S_ISREG
+
+
+def _lstat_checked(path, kind, label):
+    """lstat с проверкой типа и симлинка. Возвращает (st, err)."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return None, ("missing" if e.errno == errno.ENOENT
+                      else "нет доступа к %s: %s" % (label, path))
+    if stat.S_ISLNK(st.st_mode):
+        return None, "%s является симлинком: %s" % (label, path)
+    if kind == "dir":
+        if not stat.S_ISDIR(st.st_mode):
+            return None, "%s больше не каталог: %s" % (label, path)
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            return None, "%s больше не обычный файл: %s" % (label, path)
+    return st, None
+
+
+def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
+               sig_disk_fn, now=None):
+    """Полная проверка загруженного XLSX.
+
+    Возвращает (report, plan). plan — только при отсутствии блокирующих
+    ошибок; report — то, что показывается в UI.
+    """
+    now = now or time.time()
+    errors = []
+    warnings = []
+    all_marked = []
+    report = {
+        "check_id": secrets.token_hex(8),
+        "upload_id": upload.get("upload_id"),
+        "filename": upload.get("filename"),
+        "export_id": None, "kind": None, "checked_at": now,
+        "hash_mb": hash_mb, "stale": False,
+        "blocking": False, "can_move": False,
+        "marked_count": 0, "planned_count": 0,
+        "errors": errors, "warnings": warnings,
+        "all_marked": all_marked,
+        "planned": [], "bins": [],
+        "summary": "",
+    }
+    plan = {"targets": [], "export_id": None, "kind": None,
+            "hash_mb": hash_mb, "sources": list(sources),
+            "excludes": list(excludes), "created": now}
+
+    def finish(blocking, can_move=None, summary=None):
+        report["blocking"] = bool(blocking)
+        if can_move is None:
+            can_move = (not errors) and bool(plan["targets"])
+        report["can_move"] = bool(can_move)
+        report["planned_count"] = len(plan["targets"])
+        report["planned"] = [
+            {"row_id": t["row_id"], "path": t["path"], "kind": t["kind"],
+             "source": t["source"], "originals": list(t["originals"]),
+             "warnings": list(t["warnings"])} for t in plan["targets"]
+        ]
+        report["bins"] = sorted({os.path.join(t["source"], SERVICE_BIN)
+                                 for t in plan["targets"]})
+        if summary:
+            report["summary"] = summary
+        elif report["blocking"]:
+            report["summary"] = "Проверка не пройдена: есть блокирующие ошибки."
+        elif not plan["targets"]:
+            report["summary"] = ("Проверка пройдена, но перемещать нечего: "
+                                 "помеченные объекты отсутствуют или исключены.")
+        elif warnings:
+            report["summary"] = ("Проверка пройдена с предупреждениями: "
+                                 "можно переместить после подтверждения.")
+        else:
+            report["summary"] = "Проверка выполнена корректно."
+        return report, plan
+
+    # ---- разбор XLSX ----
+    parsed = xlsx_io.extract_marks(upload.get("bytes") or b"")
+    if parsed.get("error"):
+        _err(errors, "xlsx", parsed["error"])
+        return finish(True)
+    rows_in = parsed["rows"]
+    if not rows_in:
+        _err(errors, "empty", "в файле нет строк с данными (кроме шапки)")
+        return finish(True)
+
+    export_ids = set()
+    bad_id_rows = []
+    seen_ids = {}
+    parsed_marks = {}
+    for r in rows_in:
+        rid = r["row_id"]
+        if not rid:
+            bad_id_rows.append(r["row"])
+            continue
+        m = re.match(r"^([0-9]{8}-[0-9]{6}-[0-9a-f]{6}):r[0-9]+$", rid)
+        if not m:
+            bad_id_rows.append(r["row"])
+            continue
+        export_ids.add(m.group(1))
+        if rid in seen_ids:
+            _err(errors, "duplicate_row_id",
+                 "ID строки %s встречается несколько раз (строки %d и %d)"
+                 % (rid, seen_ids[rid], r["row"]), row_id=rid, row=r["row"])
+        else:
+            seen_ids[rid] = r["row"]
+        parsed_marks[rid] = r
+    if bad_id_rows:
+        _err(errors, "bad_row_id",
+             "некорректный ID строки в строках: %s (файл нужно экспортировать заново)"
+             % ", ".join(str(x) for x in bad_id_rows[:20]))
+    if len(export_ids) > 1:
+        _err(errors, "mixed_exports",
+             "в файле строки из разных экспортов: %s" % ", ".join(sorted(export_ids)))
+    elif not export_ids:
+        _err(errors, "no_export", "не удалось определить экспорт по ID строк")
+    if errors:
+        return finish(True)
+
+    export_id = next(iter(export_ids))
+    report["export_id"] = export_id
+    plan["export_id"] = export_id
+    try:
+        snap = load_snapshot(store, export_id)
+    except SnapshotError as e:
+        _err(errors, "snapshot", str(e))
+        return finish(True)
+    kind = snap.get("kind")
+    if kind not in ("file", "dir"):
+        _err(errors, "snapshot", "снимок экспорта повреждён: неверный режим")
+        return finish(True)
+    report["kind"] = kind
+    plan["kind"] = kind
+    report["stale"] = bool(snap.get("stale"))
+    if report["stale"]:
+        _warn(warnings, "stale",
+              "результат сканирования был устаревшим (индекс обновлён после поиска)")
+    rows_snap = {}
+    snap_kinds = set()
+    for row in snap["rows"]:
+        if not isinstance(row, dict) or not row.get("row_id"):
+            continue
+        rows_snap[row["row_id"]] = row
+        if not row.get("is_error"):
+            snap_kinds.add(row.get("kind"))
+    if len(snap_kinds) > 1:
+        _err(errors, "mixed_kinds",
+             "в экспорте смешаны файлы и каталоги — это запрещено")
+        return finish(True)
+
+    # ---- метки и соответствие строкам снимка ----
+    for rid, r in parsed_marks.items():
+        srow = rows_snap.get(rid)
+        if srow is None:
+            _err(errors, "unknown_row_id",
+                 "строка %d: ID %s отсутствует в снимке экспорта %s"
+                 % (r["row"], rid, export_id), row_id=rid, row=r["row"])
+            continue
+        if r["path"] != srow.get("path", ""):
+            _err(errors, "path_changed",
+                 "строка %d: путь в Excel не совпадает с экспортом: «%s» вместо «%s»"
+                 % (r["row"], r["path"], srow.get("path", "")),
+                 row_id=rid, path=srow.get("path"), row=r["row"])
+        mark = r["mark"]
+        if mark not in ("", "0", "1"):
+            _err(errors, "bad_mark",
+                 "строка %d (%s): недопустимое значение колонки «Удалить»: «%s» "
+                 "(допустимо только 1, 0 или пусто)"
+                 % (r["row"], srow.get("path", ""), mark),
+                 row_id=rid, path=srow.get("path"), row=r["row"])
+            continue
+        if mark == "1":
+            if srow.get("is_error"):
+                _err(errors, "error_row_marked",
+                     "строка %d: помечена строка с ошибкой чтения (%s) — её нельзя переместить"
+                     % (r["row"], srow.get("note") or "ошибка"),
+                     row_id=rid, path=srow.get("path"), row=r["row"])
+            else:
+                parsed_marks[rid] = dict(r, mark="1")
+        else:
+            parsed_marks[rid] = dict(r, mark="0")
+
+    # удалённые из XLSX строки = «оставить»
+    marked_ids = {rid for rid, r in parsed_marks.items()
+                  if r.get("mark") == "1"}
+    report["marked_count"] = len(marked_ids)
+
+    # группы снимка (без ошибочных строк)
+    groups = {}
+    group_label = {}
+    for rid, row in rows_snap.items():
+        if row.get("is_error"):
+            continue
+        gid = row.get("group_id")
+        groups.setdefault(gid, []).append(row)
+        group_label[gid] = row.get("group_label") or ("Группа %s" % gid)
+    affected = sorted({rows_snap[rid].get("group_id") for rid in marked_ids
+                       if rid in rows_snap and not rows_snap[rid].get("is_error")})
+
+    if errors:
+        return finish(True)
+
+    marked_rows = [rows_snap[rid] for rid in marked_ids]
+    marked_paths = [r["path"] for r in marked_rows]
+    if len(set(marked_paths)) != len(marked_paths):
+        _err(errors, "duplicate_target", "один и тот же путь помечен несколько раз")
+        return finish(True)
+
+    # ---- проверки путей и диска ----
+    target_infos = []
+    missing_marked = []
+    kept_by_group = {gid: [r for r in groups[gid]
+                           if r["row_id"] not in marked_ids] for gid in affected}
+    originals_by_group = {gid: [r["path"] for r in kept_by_group[gid]]
+                          for gid in affected}
+    for gid in affected:
+        for row in kept_by_group[gid]:
+            p = row["path"]
+            src, perr = _static_path_error(p, sources, excluded)
+            if perr:
+                _err(errors, "original_path", "непомеченный оригинал: " + perr,
+                     path=p)
+                continue
+            st, lerr = _lstat_checked(p, kind, "непомеченный оригинал")
+            if lerr == "missing":
+                _err(errors, "original_missing",
+                     "пропал непомеченный оригинал: %s — перемещение запрещено"
+                     % p, path=p)
+            elif lerr:
+                _err(errors, "original_type", lerr, path=p)
+
+    for row in marked_rows:
+        p = row["path"]
+        src, perr = _static_path_error(p, sources, excluded)
+        if perr:
+            _err(errors, "target_path", perr, row_id=row["row_id"], path=p)
+            continue
+        st, lerr = _lstat_checked(p, kind, "помеченный объект")
+        if lerr == "missing":
+            missing_marked.append(p)
+            _warn(warnings, "missing_marked",
+                  "помеченный объект не найден и исключён из плана: %s" % p,
+                  row_id=row["row_id"], path=p, group_id=row.get("group_id"))
+            continue
+        if lerr:
+            _err(errors, "target_type", lerr, row_id=row["row_id"], path=p)
+            continue
+        if kind == "file":
+            changed = False
+            if row.get("size") is not None and st.st_size != int(row["size"]):
+                changed = True
+            if row.get("mtime") is not None and int(st.st_mtime) != int(row["mtime"]):
+                changed = True
+            if changed:
+                _warn(warnings, "changed_file",
+                      "помеченный файл изменился с момента экспорта: %s" % p,
+                      row_id=row["row_id"], path=p, group_id=row.get("group_id"))
+        else:
+            try:
+                if os.path.ismount(p):
+                    _err(errors, "mountpoint",
+                         "помеченный каталог является точкой монтирования: %s" % p,
+                         row_id=row["row_id"], path=p)
+                    continue
+            except OSError:
+                pass
+            expect = row.get("dir_sig")
+            if not expect:
+                _err(errors, "dir_sig_missing",
+                     "в снимке экспорта нет данных о составе каталога: %s" % p,
+                     row_id=row["row_id"], path=p)
+                continue
+            try:
+                sig, serr = sig_disk_fn(p, excluded)
+            except OSError:
+                sig, serr = None, "unreadable"
+            if serr is not None or sig is None:
+                _err(errors, "dir_unreadable",
+                     "не удалось прочитать состав каталога: %s" % p,
+                     row_id=row["row_id"], path=p)
+                continue
+            if sig_digest(sig) != expect:
+                _err(errors, "dir_changed",
+                     "состав помеченного каталога изменился с момента экспорта: %s" % p,
+                     row_id=row["row_id"], path=p)
+                continue
+        target_infos.append({
+            "row": row, "path": p, "source": src,
+            "dev": st.st_dev, "ino": st.st_ino,
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "kind": kind,
+        })
+
+    # доступность записи в корни источников/корзины (check не мутирует диск)
+    for src_root in sorted({t["source"] for t in target_infos}):
+        werr = source_write_error(src_root)
+        if werr:
+            _err(errors, "source_not_writable",
+                 "перемещение невозможно: %s — %s" % (werr, src_root),
+                 path=src_root)
+
+    # пересечения путей в режиме каталогов
+    if kind == "dir" and not errors:
+        all_dir_rows = [r for r in rows_snap.values()
+                        if not r.get("is_error") and r.get("kind") == "dir"]
+        all_unmarked = [r for r in all_dir_rows
+                        if r.get("row_id") not in marked_ids]
+        plan_paths = [(t["path"], t["row"]) for t in target_infos]
+        # помеченный каталог vs любой непомеченный путь любой группы
+        for tpath, trow in plan_paths:
+            for urow in all_unmarked:
+                up = urow["path"]
+                if up == tpath or up.startswith(tpath.rstrip("/") + "/") \
+                        or tpath.startswith(up.rstrip("/") + "/"):
+                    _err(errors, "path_intersection",
+                         "пересечение путей: помеченный каталог %s и непомеченный %s"
+                         % (tpath, up), row_id=trow.get("row_id"), path=tpath)
+                    break
+        # помеченный каталог vs другой помеченный
+        for i in range(len(plan_paths)):
+            for j in range(i + 1, len(plan_paths)):
+                a, ra = plan_paths[i]
+                b, rb = plan_paths[j]
+                if a == b or a.startswith(b.rstrip("/") + "/") \
+                        or b.startswith(a.rstrip("/") + "/"):
+                    _err(errors, "marked_intersection",
+                         "пересечение помеченных каталогов: %s и %s" % (a, b),
+                         row_id=rb.get("row_id"), path=b)
+
+    # помечены все участники группы
+    all_marked_groups = []
+    for gid in affected:
+        members = groups.get(gid, [])
+        if members and all(r["row_id"] in marked_ids for r in members):
+            paths = [r["path"] for r in members]
+            all_marked_groups.append({"group_id": gid,
+                                      "label": group_label.get(gid, str(gid)),
+                                      "paths": paths})
+            _warn(warnings, "all_marked",
+                  "ПОМЕЧЕНЫ ВСЕ УЧАСТНИКИ ГРУППЫ «%s»: %s"
+                  % (group_label.get(gid, gid), ", ".join(paths)),
+                  group_id=gid)
+    report["all_marked"] = all_marked_groups
+
+    if errors:
+        # есть блокирующие ошибки — хэши не считаем, файл блокируется целиком
+        return finish(True)
+
+    # ---- свежая проверка хэшей всех участников затронутых групп ----
+    raw_target_by_path = {t["path"]: t for t in target_infos}
+    participants = []
+    for gid in affected:
+        for row in groups.get(gid, []):
+            p = row["path"]
+            if p in raw_target_by_path:
+                participants.append((gid, row, p, raw_target_by_path[p]))
+            elif row["row_id"] in marked_ids:
+                # пропавший помеченный объект уже исключён из плана
+                continue
+            else:
+                # непомеченный оригинал (существование уже проверено)
+                participants.append((gid, row, p, None))
+    task["phase"] = "hash"
+    task["total"] = len(participants)
+    task["hashed"] = 0
+    task["files_seen"] = 0
+    task["dirs_seen"] = 0
+    hash_by_group = {}
+    hash_by_path = {}
+
+    def cancel_check():
+        return bool(task.get("cancel") and task["cancel"].is_set())
+
+    prefix = int(hash_mb) * ONE_MB
+    for gid, row, p, tinfo in participants:
+        if cancel_check():
+            raise MoveCancelled()
+        task["message"] = p
+        try:
+            if kind == "file":
+                h = fresh_file_hash(p, prefix, cancel_check)
+            else:
+                h = fresh_dir_hash(p, prefix, cancel_check, excluded)
+        except MoveCancelled:
+            raise
+        except OSError as e:
+            _err(errors, "hash_error",
+                 "не удалось посчитать контрольную сумму %s: %s" % (p, e),
+                 row_id=row.get("row_id"), path=p)
+            h = None
+        if h is not None:
+            hash_by_group.setdefault(gid, []).append((p, h))
+            hash_by_path[p] = h
+        task["hashed"] += 1
+        if kind == "file":
+            task["files_seen"] += 1
+        else:
+            task["dirs_seen"] += 1
+
+    if errors:
+        return finish(True)
+
+    hash_mismatch_groups = {}
+    for gid, items in hash_by_group.items():
+        hs = {h for _p, h in items}
+        if len(hs) > 1:
+            hash_mismatch_groups[gid] = True
+            details = "; ".join("%s — %s…" % (p, h[:12]) for p, h in items)
+            _warn(warnings, "hash_mismatch",
+                  "контрольные суммы не совпадают в группе «%s»: %s"
+                  % (group_label.get(gid, gid), details), group_id=gid)
+
+    # ---- сборка плана ----
+    for tinfo in target_infos:
+        row = tinfo["row"]
+        gid = row.get("group_id")
+        tw = []
+        if report["stale"]:
+            tw.append("результат сканирования устарел")
+        if any(g["group_id"] == gid for g in all_marked_groups):
+            tw.append("помечены все участники группы")
+        if gid in hash_mismatch_groups:
+            tw.append("контрольная сумма не совпала")
+        if any(w["code"] == "changed_file" and w.get("path") == tinfo["path"]
+               for w in warnings):
+            tw.append("файл изменён с момента экспорта")
+        plan["targets"].append({
+            "row_id": row["row_id"], "path": tinfo["path"],
+            "kind": kind, "source": tinfo["source"],
+            "dev": tinfo["dev"], "ino": tinfo["ino"],
+            "size": tinfo["size"], "mtime_ns": tinfo["mtime_ns"],
+            "group_id": gid,
+            "originals": originals_by_group.get(gid, []),
+            "warnings": tw,
+        })
+    return finish(False)
+
+
+# ---------------------------------------------------------------------------
+# !DEDUP.txt — файл текущего состояния папки
+# ---------------------------------------------------------------------------
+
+_NOTE_REC = re.compile(r"^(ФАЙЛ|ПАПКА): (.*)$")
+_NOTE_MOVED = re.compile(r"^\s+(Перемещён|Перемещена): (.*)$")
+_NOTE_DEST = re.compile(r"^\s+Куда: (.*)$")
+_NOTE_ORIG = re.compile(r"^\s+Оригинал оставлен: (.*)$")
+
+
+def parse_dedup_note(text):
+    """Разобрать !DEDUP.txt. Возвращает (records_by_name, unknown_lines)."""
+    records = {}
+    unknown = []
+    cur = None
+    for raw in text.splitlines():
+        line = raw.rstrip("\r\n")
+        m = _NOTE_REC.match(line)
+        if m:
+            cur = {"type": m.group(1), "name": m.group(2),
+                   "moved_at": "", "dest": "", "originals": []}
+            records[cur["name"]] = cur
+            continue
+        m = _NOTE_MOVED.match(line)
+        if m and cur is not None:
+            cur["moved_at"] = m.group(2)
+            continue
+        m = _NOTE_DEST.match(line)
+        if m and cur is not None:
+            cur["dest"] = m.group(1)
+            continue
+        m = _NOTE_ORIG.match(line)
+        if m and cur is not None:
+            cur["originals"].append(m.group(1))
+            continue
+        if (not line or line.startswith("!DEDUP.txt") or
+                line.startswith("Обновлено:") or
+                line.startswith("Примечания")):
+            continue
+        unknown.append(raw)
+    return records, unknown
+
+
+def _fmt_dt(ts):
+    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
+
+
+def render_dedup_note(records, unknown, now):
+    lines = ["!DEDUP.txt — что перемещено из этой папки",
+             "Обновлено: %s" % _fmt_dt(now), ""]
+    for name in sorted(records):
+        rec = records[name]
+        label = "ФАЙЛ" if rec["type"] == "ФАЙЛ" else "ПАПКА"
+        lines.append("%s: %s" % (label, name))
+        act = "Перемещён" if label == "ФАЙЛ" else "Перемещена"
+        lines.append("  %s: %s" % (act, rec.get("moved_at", "")))
+        lines.append("  Куда: %s" % rec.get("dest", ""))
+        for orig in rec.get("originals", []):
+            lines.append("  Оригинал оставлен: %s" % orig)
+        lines.append("")
+    if unknown:
+        lines.append("Примечания (сохранено из файла):")
+        lines.extend(unknown)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def update_dedup_note(note_dir, entries, now, log_fn=None):
+    """Прочитать существующий !DEDUP.txt, объединить записи (по имени
+    относительного пути), атомарно перезаписать. entries — список dict:
+    {"name","type":"ФАЙЛ"|"ПАПКА","dest","originals":[...]}.
+    Возвращает путь файла; OSError при невозможности записать."""
+    note_path = os.path.join(note_dir, SERVICE_NOTE)
+    records = {}
+    unknown = []
+    if os.path.lexists(note_path):
+        st = os.lstat(note_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise OSError("!DEDUP.txt не является обычным файлом: %s" % note_path)
+        try:
+            with open(note_path, "rb") as f:
+                raw = f.read()
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("cp1251", "replace")
+            records, unknown = parse_dedup_note(text)
+        except OSError as e:
+            raise OSError("не удалось прочитать %s: %s" % (note_path, e))
+    for e in entries:
+        records[e["name"]] = {
+            "type": e["type"], "name": e["name"],
+            "moved_at": _fmt_dt(now), "dest": e["dest"],
+            "originals": list(e.get("originals") or []),
+        }
+    text = render_dedup_note(records, unknown, now)
+    body = b"\xef\xbb\xbf" + text.replace("\n", "\r\n").encode("utf-8")
+    tmp = os.path.join(note_dir, "!DEDUP.txt.tmp-%d-%s" % (
+        os.getpid(), secrets.token_hex(4)))
+    try:
+        with open(tmp, "wb") as f:
+            f.write(body)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        try:
+            if os.path.exists(note_path):
+                shutil_mode = stat.S_IMODE(os.stat(note_path).st_mode)
+                os.chmod(tmp, shutil_mode)
+        except OSError:
+            pass
+        os.replace(tmp, note_path)
+        try:
+            dfd = os.open(note_dir, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if log_fn:
+        log_fn("обновлён %s" % note_path)
+    return note_path
+
+
+# ---------------------------------------------------------------------------
+# корзина, журнал и перемещение
+# ---------------------------------------------------------------------------
+
+def _make_batch_parents(parent, batch_dir, uid, gid):
+    """Создать промежуточные папки внутри партии с владельцем источника
+    (чтобы корзина была доступна пользователю NAS)."""
+    rel = os.path.relpath(parent, batch_dir)
+    if rel in (".", ""):
+        return
+    cur = batch_dir
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        if os.path.isdir(cur):
+            continue
+        os.mkdir(cur, 0o775)
+        try:
+            os.chmod(cur, 0o775)
+        except OSError:
+            pass
+        if uid is not None and os.geteuid() == 0:
+            try:
+                os.chown(cur, uid, gid)
+            except OSError:
+                pass
+
+
+def _ensure_bin(source, log_fn=None):
+    binp = os.path.join(source.rstrip("/"), SERVICE_BIN)
+    if os.path.isdir(binp) and not os.path.islink(binp):
+        return binp
+    try:
+        st_root = os.stat(source)
+    except OSError:
+        st_root = None
+    if os.path.lexists(binp):
+        raise OSError("путь корзины существует, но не является каталогом: %s" % binp)
+    os.makedirs(binp, mode=0o775, exist_ok=True)
+    try:
+        os.chmod(binp, 0o775)
+    except OSError:
+        pass
+    if st_root is not None and os.geteuid() == 0:
+        try:
+            os.chown(binp, st_root.st_uid, st_root.st_gid)
+        except OSError:
+            pass
+    if log_fn:
+        log_fn("создана корзина %s" % binp)
+    return binp
+
+
+def _fmt_log_ts(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def _append_log_file(bin_root, line):
+    path = os.path.join(bin_root, SERVICE_LOG)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        try:
+            size = os.fstat(fd).st_size
+        except OSError:
+            size = 1
+        data = (line + "\r\n").encode("utf-8")
+        if size == 0:
+            data = b"\xef\xbb\xbf" + data
+        os.write(fd, data)
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def _log_line(ts, batch_id, status, item_type=None, source_path=None,
+              dest_path=None, originals=None, warnings=None, reason=None):
+    parts = [_fmt_log_ts(ts), "партия %s" % batch_id, status]
+    if item_type:
+        parts.append("файл" if item_type == "file" else "каталог")
+    if source_path is not None:
+        parts.append(source_path)
+    if dest_path is not None:
+        parts.append(dest_path)
+    if reason:
+        parts.append("причина: %s" % reason)
+    for o in originals or []:
+        parts.append("оригинал: %s" % o)
+    if warnings is not None:
+        parts.append("предупреждения: %s" % ("; ".join(warnings) if warnings else "нет"))
+    return " | ".join(parts)
+
+
+def _history_event(store, ev, log_fn=None):
+    try:
+        store.history_add(ev)
+    except Exception as e:
+        if log_fn:
+            log_fn("ошибка записи истории в БД: %s" % e)
+
+
+def _log_event(bin_root, store, ev, line, log_fn=None):
+    if bin_root:
+        try:
+            _append_log_file(bin_root, line)
+            ev["log_written"] = True
+        except OSError as e:
+            ev["log_written"] = False
+            ev["log_error"] = str(e)
+            if log_fn:
+                log_fn("ошибка записи %s: %s" % (SERVICE_LOG, e))
+    _history_event(store, ev, log_fn)
+
+
+def execute_moves(task, store, plan, log_fn=None, now=None):
+    """Выполнить проверенный план: только rename в корзину; ничего не удалять."""
+    now = now or time.time()
+    if log_fn is None:
+        log_fn = lambda _m: None
+
+    def cancel_check():
+        return bool(task.get("cancel") and task["cancel"].is_set())
+
+    targets = list(plan.get("targets") or [])
+    sources = sorted({t["source"] for t in targets})
+    # уникальный batch_id, свободный во всех задействованных корзинах
+    base_batch = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(now))
+    batch_id = base_batch
+    n = 1
+    while any(os.path.exists(os.path.join(s.rstrip("/"), SERVICE_BIN,
+                                          batch_id)) for s in sources):
+        n += 1
+        batch_id = "%s-%d" % (base_batch, n)
+
+    result = {"batch_id": batch_id, "moved": [], "failed": [],
+              "batch_errors": [], "log_errors": [], "started": now,
+              "finished": None}
+    source_info = {}  # source -> {"bin":..., "batch":..., "ok":bool}
+    for s in sources:
+        try:
+            binp = _ensure_bin(s, log_fn)
+            bdir = os.path.join(binp, batch_id)
+            if os.path.lexists(bdir):
+                raise OSError("папка партии уже существует: %s" % bdir)
+            os.makedirs(bdir, mode=0o775, exist_ok=False)
+            uid = gid = None
+            try:
+                st_root = os.stat(s)
+                uid, gid = st_root.st_uid, st_root.st_gid
+                if os.geteuid() == 0:
+                    os.chown(bdir, uid, gid)
+            except OSError:
+                pass
+            source_info[s] = {"bin": binp, "batch": bdir, "ok": True,
+                              "uid": uid, "gid": gid}
+        except OSError as e:
+            reason = "не удалось подготовить корзину/партию: %s" % e
+            result["batch_errors"].append({"source": s, "reason": reason})
+            ev = {"ts": now, "batch_id": batch_id, "status": "batch_error",
+                  "item_type": None, "source_path": s, "dest_path": None,
+                  "originals": [], "warnings": [], "reason": reason,
+                  "source_root": s, "export_id": plan.get("export_id"),
+                  "row_id": None}
+            line = _log_line(now, batch_id, "ОШИБКА ПАРТИИ", reason=reason,
+                             source_path=s, warnings=None)
+            binp = os.path.join(s.rstrip("/"), SERVICE_BIN)
+            log_ok = os.path.isdir(binp)
+            try:
+                if log_ok:
+                    _append_log_file(binp, line)
+                    ev["log_written"] = True
+                else:
+                    ev["log_written"] = False
+            except OSError as le:
+                ev["log_written"] = False
+                ev["log_error"] = str(le)
+                result["log_errors"].append({"source": s, "error": str(le)})
+            _history_event(store, ev, log_fn)
+            source_info[s] = {"bin": binp, "batch": None, "ok": False}
+            log_fn("ошибка партии %s: %s" % (s, reason))
+
+    notes = {}
+    for t in targets:
+        if cancel_check():
+            raise MoveCancelled()
+        src = t["path"]
+        kind = t["kind"]
+        info = source_info.get(t["source"]) or {}
+        if not info.get("ok"):
+            # по источнику была общая ошибка партии — отдельные попытки не пишем
+            continue
+        originals = list(t.get("originals") or [])
+        warnings = list(t.get("warnings") or [])
+        reason = None
+        try:
+            st = os.lstat(src)
+        except OSError as e:
+            reason = ("объект исчез после проверки" if e.errno == errno.ENOENT
+                      else "нет доступа к объекту: %s" % e)
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                reason = "объект стал симлинком после проверки"
+            elif (kind == "dir" and not stat.S_ISDIR(st.st_mode)) or \
+                    (kind == "file" and not stat.S_ISREG(st.st_mode)):
+                reason = "тип объекта изменился после проверки"
+            elif (st.st_dev != t.get("dev") or st.st_ino != t.get("ino")
+                  or st.st_size != t.get("size")
+                  or st.st_mtime_ns != t.get("mtime_ns")):
+                reason = "объект изменился после проверки"
+        if reason is None:
+            rel = os.path.relpath(src, t["source"])
+            if rel.startswith(".."):
+                reason = "путь вне источника"
+            else:
+                dest = os.path.join(info["batch"], rel)
+                try:
+                    parent = os.path.dirname(dest)
+                    if parent:
+                        _make_batch_parents(parent, info["batch"],
+                                            info.get("uid"), info.get("gid"))
+                    if os.path.lexists(dest):
+                        raise OSError("назначение уже существует: %s" % dest)
+                    os.rename(src, dest)
+                except OSError as e:
+                    if e.errno == errno.EXDEV:
+                        reason = "разные файловые системы (EXDEV) — копирование запрещено"
+                    else:
+                        reason = "ошибка перемещения: %s" % e
+        if reason is not None:
+            ev = {"ts": time.time(), "batch_id": batch_id, "status": "error",
+                  "item_type": kind, "source_path": src, "dest_path": None,
+                  "originals": originals, "warnings": warnings,
+                  "reason": reason, "source_root": t["source"],
+                  "export_id": plan.get("export_id"), "row_id": t.get("row_id")}
+            line = _log_line(ev["ts"], batch_id, "ОШИБКА", kind, src,
+                             originals=originals, reason=reason)
+            _log_event(info["bin"], store, ev, line, log_fn)
+            if not ev.get("log_written"):
+                result["log_errors"].append({"path": src,
+                                             "error": ev.get("log_error", "log")})
+            result["failed"].append({"path": src, "kind": kind,
+                                     "originals": originals, "reason": reason})
+            continue
+        # успешное перемещение
+        ts = time.time()
+        ev = {"ts": ts, "batch_id": batch_id, "status": "moved",
+              "item_type": kind, "source_path": src, "dest_path": dest,
+              "originals": originals, "warnings": warnings, "reason": None,
+              "source_root": t["source"], "export_id": plan.get("export_id"),
+              "row_id": t.get("row_id")}
+        line = _log_line(ts, batch_id, "ПЕРЕМЕЩЁН", kind, src, dest,
+                         originals=originals, warnings=warnings)
+        _log_event(info["bin"], store, ev, line, log_fn)
+        if not ev.get("log_written"):
+            result["log_errors"].append({"path": src,
+                                         "error": ev.get("log_error", "log")})
+        note_dir = os.path.dirname(src)
+        note_key = note_dir
+        notes.setdefault(note_key, []).append({
+            "name": os.path.basename(src), "type": "ПАПКА" if kind == "dir" else "ФАЙЛ",
+            "dest": dest, "originals": originals,
+        })
+        result["moved"].append({"path": src, "dest": dest, "kind": kind,
+                                "originals": originals, "warnings": warnings})
+
+    # обновить !DEDUP.txt в каждой затронутой папке
+    for note_dir, entries in notes.items():
+        try:
+            update_dedup_note(note_dir, entries, time.time(), log_fn)
+        except OSError as e:
+            msg = "не удалось обновить !DEDUP.txt в %s: %s" % (note_dir, e)
+            result["log_errors"].append({"path": note_dir, "error": msg})
+            log_fn(msg)
+    result["finished"] = time.time()
+    return result

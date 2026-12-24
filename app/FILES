@@ -1,4 +1,8 @@
 server.py
+xlsx_io.py
+move_engine.py
+testdata.py
+acceptance_checklist.md
 static/app.js
 static/index.html
 static/style.css

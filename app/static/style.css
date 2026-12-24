@@ -206,3 +206,28 @@ main { max-width: 1150px; margin: 18px auto 40px; padding: 0 16px; }
 .term[hidden] { display: none; }
 .term .tline { display: block; }
 .term .tline.t-err { color: #ff8f8f; }
+
+/* Удаление/перемещение, история, подтверждения */
+.confirm-box { width: 720px; }
+.confirm-box.danger-box { border: 2px solid #b3282e; }
+.confirm-body { overflow-y: auto; max-height: 55vh; font-size: 14px; }
+.confirm-body ul { margin: 8px 0; padding-left: 20px; }
+.confirm-body li { margin: 4px 0; word-break: break-word; }
+.allmarked-head {
+  color: #b3282e; font-weight: 800; font-size: 18px; letter-spacing: .2px;
+  margin: 10px 0 4px; text-transform: uppercase;
+}
+.confirm-box.danger-box h3 { color: #b3282e; }
+.redreport { border: 2px solid #b3282e; background: #fff5f5; border-radius: 8px; padding: 10px 12px; margin: 10px 0; }
+.redreport h3 { margin: 0 0 8px; color: #b3282e; font-size: 16px; }
+.reportlist { margin: 6px 0; padding-left: 20px; font-size: 13px; }
+.reportlist li { margin: 3px 0; word-break: break-word; }
+.historywrap { overflow-x: auto; margin-top: 10px; }
+.htable { width: 100%; border-collapse: collapse; font-size: 12px; }
+.htable th, .htable td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e9edf4; vertical-align: top; }
+.htable th { background: #f8fafc; white-space: nowrap; }
+.htable td { word-break: break-word; }
+.hstatus-moved { color: #1a7f37; font-weight: 600; }
+.hstatus-error, .hstatus-batch_error { color: #b02a2a; font-weight: 600; }
+a.btn { text-decoration: none; display: inline-block; }
+select { padding: 6px 8px; border: 1px solid #cfd6e4; border-radius: 6px; font-size: 14px; }

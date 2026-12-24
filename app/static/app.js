@@ -53,17 +53,22 @@ const state = {
             refreshOnly: false, stale: false },
   },
   picker: { target: null, path: null },
+  move: {
+    uploadId: null, filename: null, active: false, taskId: null, timer: null,
+    stopping: false, checkResult: null, lastMoveResult: null,
+  },
+  history: { events: [], timer: null },
 };
 
 function anyActive() {
-  return state.jobs.file.active || state.jobs.dir.active;
+  return state.jobs.file.active || state.jobs.dir.active || state.move.active;
 }
 
 function hashField() {
-  // L1: N проверяется только в хэш-режиме — в быстром режиме значение
-  // поля ни на что не влияет, невалидное значение не должно мешать
-  if (!$("use-hash").checked) return 1;
+  // В быстром режиме невалидное значение поля не мешает поиску (L1),
+  // но корректное N сохраняется и используется проверкой XLSX.
   const mb = parseInt($("hash-mb").value, 10);
+  if (!$("use-hash").checked) return (!mb || mb < 1) ? 1 : mb;
   if (!mb || mb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return null; }
   return mb;
 }
@@ -83,6 +88,7 @@ async function loadState() {
   state.code_mtime = st.code_mtime || 0;
   $("ver-line").textContent = "Запущена версия " + st.version + " от " +
     fmtDate(st.code_mtime) + " (" + (st.code_path || "") + ")";
+  if ($("exports-dir")) $("exports-dir").textContent = st.exports_dir || "";
   renderFresh();
   for (const kind of ["file", "dir"]) {
     renderDraft(kind, st.tasks[kind] ? null : st.drafts[kind]);
@@ -157,7 +163,13 @@ function updateButtons() {
   const busy = anyActive();
   for (const kind of ["file", "dir"]) {
     $(kind + "-check").disabled = !state.jobs[kind].scanResult || busy;
+    $(kind + "-export").disabled = !state.jobs[kind].scanResult;
   }
+  $("move-check").disabled = !state.move.uploadId || busy;
+  const cr = state.move.checkResult;
+  $("move-execute").disabled = !(cr && cr.can_move && !cr.blocking &&
+                                 cr.planned_count > 0) || busy;
+  if ($("btn-testdata")) $("btn-testdata").disabled = busy;
 }
 
 // Переподключение к задаче, которая жила без вкладки (перезагрузка страницы)
@@ -280,7 +292,9 @@ function openPicker(target) {
   state.picker.path = null; // начнём с корня
   $("picker-title").textContent = target === "sources"
     ? "Источник: выберите папку для поиска"
-    : "Исключение: выберите папку, которую не учитывать";
+    : target === "testdata"
+      ? "Тестовые данные: выберите папку для генерации набора"
+      : "Исключение: выберите папку, которую не учитывать";
   $("picker-error").hidden = true;
   $("picker").hidden = false;
   browsePicker("/");
@@ -364,6 +378,27 @@ function initPicker() {
   $("picker-select").onclick = async () => {
     const path = state.picker.path;
     if (!path) return;
+    if (state.picker.target === "testdata") {
+      try {
+        let res;
+        try {
+          res = await api("/api/testdata/generate", "POST", { path: path });
+        } catch (e) {
+          if (!/уже существует/i.test(e.message)) throw e;
+          if (!confirm(e.message + "\n\nПерезаписать тестовый набор?")) return;
+          res = await api("/api/testdata/generate", "POST", { path: path, overwrite: true });
+        }
+        $("testdata-status").textContent = "Создано: " + res.files_dir +
+          " (" + res.files_count + " файлов) и " + res.dirs_dir +
+          " (" + res.dirs_count + " каталогов). Добавьте эти папки как источники.";
+        closePicker();
+        await loadState();
+      } catch (e) {
+        $("picker-error").textContent = e.message;
+        $("picker-error").hidden = false;
+      }
+      return;
+    }
     try {
       await api("/api/" + (state.picker.target === "sources" ? "sources" : "excludes"),
                 "POST", { path: path });
@@ -389,6 +424,7 @@ function initTabs() {
       document.querySelectorAll(".tabpanel").forEach((p) => {
         p.hidden = p.id !== "tab-" + state.tab;
       });
+      if (state.tab === "history") loadHistory();
     };
   });
 }
@@ -478,6 +514,7 @@ function lockUI() {
     $(kind + "-refresh").disabled = locked;
     $(kind + "-drop").disabled = locked;
   }
+  $("move-upload").disabled = locked;
   updateButtons();
 }
 
@@ -980,6 +1017,481 @@ async function waitNewCode(oldMtime) {
 }
 
 // ---------------------------------------------------------------------------
+// Вкладка «Удаление»: загрузка XLSX, проверка, перемещение в корзину
+// ---------------------------------------------------------------------------
+
+function setMoveProgress(on, text, pct) {
+  $("move-progress").hidden = !on;
+  if (text !== undefined) $("move-ptext").textContent = text || "";
+  const fill = $("move-progress").querySelector(".bar-fill");
+  if (pct === null || pct === undefined) {
+    fill.classList.add("indet");
+    fill.style.width = "";
+  } else {
+    fill.classList.remove("indet");
+    fill.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  }
+}
+
+function setMoveSlot(text, disabled, onclick) {
+  const b = $("move-slot");
+  b.textContent = text;
+  b.disabled = !!disabled;
+  b.onclick = onclick || null;
+}
+
+function renderConfirmList(body, items) {
+  const ul = document.createElement("ul");
+  for (const it of items) {
+    const li = document.createElement("li");
+    li.textContent = it;
+    ul.appendChild(li);
+  }
+  body.appendChild(ul);
+}
+
+function showConfirm(opts) {
+  return new Promise((resolve) => {
+    const modal = $("confirm-modal");
+    const box = $("confirm-box");
+    $("confirm-title").textContent = opts.title || "";
+    box.classList.toggle("danger-box", !!opts.danger);
+    const body = $("confirm-body");
+    body.innerHTML = "";
+    if (opts.render) opts.render(body);
+    else if (opts.text) {
+      const p = document.createElement("p");
+      p.textContent = opts.text;
+      body.appendChild(p);
+    }
+    const okBtn = $("confirm-ok");
+    okBtn.textContent = opts.okText || "Да";
+    okBtn.className = "btn " + (opts.danger ? "danger" : "primary");
+    modal.hidden = false;
+    const close = (val) => {
+      modal.hidden = true;
+      okBtn.onclick = null;
+      $("confirm-cancel").onclick = null;
+      resolve(val);
+    };
+    $("confirm-cancel").onclick = () => close(false);
+    okBtn.onclick = () => close(true);
+  });
+}
+
+function renderMoveReport(report) {
+  const box = $("move-report");
+  box.innerHTML = "";
+  if (!report) return;
+
+  const sum = document.createElement("div");
+  sum.className = "summary";
+  sum.textContent = report.summary + ` (N = ${report.hash_mb} МБ; помечено: ${report.marked_count}, в плане: ${report.planned_count})`;
+  box.appendChild(sum);
+
+  if (report.errors && report.errors.length) {
+    const d = document.createElement("div");
+    d.className = "redreport";
+    const h = document.createElement("h3");
+    h.textContent = "БЛОКИРУЮЩИЕ ОШИБКИ — перемещение всего файла запрещено";
+    d.appendChild(h);
+    const ul = document.createElement("ul");
+    ul.className = "reportlist";
+    for (const e of report.errors) {
+      const li = document.createElement("li");
+      li.textContent = e.message;
+      ul.appendChild(li);
+    }
+    d.appendChild(ul);
+    box.appendChild(d);
+  }
+
+  if (report.all_marked && report.all_marked.length) {
+    const d = document.createElement("div");
+    d.className = "redreport";
+    const h = document.createElement("div");
+    h.className = "allmarked-head";
+    h.textContent = "ПОМЕЧЕНЫ ВСЕ УЧАСТНИКИ ГРУППЫ!";
+    d.appendChild(h);
+    const items = [];
+    for (const g of report.all_marked) {
+      items.push(`Группа «${g.label}»: ` + (g.paths || []).join(", "));
+    }
+    renderConfirmList(d, items);
+    box.appendChild(d);
+  }
+
+  const otherWarnings = (report.warnings || []).filter((w) => w.code !== "all_marked");
+  if (otherWarnings.length) {
+    const d = document.createElement("div");
+    d.className = "warnbox";
+    const h = document.createElement("b");
+    h.textContent = "Предупреждения:";
+    d.appendChild(h);
+    const ul = document.createElement("ul");
+    ul.className = "reportlist";
+    for (const w of otherWarnings) {
+      const li = document.createElement("li");
+      li.textContent = w.message;
+      ul.appendChild(li);
+    }
+    d.appendChild(ul);
+    box.appendChild(d);
+  }
+
+  if (report.planned && report.planned.length) {
+    const details = document.createElement("details");
+    const sm = document.createElement("summary");
+    sm.textContent = `Объекты к перемещению: ${report.planned.length}`;
+    details.appendChild(sm);
+    const ul = document.createElement("ul");
+    ul.className = "reportlist";
+    for (const p of report.planned.slice(0, 500)) {
+      const li = document.createElement("li");
+      li.textContent = (p.kind === "dir" ? "Каталог: " : "Файл: ") + p.path;
+      ul.appendChild(li);
+    }
+    details.appendChild(ul);
+    box.appendChild(details);
+  }
+
+  if (report.bins && report.bins.length) {
+    const d = document.createElement("div");
+    d.className = "hint";
+    d.textContent = "Корзина: " + report.bins.join("; ") +
+      ". Очищать корзину нужно вручную (File Station).";
+    box.appendChild(d);
+  }
+}
+
+function renderMoveResult(res) {
+  const box = $("move-report");
+  box.innerHTML = "";
+  const sum = document.createElement("div");
+  sum.className = "summary";
+  sum.textContent = `Перемещение завершено (партия ${res.batch_id || "—"}): ` +
+    `успешно ${res.moved.length}, ошибок ${res.failed.length}, ` +
+    `ошибок партии ${res.batch_errors.length}. ` +
+    "Место на диске освободится только после ручной очистки корзины.";
+  box.appendChild(sum);
+  const addList = (title, items, cls) => {
+    if (!items.length) return;
+    const d = document.createElement("div");
+    d.className = cls || "warnbox";
+    const h = document.createElement("b");
+    h.textContent = title + ":";
+    d.appendChild(h);
+    renderConfirmList(d, items);
+    box.appendChild(d);
+  };
+  addList("Перемещено в корзину", res.moved.map((m) =>
+    `${m.path} → ${m.dest}`), "warnbox");
+  addList("Не удалось переместить", res.failed.map((f) =>
+    `${f.path}: ${f.reason}`), "redreport");
+  addList("Ошибки партии", res.batch_errors.map((b) =>
+    `${b.source}: ${b.reason}`), "redreport");
+  addList("Ошибки журналирования", res.log_errors.map((e) =>
+    `${e.path || e.source || ""}: ${e.error || ""}`), "redreport");
+  if (!res.moved.length && !res.failed.length && !res.batch_errors.length) {
+    const d = document.createElement("div");
+    d.className = "hint";
+    d.textContent = "Ничего не перемещено.";
+    box.appendChild(d);
+  }
+}
+
+async function uploadMoveFile(file) {
+  if (!file) return;
+  if (anyActive()) { alert("Дождитесь завершения текущей задачи"); return; }
+  state.move.uploadId = null;
+  state.move.filename = null;
+  state.move.checkResult = null;
+  renderMoveReport(null);
+  $("move-filename").textContent = "загрузка…";
+  updateButtons();
+  try {
+    const r = await fetch("/api/move/upload?filename=" + encodeURIComponent(file.name), {
+      method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
+    });
+    let data = null;
+    try { data = await r.json(); } catch (e) { /* not json */ }
+    if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
+    state.move.uploadId = data.upload_id;
+    state.move.filename = data.filename;
+    state.move.checkResult = null;
+    $("move-filename").textContent = data.filename + " (" + fmtSize(data.size) + ")";
+    renderMoveReport(null);
+    updateButtons();
+  } catch (e) {
+    state.move.uploadId = null;
+    state.move.filename = null;
+    $("move-filename").textContent = "файл не загружен";
+    updateButtons();
+    renderErrorTo("move-report", "Не удалось загрузить файл: " + e.message);
+  }
+}
+
+function renderErrorTo(id, msg) {
+  const box = $(id);
+  box.innerHTML = "";
+  const div = document.createElement("div");
+  div.className = "error";
+  div.textContent = msg;
+  box.appendChild(div);
+}
+
+async function startMoveCheck() {
+  if (!state.move.uploadId || anyActive()) return;
+  const mb = parseInt($("hash-mb").value, 10);
+  if (!mb || mb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return; }
+  const job = state.move;
+  job.active = true;
+  job.stopping = false;
+  job.checkResult = null;
+  renderMoveReport(null);
+  lockUI();
+  updateButtons();
+  setMoveProgress(true, "запуск проверки…", null);
+  setMoveSlot("Остановить", false, cancelMoveTask);
+  try {
+    const t = await api("/api/move/check", "POST", { upload_id: job.uploadId, hash_mb: mb });
+    job.taskId = t.id;
+    pollMoveCheck();
+  } catch (e) {
+    job.active = false;
+    setMoveProgress(false);
+    lockUI();
+    updateButtons();
+    renderErrorTo("move-report", "Не удалось начать проверку: " + e.message);
+  }
+}
+
+function pollMoveCheck() {
+  const job = state.move;
+  if (job.timer) clearInterval(job.timer);
+  job.timer = setInterval(async () => {
+    let t;
+    try {
+      t = await api("/api/task/" + job.taskId);
+    } catch (e) {
+      clearInterval(job.timer); job.timer = null;
+      job.active = false; job.stopping = false;
+      setMoveProgress(false); lockUI(); updateButtons();
+      renderErrorTo("move-report", e.message);
+      return;
+    }
+    if (t.state === "running") {
+      let text = "проверка файла…";
+      let pct = null;
+      if (t.total) {
+        const done = t.hashed || 0;
+        pct = Math.round(done * 100 / t.total);
+        text = `проверка хэшей: ${done} из ${t.total} (${pct}%)` +
+               (t.message ? " · " + t.message : "");
+      } else if (t.message) {
+        text = "проверка: " + t.message;
+      }
+      if (!job.stopping) setMoveProgress(true, text, pct);
+      return;
+    }
+    clearInterval(job.timer); job.timer = null;
+    job.active = false; job.stopping = false;
+    setMoveProgress(false);
+    setMoveSlot("Остановить", false, cancelMoveTask);
+    lockUI(); updateButtons();
+    if (t.state === "done") {
+      job.checkResult = t.result;
+      renderMoveReport(t.result);
+      updateButtons();
+      if (state.tab === "history") loadHistory();
+    } else if (t.state === "cancelled") {
+      renderErrorTo("move-report", "Проверка остановлена.");
+    } else {
+      renderErrorTo("move-report", "Ошибка проверки: " + (t.error || "неизвестная"));
+    }
+  }, 700);
+}
+
+async function cancelMoveTask() {
+  const job = state.move;
+  if (!job.active || !job.taskId) return;
+  job.stopping = true;
+  setMoveSlot("Останавливаю…", true, null);
+  try {
+    await api("/api/task/" + job.taskId + "/cancel", "POST", {});
+  } catch (e) {
+    job.stopping = false;
+    setMoveSlot("Остановить", false, cancelMoveTask);
+  }
+}
+
+async function executeMove() {
+  const cr = state.move.checkResult;
+  if (!cr || !cr.can_move || cr.blocking || anyActive()) return;
+
+  if (cr.warnings && cr.warnings.length) {
+    const ok = await showConfirm({
+      title: "Проверка выполнена с предупреждениями",
+      danger: true,
+      okText: "Продолжить",
+      render(body) {
+        if (cr.all_marked && cr.all_marked.length) {
+          const h = document.createElement("div");
+          h.className = "allmarked-head";
+          h.textContent = "ПОМЕЧЕНЫ ВСЕ УЧАСТНИКИ ГРУППЫ! ПОСЛЕ ПЕРЕМЕЩЕНИЯ НЕ ОСТАНЕТСЯ НИ ОДНОЙ КОПИИ!";
+          body.appendChild(h);
+          const items = cr.all_marked.map((g) =>
+            `Группа «${g.label}»: ` + (g.paths || []).join(", "));
+          renderConfirmList(body, items);
+        }
+        const p = document.createElement("p");
+        p.textContent = "Обнаружены предупреждения:";
+        body.appendChild(p);
+        renderConfirmList(body, cr.warnings.map((w) => w.message));
+      },
+    });
+    if (!ok) return;
+  }
+
+  const total = cr.planned.length;
+  const nFiles = cr.planned.filter((p) => p.kind === "file").length;
+  const nDirs = cr.planned.filter((p) => p.kind === "dir").length;
+  const ok2 = await showConfirm({
+    title: "Переместить в корзину?",
+    danger: true,
+    okText: "Да, переместить в корзину",
+    render(body) {
+      const p = document.createElement("p");
+      p.textContent = `Будет перемещено объектов: ${total} ` +
+        `(файлов: ${nFiles}, каталогов: ${nDirs}).`;
+      body.appendChild(p);
+      const p2 = document.createElement("p");
+      p2.textContent = "Программа ничего не удаляет безвозвратно: объекты будут атомарно перемещены в корзину " +
+        (cr.bins && cr.bins.length ? cr.bins.join("; ") : "<корень источника>/!DEDUP-RECYCLE-BIN/") +
+        ". Место на диске освободится только после ручной очистки корзины (File Station).";
+      body.appendChild(p2);
+    },
+  });
+  if (!ok2) return;
+
+  const job = state.move;
+  job.active = true;
+  job.stopping = false;
+  lockUI(); updateButtons();
+  setMoveProgress(true, "перемещение в корзину…", null);
+  try {
+    const t = await api("/api/move/execute", "POST", { check_id: cr.check_id });
+    job.taskId = t.id;
+    pollMoveExec();
+  } catch (e) {
+    job.active = false;
+    setMoveProgress(false);
+    lockUI(); updateButtons();
+    renderErrorTo("move-report", "Не удалось начать перемещение: " + e.message);
+  }
+}
+
+function pollMoveExec() {
+  const job = state.move;
+  if (job.timer) clearInterval(job.timer);
+  job.timer = setInterval(async () => {
+    let t;
+    try {
+      t = await api("/api/task/" + job.taskId);
+    } catch (e) {
+      clearInterval(job.timer); job.timer = null;
+      job.active = false; setMoveProgress(false);
+      lockUI(); updateButtons();
+      renderErrorTo("move-report", e.message);
+      return;
+    }
+    if (t.state === "running") return;
+    clearInterval(job.timer); job.timer = null;
+    job.active = false;
+    setMoveProgress(false);
+    job.checkResult = null;
+    job.uploadId = null;
+    job.filename = null;
+    $("move-file").value = "";
+    $("move-filename").textContent = "файл не загружен";
+    lockUI(); updateButtons();
+    if (t.state === "done") {
+      job.lastMoveResult = t.result;
+      renderMoveResult(t.result);
+      for (const kind of ["file", "dir"]) {
+        if (state.jobs[kind].scanResult) {
+          state.jobs[kind].stale = true;
+          renderResults(kind);
+        }
+      }
+      loadState().catch(() => {});
+      if (state.tab === "history") loadHistory();
+    } else if (t.state === "cancelled") {
+      renderErrorTo("move-report", "Перемещение остановлено; часть объектов могла успеть переместиться — смотрите историю.");
+    } else {
+      renderErrorTo("move-report", "Ошибка перемещения: " + (t.error || "неизвестная"));
+    }
+  }, 700);
+}
+
+// ---------------------------------------------------------------------------
+// Вкладка «История»
+// ---------------------------------------------------------------------------
+
+async function loadHistory() {
+  try {
+    const data = await api("/api/history?limit=2000");
+    state.history.events = data.events || [];
+    renderHistory();
+  } catch (e) {
+    $("history-body").innerHTML = "";
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 8;
+    td.className = "error";
+    td.textContent = "Не удалось загрузить историю: " + e.message;
+    tr.appendChild(td);
+    $("history-body").appendChild(tr);
+  }
+}
+
+function renderHistory() {
+  const want = $("history-status").value;
+  const events = (state.history.events || []).filter((e) => !want || e.status === want);
+  $("history-count").textContent = `записей: ${events.length}`;
+  const body = $("history-body");
+  body.innerHTML = "";
+  const labels = { moved: "ПЕРЕМЕЩЁН", error: "ОШИБКА", batch_error: "ОШИБКА ПАРТИИ" };
+  for (const ev of events.slice(0, 500)) {
+    const tr = document.createElement("tr");
+    const add = (text, cls) => {
+      const td = document.createElement("td");
+      if (cls) td.className = cls;
+      td.textContent = text === null || text === undefined ? "" : String(text);
+      tr.appendChild(td);
+    };
+    add(ev.ts ? new Date(ev.ts * 1000).toLocaleString("ru-RU") : "");
+    add(ev.batch_id || "");
+    add(labels[ev.status] || ev.status, "hstatus-" + (ev.status || ""));
+    add(ev.item_type === "dir" ? "каталог" : ev.item_type === "file" ? "файл" : "");
+    add(ev.source_path || "");
+    add(ev.dest_path || ev.reason || "");
+    add((ev.originals || []).join("\n"), "");
+    add((ev.warnings || []).join("; "), "");
+    body.appendChild(tr);
+  }
+  if (!events.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 8;
+    td.className = "hint";
+    td.textContent = "Записей пока нет.";
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Старт
 // ---------------------------------------------------------------------------
 
@@ -988,6 +1500,26 @@ function init() {
   initPicker();
   initLog();
   initSettings();
+  $("move-upload").onclick = () => $("move-file").click();
+  $("move-file").onchange = () => {
+    const f = $("move-file").files && $("move-file").files[0];
+    if (f) uploadMoveFile(f);
+  };
+  $("move-check").onclick = () => startMoveCheck();
+  $("move-execute").onclick = () => executeMove();
+  setMoveSlot("Остановить", false, cancelMoveTask);
+  $("history-refresh").onclick = () => loadHistory();
+  $("history-status").onchange = () => renderHistory();
+  $("btn-testdata").onclick = () => openPicker("testdata");
+  $("hash-mb").addEventListener("change", () => {
+    if (state.move.checkResult) {
+      state.move.checkResult = null;
+      renderErrorTo("move-report", "Настройка N МБ изменилась — выполните проверку файла заново.");
+      updateButtons();
+    }
+  });
+  $("file-export").onclick = () => { window.location = "/api/export?kind=file"; };
+  $("dir-export").onclick = () => { window.location = "/api/export?kind=dir"; };
   $("file-scan").onclick = () => {
     const job = state.jobs.file;
     if (job.paused &&
@@ -1006,8 +1538,6 @@ function init() {
   $("dir-check").onclick = () => checkRelevance("dir");
   $("file-drop").onclick = () => dropIndex("file");
   $("dir-drop").onclick = () => dropIndex("dir");
-  $("export-csv").onclick = () => { window.location = "/api/export?format=csv"; };
-  $("export-json").onclick = () => { window.location = "/api/export?format=json"; };
   lockUI();
   loadState().catch((e) => alert("Не удалось загрузить состояние: " + e.message));
 }

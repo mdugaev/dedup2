@@ -415,8 +415,11 @@ class TestDedup(unittest.TestCase):
     def test_export(self):
         with server._LAST_LOCK:
             for k in server.LAST_RESULTS:
-                server.LAST_RESULTS[k] = {"scan": None, "verify": None, "params": None}
-        code, _ = self.req("GET", "/api/export?format=csv")
+                server.LAST_RESULTS[k] = {"scan": None, "verify": None,
+                                          "params": None, "stale": False}
+        code, _ = self.req("GET", "/api/export?kind=file")
+        self.assertEqual(code, 400)
+        code, _ = self.req("GET", "/api/export?format=json")
         self.assertEqual(code, 400)
 
         self.add_source(os.path.join(FIX, "files"))
@@ -426,40 +429,41 @@ class TestDedup(unittest.TestCase):
         self.add_source(os.path.join(FIX, "dirs"))
         self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
 
-        # JSON: слепки обоих режимов (без verify-слота)
-        code, _hdr, raw = self.raw_get("/api/export?format=json")
-        self.assertEqual(code, 200)
-        data = json.loads(raw.decode("utf-8"))
-        self.assertEqual(set(data["results"]), {"file", "dir"})
-        rep = self.by_name(data["results"]["file"]["scan"]["groups"], "report.pdf")
-        self.assertEqual(len(rep["all_files"]), 3)
-        # C2 между корзинами: sub(1024) схлопнут в data(3072) — 2 группы
-        self.assertEqual(data["results"]["dir"]["scan"]["group_count"], 2)
-
-        # CSV: одна таблица, строка на каждую найденную запись
-        code, hdr, raw = self.raw_get("/api/export?format=csv")
-        self.assertEqual(code, 200)
-        self.assertIn("attachment", hdr.get("Content-Disposition", ""))
-        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
-        self.assertEqual(rows[0], server.Handler.CSV_HEADER)
-        # при префиксе 2 МБ x.dat (разные хвосты в пределах 2 МБ) не дубликаты:
-        # только report.pdf (3) и log.txt (2) + каталоги data (4); sub (2)
-        # схлопнут в data по C2 между корзинами
-        self.assertEqual(len(rows) - 1, 9)
-        counts = {}
-        for r in rows[1:]:
-            counts[(r[1], r[3])] = counts.get((r[1], r[3]), 0) + 1
-        self.assertEqual(counts[("file", "report.pdf")], 3)
-        self.assertEqual(counts[("file", "log.txt")], 2)
-        self.assertEqual(counts[("dir", "data")], 4)
-        self.assertNotIn(("dir", "sub"), counts)  # схлопнут в data (C2)
-        hashed = [r for r in rows[1:] if r[15]]
-        self.assertEqual(len(hashed), 5)
-        self.assertTrue(all(r[10] == "yes" for r in hashed))
-        self.assertTrue(all(r[8] == "True" for r in hashed))
-        self.assertTrue(all(r[9] == "2" for r in hashed))
-        self.assertTrue(all(r[16] == "2" for r in hashed))
-        self.assertTrue(all(int(r[17]) >= 2 for r in hashed))
+        # экспорт только текущей вкладки — XLSX + снимок в /config/exports
+        for kind, expect_groups in (("file", ("report.pdf", "log.txt")),
+                                    ("dir", ("data",))):
+            code, hdr, raw = self.raw_get("/api/export?kind=" + kind)
+            self.assertEqual(code, 200, raw[:200])
+            self.assertIn("spreadsheetml", hdr.get("Content-Type", ""))
+            self.assertIn(".xlsx", hdr.get("Content-Disposition", ""))
+            sheets = server.xlsx_io.read_sheets(raw)
+            self.assertEqual(len(sheets), 1)
+            hdr_cells = sheets[0]["rows"][0]["cells"]
+            headers = [hdr_cells[i + 1] for i in range(len(hdr_cells))]
+            self.assertEqual(headers, server.move_engine.EXPORT_HEADERS)
+            marks = server.xlsx_io.extract_marks(raw)
+            self.assertIsNone(marks["error"])
+            rows = marks["rows"]
+            self.assertTrue(rows)
+            self.assertTrue(all(r["mark"] == "" for r in rows))
+            paths = [r["path"] for r in rows]
+            if kind == "file":
+                self.assertEqual(sum(1 for p in paths if p.endswith("report.pdf")), 3)
+                self.assertEqual(sum(1 for p in paths if p.endswith("log.txt")), 2)
+                self.assertFalse(any(p.endswith("x.dat") for p in paths))
+            else:
+                self.assertEqual(len(rows), 4)
+                self.assertFalse(any(p.endswith("/sub") for p in paths))
+            # снимок экспорта сохранён и связан с ID строк
+            eid = rows[0]["row_id"].split(":")[0]
+            snap = server.move_engine.load_snapshot(server.STORE, eid)
+            self.assertEqual(snap["kind"], kind)
+            self.assertEqual(len(snap["rows"]), len(rows))
+            self.assertTrue(os.path.isfile(
+                os.path.join(server.move_engine.exports_dir(server.STORE),
+                             eid + ".json.gz")))
+        code, _ = self.req("GET", "/api/export?kind=bad")
+        self.assertEqual(code, 400)
 
     # ---- проверка актуальности найденных ----
 
@@ -2486,10 +2490,8 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(old["state"], "done")
         self.assertIsNotNone(server.LAST_RESULTS["file"]["scan"])
 
-    def test_m7_csv_basis_verified_stale(self):
-        # M7: CSV объясняет основание совпадения и свежесть: без хэша
-        # «name+size» (слабее, чем кажется), verified_at — время проверки,
-        # stale — результат прежнего поиска после обновления индекса
+    def test_m7_export_stale_and_single_kind(self):
+        # Экспорт XLSX: только текущая вкладка, stale-пометка в снимке/файле
         h = os.path.join(FIX, "m7")
         try:
             for sub in ("a", "b"):
@@ -2497,47 +2499,28 @@ class TestDedup(unittest.TestCase):
             for d in ("d1", "d2"):
                 mk(os.path.join(h, d, "inner.bin"), b"Q" * ONE_MB)
             self.add_source(h)
-
-            def csv_rows(kind, group):
-                code, _hdr, raw = self.raw_get("/api/export?format=csv")
-                self.assertEqual(code, 200)
-                rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
-                head = rows[0]
-                out = [dict(zip(head, r)) for r in rows[1:]
-                       if len(r) == len(head)
-                       and r[head.index("kind")] == kind
-                       and r[head.index("group_name")] == group]
-                self.assertTrue(out, "нет строк %s/%s" % (kind, group))
-                return out
-
-            # быстрый режим: хэша нет — basis явный, verified_at пуст
             self.start_and_wait({"kind": "file", "min_size_mb": 0,
                                  "use_date": False})
-            rows = csv_rows("file", "m7f.bin")
-            self.assertTrue(all(r["basis"] == "name+size" for r in rows), rows)
-            self.assertTrue(all(r["verified"] == "no" for r in rows))
-            self.assertTrue(all(r["verified_at"] == "" for r in rows))
-            self.assertTrue(all(r["stale"] == "no" for r in rows))
 
-            # хэш-режим: basis дополняется хэшем, verified_at заполнен
-            self.start_and_wait({"kind": "file", "min_size_mb": 0,
-                                 "use_date": False, "use_hash": True,
-                                 "hash_mb": 1})
-            rows = csv_rows("file", "m7f.bin")
-            self.assertTrue(all(r["basis"] == "name+size+hash" for r in rows))
-            self.assertTrue(all(r["verified"] == "yes" for r in rows))
-            for r in rows:
-                self.assertRegex(r["verified_at"],
-                                 r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+            def export_snapshot(kind="file"):
+                code, _hdr, raw = self.raw_get("/api/export?kind=" + kind)
+                self.assertEqual(code, 200, raw[:200])
+                marks = server.xlsx_io.extract_marks(raw)
+                self.assertIsNone(marks["error"])
+                eid = marks["rows"][0]["row_id"].split(":")[0]
+                snap = server.move_engine.load_snapshot(server.STORE, eid)
+                return marks, snap, raw
 
-            # каталоги с игнором имён: размер + подпись вложенных
-            self.start_and_wait({"kind": "dir", "min_size_mb": 0,
-                                 "use_date": False, "ignore_names": True})
-            rows = csv_rows("dir", "d1")
-            self.assertTrue(all(r["basis"] == "size+names+sizes(sig)"
-                                for r in rows), rows)
+            marks, snap, raw = export_snapshot("file")
+            self.assertFalse(snap["stale"])
+            self.assertTrue(all(r["note"] == "" for r in snap["rows"]))
+            self.assertTrue(all(not str(r.get("note", "")).startswith("Результат устарел")
+                                for r in server.xlsx_io.extract_marks(raw)["rows"]))
+            # файлы и каталоги в одном экспорте не смешиваются
+            self.assertEqual(snap["kind"], "file")
+            self.assertTrue(all(r["kind"] == "file" for r in snap["rows"]))
 
-            # refresh_only: результат остаётся прежним, помечается stale
+            # refresh_only: результат остаётся, экспорт разрешён, stale виден
             code, t = self.req("POST", "/api/scan",
                                {"kind": "file", "min_size_mb": 0,
                                 "use_date": False, "walk": True,
@@ -2545,21 +2528,15 @@ class TestDedup(unittest.TestCase):
             self.assertEqual(code, 200)
             task = self.wait_task(t["id"])
             self.assertEqual(task["state"], "done", task.get("error"))
-            rows = csv_rows("file", "m7f.bin")
-            self.assertTrue(all(r["stale"] == "yes" for r in rows))
-            # JSON-слепок согласован с CSV: stale виден и в нём
-            code, _h2, raw = self.raw_get("/api/export?format=json")
-            self.assertEqual(code, 200)
-            snap = json.loads(raw.decode("utf-8"))
-            self.assertTrue(snap["results"]["file"]["stale"])
-            # новый поиск сбрасывает пометку
+            _marks2, snap2, _raw2 = export_snapshot("file")
+            self.assertTrue(snap2["stale"])
+            self.assertTrue(any("устарел" in (r.get("note") or "").lower()
+                                for r in snap2["rows"]))
+            # новый поиск сбрасывает stale
             self.start_and_wait({"kind": "file", "min_size_mb": 0,
                                  "use_date": False})
-            rows = csv_rows("file", "m7f.bin")
-            self.assertTrue(all(r["stale"] == "no" for r in rows))
-            code, _h2, raw = self.raw_get("/api/export?format=json")
-            snap = json.loads(raw.decode("utf-8"))
-            self.assertFalse(snap["results"]["file"]["stale"])
+            _marks3, snap3, _raw3 = export_snapshot("file")
+            self.assertFalse(snap3["stale"])
         finally:
             shutil.rmtree(h)
 

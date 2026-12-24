@@ -1,0 +1,891 @@
+# -*- coding: utf-8 -*-
+"""Тесты безопасного перемещения дубликатов в корзину (XLSX, проверка, корзина)."""
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import unittest
+import zipfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "app"))
+
+import server  # noqa: E402
+import move_engine  # noqa: E402
+import xlsx_io  # noqa: E402
+import testdata  # noqa: E402
+
+MFIX = os.path.join(ROOT, ".runtime", "tmp", "movefix")
+T = 1700000000
+ONE_MB = 1024 * 1024
+
+
+def rmtree_force(path):
+    if not os.path.isdir(path):
+        return
+    for root, dirs, _files in os.walk(path):
+        for d in dirs:
+            try:
+                os.chmod(os.path.join(root, d), 0o755)
+            except OSError:
+                pass
+        try:
+            os.chmod(root, 0o755)
+        except OSError:
+            pass
+    shutil.rmtree(path)
+
+
+def mk(path, data, mtime=T):
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    os.utime(path, (mtime, mtime))
+
+
+def fix_tree_mtimes(root, mtime=T):
+    for cur, _dirs, _files in os.walk(root, topdown=False):
+        try:
+            os.utime(cur, (mtime, mtime))
+        except OSError:
+            pass
+
+
+def big(seed, size=1150 * 1024):
+    b = bytes([seed & 0xFF]) * 4096
+    return (b * (size // len(b) + 1))[:size]
+
+
+class TestMove(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        rmtree_force(MFIX)
+        os.makedirs(MFIX, exist_ok=True)
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        rmtree_force(MFIX)
+
+    def setUp(self):
+        self.case = os.path.join(MFIX, self._testMethodName)
+        rmtree_force(self.case)
+        os.makedirs(self.case, exist_ok=True)
+        self.db = os.path.join(self.case, "db.sqlite")
+        server.STORE = server.Store(self.db)
+        with server._TASKS_LOCK:
+            server.TASKS.clear()
+        with server._LAST_LOCK:
+            for k in server.LAST_RESULTS:
+                server.LAST_RESULTS[k] = {"scan": None, "verify": None,
+                                          "params": None, "stale": False}
+        with server._MOVE_LOCK:
+            server.MOVE_STATE["upload"] = None
+            server.MOVE_STATE["checked"] = None
+        self.src = os.path.join(self.case, "src")
+        os.makedirs(self.src, exist_ok=True)
+
+    def tearDown(self):
+        with server._TASKS_LOCK:
+            for t in server.TASKS.values():
+                try:
+                    t["cancel"].set()
+                except Exception:
+                    pass
+        try:
+            server.STORE.close()
+        except Exception:
+            pass
+        rmtree_force(self.case)
+
+    # ---- HTTP helpers ----
+
+    def req(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        r = urllib.request.Request(self.base + path, data=data, method=method,
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def raw_get(self, path):
+        r = urllib.request.Request(self.base + path)
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def add_source(self, path=None):
+        code, body = self.req("POST", "/api/sources",
+                              {"path": path or self.src})
+        self.assertEqual(code, 200, body)
+
+    def wait_task(self, tid, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, task = self.req("GET", "/api/task/" + tid)
+            self.assertEqual(code, 200)
+            if task["state"] != "running":
+                return task
+            time.sleep(0.02)
+        self.fail("задача не завершилась")
+
+    def scan(self, kind="file", **kw):
+        body = {"kind": kind, "min_size_mb": kw.pop("min_size_mb", 1),
+                "use_date": kw.pop("use_date", False),
+                "use_hash": kw.pop("use_hash", False),
+                "hash_mb": kw.pop("hash_mb", 1)}
+        body.update(kw)
+        code, t = self.req("POST", "/api/scan", body)
+        self.assertEqual(code, 200, t)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        return task["result"]
+
+    def export(self, kind="file"):
+        code, hdr, raw = self.raw_get("/api/export?kind=" + kind)
+        self.assertEqual(code, 200, raw[:300])
+        self.assertIn(".xlsx", hdr.get("Content-Disposition", ""))
+        marks = xlsx_io.extract_marks(raw)
+        self.assertIsNone(marks["error"])
+        return raw, marks["rows"]
+
+    def make_marked(self, rows, marks, omit=()):
+        out = []
+        for r in rows:
+            if r["row_id"] in omit:
+                continue
+            m = marks.get(r["path"], marks.get(r["row_id"], ""))
+            out.append([m, r["path"], "", "", "", "", r["row_id"], ""])
+        return xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, out)
+
+    def upload_bytes(self, data, filename="marked.xlsx"):
+        url = self.base + "/api/move/upload?filename=" + urllib.parse.quote(filename)
+        r = urllib.request.Request(url, data=data, method="POST",
+                                   headers={"Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def check_xlsx(self, data, filename="marked.xlsx"):
+        code, up = self.upload_bytes(data, filename)
+        self.assertEqual(code, 200, up)
+        code, t = self.req("POST", "/api/move/check", {"upload_id": up["upload_id"]})
+        self.assertEqual(code, 200, t)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        return task["result"]
+
+    def execute_check(self, check_id, expect_code=200):
+        code, t = self.req("POST", "/api/move/execute", {"check_id": check_id})
+        self.assertEqual(code, expect_code, t)
+        if expect_code != 200:
+            return t
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        return task["result"]
+
+    def snapshot_rows_for_xlsx(self, kind="file", params=None):
+        raw, rows = self.export(kind)
+        eid = rows[0]["row_id"].split(":")[0]
+        snap = move_engine.load_snapshot(server.STORE, eid)
+        return snap
+
+    # ---- XLSX ----
+
+    def test_xlsx_roundtrip_special_values_and_bad_zip(self):
+        headers = move_engine.EXPORT_HEADERS
+        vals = [
+            ["", "/src/имя, с запятой \"и\" кавычками\tтаб\nновая строка.txt",
+             "Файл", "1 — группа", "1,25 МБ", "", "e:r000001", "=формула не исполняется"],
+            ["1", "/src/\x01control", "Каталог", "2", "", "3", "e:r000002", ""],
+        ]
+        data = xlsx_io.write_workbook(headers, vals)
+        sheets = xlsx_io.read_sheets(data)
+        self.assertEqual(len(sheets), 1)
+        got = xlsx_io.extract_marks(data)
+        self.assertIsNone(got["error"])
+        self.assertEqual(got["rows"][0]["mark"], "")
+        self.assertEqual(got["rows"][0]["path"], vals[0][1])
+        self.assertEqual(got["rows"][1]["mark"], "1")
+        # повреждённый XLSX
+        self.assertIn("error", xlsx_io.extract_marks(b"not a zip"))
+        # 1.0 как число Excel нормализуется в 1; строковые "да" остаются как есть
+        # (проверка меток покрыта отдельным тестом)
+
+    def test_upload_rejects_non_xlsx(self):
+        code, body = self.upload_bytes(b"hello", "bad.txt")
+        self.assertEqual(code, 400, body)
+        code, body = self.upload_bytes(b"", "empty.xlsx")
+        self.assertEqual(code, 400, body)
+
+    def test_xlsx_reader_shared_strings_like_excel(self):
+        # Минимальный XLSX в стиле Excel: строки в sharedStrings.xml,
+        # ссылки ячеек A1:C2. Проверяем, что reader читает такой файл.
+        ss = ['<?xml version="1.0" encoding="UTF-8"?>',
+              '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="6" uniqueCount="6">',
+              '<si><t>Удалить (1 — да; 0 или пусто — нет)</t></si>',
+              '<si><t>Путь</t></si>',
+              '<si><t>ID строки</t></si>',
+              '<si><t>1</t></si>',
+              '<si><t>/tmp/a.bin</t></si>',
+              '<si><t>e:r1</t></si>', '</sst>']
+        sheet = ('<?xml version="1.0" encoding="UTF-8"?>'
+                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                 '<sheetData>'
+                 '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>'
+                 '<row r="2"><c r="A2" t="s"><v>3</v></c><c r="B2" t="s"><v>4</v></c><c r="C2" t="s"><v>5</v></c></row>'
+                 '</sheetData></worksheet>')
+        wb = ('<?xml version="1.0" encoding="UTF-8"?>'
+              '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+              'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+              '<sheets><sheet name="Лист1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        rels = ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                '</Relationships>')
+        root_rels = ('<?xml version="1.0" encoding="UTF-8"?>'
+                     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                     '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                     '</Relationships>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
+            zf.writestr("_rels/.rels", root_rels)
+            zf.writestr("xl/workbook.xml", wb)
+            zf.writestr("xl/_rels/workbook.xml.rels", rels)
+            zf.writestr("xl/sharedStrings.xml", "".join(ss))
+            zf.writestr("xl/worksheets/sheet1.xml", sheet)
+        got = xlsx_io.extract_marks(buf.getvalue())
+        self.assertIsNone(got["error"], got)
+        self.assertEqual(len(got["rows"]), 1)
+        self.assertEqual(got["rows"][0]["mark"], "1")
+        self.assertEqual(got["rows"][0]["path"], "/tmp/a.bin")
+        self.assertEqual(got["rows"][0]["row_id"], "e:r1")
+
+    def test_source_not_writable_blocks_check(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(41))
+        mk(b, big(41))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        marked = self.make_marked(rows, {a: "1"})
+        os.chmod(self.src, 0o555)
+        try:
+            rep = self.check_xlsx(marked)
+        finally:
+            os.chmod(self.src, 0o755)
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "source_not_writable"
+                            for e in rep["errors"]), rep["errors"])
+        self.assertFalse(rep["can_move"])
+
+    def test_history_survives_manual_bin_cleanup(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(42))
+        mk(b, big(42))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 1)
+        bin_root = os.path.join(self.src, move_engine.SERVICE_BIN)
+        shutil.rmtree(bin_root)  # пользователь вручную очистил корзину
+        code, hist = self.req("GET", "/api/history")
+        self.assertEqual(code, 200)
+        self.assertTrue(any(e["source_path"] == b and e["status"] == "moved"
+                            for e in hist["events"]))
+
+    def test_check_accepts_current_hash_mb_and_persists(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(43))
+        mk(b, big(43))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        data = self.make_marked(rows, {a: "1"})
+        code, up = self.upload_bytes(data)
+        self.assertEqual(code, 200)
+        code, t = self.req("POST", "/api/move/check",
+                           {"upload_id": up["upload_id"], "hash_mb": 2})
+        self.assertEqual(code, 200, t)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["hash_mb"], 2)
+        self.assertEqual(server._current_hash_mb(), 2)
+        code, err = self.req("POST", "/api/move/check",
+                             {"upload_id": up["upload_id"], "hash_mb": 0})
+        self.assertEqual(code, 400, err)
+
+    # ---- проверка файлов ----
+
+    def test_file_clean_move_bin_note_log_history_index(self):
+        a = os.path.join(self.src, "a", "photo.jpg")
+        b = os.path.join(self.src, "b", "photo.jpg")
+        mk(a, big(1))
+        mk(b, big(1))
+        self.add_source()
+        self.scan("file")
+        raw, rows = self.export("file")
+        self.assertEqual(len(rows), 2)
+        marked = self.make_marked(rows, {b: "1"})
+        rep = self.check_xlsx(marked)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"])
+        self.assertFalse(rep["errors"])
+        self.assertFalse(rep["warnings"])
+        self.assertEqual(rep["hash_mb"], 1)
+        self.assertEqual(rep["planned_count"], 1)
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertFalse(res["failed"])
+        self.assertFalse(res["batch_errors"])
+        # файл в корзине, оригинал на месте
+        moved = res["moved"][0]
+        dest = moved["dest"]
+        self.assertTrue(dest.startswith(os.path.join(self.src,
+                        move_engine.SERVICE_BIN, res["batch_id"])))
+        self.assertTrue(dest.endswith(os.path.join("b", "photo.jpg")))
+        self.assertTrue(os.path.isfile(dest))
+        self.assertFalse(os.path.exists(b))
+        self.assertTrue(os.path.isfile(a))
+        # !DEDUP.txt в исходной папке
+        note = os.path.join(self.src, "b", "!DEDUP.txt")
+        self.assertTrue(os.path.isfile(note))
+        text = open(note, "rb").read()
+        self.assertTrue(text.startswith(b"\xef\xbb\xbf"))
+        t = text.decode("utf-8-sig")
+        self.assertIn("ФАЙЛ: photo.jpg", t)
+        self.assertIn("Оригинал оставлен: " + a, t)
+        self.assertIn("Куда: " + dest, t)
+        # !DEDUP-LOG.txt в корне корзины
+        bin_root = os.path.join(self.src, move_engine.SERVICE_BIN)
+        log = os.path.join(bin_root, "!DEDUP-LOG.txt")
+        self.assertTrue(os.path.isfile(log))
+        lt = open(log, "rb").read().decode("utf-8-sig")
+        self.assertIn("ПЕРЕМЕЩЁН", lt)
+        self.assertIn(res["batch_id"], lt)
+        self.assertIn(b, lt)
+        self.assertIn(dest, lt)
+        self.assertIn("оригинал: " + a, lt)
+        # история в SQLite и API
+        code, hist = self.req("GET", "/api/history")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(hist["events"]), 1)
+        ev = hist["events"][0]
+        self.assertEqual(ev["status"], "moved")
+        self.assertEqual(ev["source_path"], b)
+        self.assertEqual(ev["originals"], [a])
+        # индекс обновлён, результаты stale
+        self.assertIsNone(server.STORE.get_file(b))
+        self.assertIsNotNone(server.STORE.get_file(a))
+        self.assertTrue(server.LAST_RESULTS["file"]["stale"])
+        # повторный поиск не видит корзину и !DEDUP.txt
+        self.scan("file")
+        raw2, rows2 = self.export("file")
+        self.assertEqual(rows2, [])  # группы photo.jpg больше нет (a один)
+
+    def test_fast_mode_check_hashes_all_and_hash_mismatch_warning(self):
+        # в быстром режиме группировка по имени+размеру+дате может собрать
+        # файлы с разным содержимым; проверка считает SHA-256 заново с диска
+        a = os.path.join(self.src, "a", "clip.bin")
+        b = os.path.join(self.src, "b", "clip.bin")
+        mk(a, b"H" * (ONE_MB + 1024))
+        mk(b, b"X" * (ONE_MB + 1024))
+        self.add_source()
+        self.scan("file", use_hash=False, min_size_mb=1)
+        raw, rows = self.export("file")
+        self.assertEqual(len(rows), 2)
+        calls = []
+        orig = move_engine.fresh_file_hash
+
+        def spy(path, prefix, cancel_check=None):
+            calls.append((path, prefix))
+            return orig(path, prefix, cancel_check)
+
+        move_engine.fresh_file_hash = spy
+        try:
+            rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        finally:
+            move_engine.fresh_file_hash = orig
+        self.assertFalse(rep["blocking"])
+        self.assertTrue(any(w["code"] == "hash_mismatch" for w in rep["warnings"]),
+                        rep["warnings"])
+        self.assertEqual({p for p, _ in calls}, {a, b})
+        self.assertTrue(all(prefix == ONE_MB for _p, prefix in calls))
+        self.assertTrue(rep["can_move"])
+
+    def test_missing_marked_excluded_and_no_plan(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(2))
+        mk(b, big(2))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        marks = self.make_marked(rows, {a: "1"})
+        os.remove(a)
+        rep = self.check_xlsx(marks)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertFalse(rep["can_move"])
+        self.assertEqual(rep["planned_count"], 0)
+        self.assertTrue(any(w["code"] == "missing_marked" for w in rep["warnings"]))
+        self.assertEqual(rep["marked_count"], 1)
+        err = self.execute_check(rep["check_id"], 409)
+        self.assertIn("проверка", err["error"].lower())
+
+    def test_missing_unmarked_original_blocks_whole_file(self):
+        # две группы: в одной пропал оригинал — блокируется весь файл
+        for seed, name in ((3, "one.bin"), (4, "two.bin")):
+            mk(os.path.join(self.src, "a" + str(seed), name), big(seed))
+            mk(os.path.join(self.src, "b" + str(seed), name), big(seed))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        marks = self.make_marked(rows, {
+            os.path.join(self.src, "a3", "one.bin"): "1",
+            os.path.join(self.src, "a4", "two.bin"): "1",
+        })
+        os.remove(os.path.join(self.src, "b3", "one.bin"))
+        rep = self.check_xlsx(marks)
+        self.assertTrue(rep["blocking"])
+        self.assertFalse(rep["can_move"])
+        self.assertTrue(any(e["code"] == "original_missing" for e in rep["errors"]))
+        self.assertEqual(rep["planned_count"], 0)
+        self.execute_check(rep["check_id"], 409)
+
+    def test_changed_file_warning(self):
+        a = os.path.join(self.src, "a", "chg.bin")
+        b = os.path.join(self.src, "b", "chg.bin")
+        mk(a, big(5))
+        mk(b, big(5))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        marks = self.make_marked(rows, {a: "1"})
+        os.utime(a, (T + 100, T + 100))  # только mtime, содержимое то же
+        rep = self.check_xlsx(marks)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(any(w["code"] == "changed_file" for w in rep["warnings"]))
+        self.assertFalse(any(w["code"] == "hash_mismatch" for w in rep["warnings"]))
+        self.assertTrue(rep["can_move"])
+
+    def test_all_marked_warning_and_repeated_records_note_merge(self):
+        # два разных файла в одной папке src + существующий !DEDUP.txt
+        files = {
+            "alpha.bin": (big(6), "a-alpha", "other1-alpha"),
+            "beta.bin": (big(7), "a-beta", "other2-beta"),
+        }
+        for name, (data, d1, d2) in files.items():
+            mk(os.path.join(self.src, "src", name), data)
+            mk(os.path.join(self.src, d1, name), data)
+            mk(os.path.join(self.src, d2, name), data)
+        note_path = os.path.join(self.src, "src", "!DEDUP.txt")
+        mk(note_path, (
+            "!DEDUP.txt — что перемещено из этой папки\r\n"
+            "Обновлено: 01.01.2026 10:00\r\n\r\n"
+            "ФАЙЛ: old.bin\r\n"
+            "  Перемещён: 01.01.2026 10:00\r\n"
+            "  Куда: /old/dest\r\n"
+            "  Оригинал оставлен: /old/orig\r\n\r\n"
+            "Ручная заметка\r\n").encode("utf-8"))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        # помечаем ВСЕ копии обеих групп (в каждой группе по 3 копии)
+        marks_map = {}
+        for r in rows:
+            if os.path.basename(r["path"]) in ("alpha.bin", "beta.bin"):
+                marks_map[r["path"]] = "1"
+        marks = self.make_marked(rows, marks_map)
+        rep = self.check_xlsx(marks)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertEqual(len(rep["all_marked"]), 2)  # 2 группы, в каждой все помечены
+        self.assertTrue(any(w["code"] == "all_marked" for w in rep["warnings"]))
+        self.assertTrue(rep["can_move"])
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 6, res)
+        txt = open(note_path, "rb").read().decode("utf-8-sig")
+        self.assertIn("ФАЙЛ: old.bin", txt)       # старая запись сохранена
+        self.assertIn("ФАЙЛ: alpha.bin", txt)
+        self.assertIn("ФАЙЛ: beta.bin", txt)
+        self.assertIn("Ручная заметка", txt)      # незнакомый текст сохранён
+        self.assertEqual(txt.count("ФАЙЛ: alpha.bin"), 1)
+        # предупреждения попали в историю/лог
+        log = open(os.path.join(self.src, move_engine.SERVICE_BIN,
+                                "!DEDUP-LOG.txt"), "rb").read().decode("utf-8-sig")
+        self.assertIn("помечены все участники группы", log)
+
+    def test_update_note_replaces_same_path_not_accumulates(self):
+        d = os.path.join(self.case, "notedir")
+        os.makedirs(d)
+        p = move_engine.update_dedup_note(d, [{
+            "name": "f.bin", "type": "ФАЙЛ", "dest": "/bin/1/f.bin",
+            "originals": ["/o1/f.bin"]}], T)
+        p2 = move_engine.update_dedup_note(d, [{
+            "name": "f.bin", "type": "ФАЙЛ", "dest": "/bin/2/f.bin",
+            "originals": ["/o2/f.bin"]}], T + 60)
+        self.assertEqual(p, p2)
+        txt = open(p, "rb").read().decode("utf-8-sig")
+        self.assertEqual(txt.count("ФАЙЛ: f.bin"), 1)
+        self.assertIn("/bin/2/f.bin", txt)
+        self.assertNotIn("/bin/1/f.bin", txt)
+        self.assertIn("Оригинал оставлен: /o2/f.bin", txt)
+
+    def test_invalid_mark_values_block_and_zero_empty_keep(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(8))
+        mk(b, big(8))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        for bad in ("да", "x", "2", "1,0", "true"):
+            rep = self.check_xlsx(self.make_marked(rows, {a: bad}))
+            self.assertTrue(rep["blocking"], (bad, rep))
+            self.assertTrue(any(e["code"] == "bad_mark" for e in rep["errors"]), bad)
+        # 0 и пусто — оставить; удалённая строка — тоже оставить
+        rep = self.check_xlsx(self.make_marked(rows, {a: "0", b: ""}))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertFalse(rep["can_move"])
+        self.assertEqual(rep["marked_count"], 0)
+        self.assertFalse(rep["errors"])
+
+    def test_deleted_row_in_xlsx_means_keep(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(9))
+        mk(b, big(9))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        row_b = [r for r in rows if r["path"] == b][0]
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}, omit={row_b["row_id"]}))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertEqual(rep["marked_count"], 1)
+        self.assertEqual(rep["planned_count"], 1)
+        plan = server.MOVE_STATE["checked"]["plan"]
+        self.assertEqual(plan["targets"][0]["path"], a)
+        self.assertEqual(plan["targets"][0]["originals"], [b])
+
+    def test_unknown_row_and_bad_headers_errors(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(10))
+        mk(b, big(10))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        # повреждённый XLSX
+        rep = self.check_xlsx(b"not a zip", filename="broken.xlsx")
+        self.assertTrue(rep["blocking"])
+        self.assertTrue(any(e["code"] == "xlsx" for e in rep["errors"]))
+        # плохая шапка
+        bad = xlsx_io.write_workbook(["Нет колонок"], [["x"]])
+        rep = self.check_xlsx(bad)
+        self.assertTrue(rep["blocking"])
+        # неизвестный ID строки
+        bad = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
+            ["1", a, "", "", "", "", "20260101-010101-abcdef:r999999", ""]])
+        rep = self.check_xlsx(bad)
+        self.assertTrue(rep["blocking"])
+        # путь изменён в Excel
+        bad = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
+            ["1", "/other/path", "", "", "", "", rows[0]["row_id"], ""]])
+        rep = self.check_xlsx(bad)
+        self.assertTrue(any(e["code"] == "path_changed" for e in rep["errors"]))
+
+    def test_check_invalidated_by_hash_mb_change(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(11))
+        mk(b, big(11))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["can_move"])
+        server.STORE.save_setting("shared", {"use_date": False, "use_hash": False,
+                                             "hash_mb": 2})
+        err = self.execute_check(rep["check_id"], 409)
+        self.assertIn("N МБ", err["error"])
+
+    # ---- проверка каталогов ----
+
+    def _mk_dir(self, root, seed, mtime=T):
+        mk(os.path.join(root, "cover.jpg"), big(seed, 1160 * 1024), mtime)
+        mk(os.path.join(root, "sub", "info.txt"), b"I" * 50 * 1024, mtime)
+        fix_tree_mtimes(root, mtime)
+        return root
+
+    def test_dir_clean_move_and_parent_note(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 21)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 21)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        self.assertEqual(len(rows), 2)
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"])
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertFalse(os.path.exists(a))
+        self.assertTrue(os.path.isdir(b))
+        dest = res["moved"][0]["dest"]
+        self.assertTrue(os.path.isdir(dest))
+        self.assertTrue(dest.endswith(os.sep + os.path.join("a", "Album")))
+        note = os.path.join(self.src, "a", "!DEDUP.txt")
+        self.assertTrue(os.path.isfile(note))
+        txt = open(note, "rb").read().decode("utf-8-sig")
+        self.assertIn("ПАПКА: Album", txt)
+        self.assertIn("Оригинал оставлен: " + b, txt)
+
+    def test_dir_changed_composition_blocks(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 22)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 22)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        marks = self.make_marked(rows, {a: "1"})
+        mk(os.path.join(a, "new.txt"), b"new")
+        rep = self.check_xlsx(marks)
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "dir_changed" for e in rep["errors"]))
+
+    def test_dir_ignore_names_hash_and_move(self):
+        a = os.path.join(self.src, "a", "Париж 2026")
+        b = os.path.join(self.src, "b", "Путешествие 2026")
+        mk(os.path.join(a, "p.jpg"), big(23))
+        mk(os.path.join(b, "p.jpg"), big(23))
+        fix_tree_mtimes(a)
+        fix_tree_mtimes(b)
+        self.add_source()
+        self.scan("dir", min_size_mb=1, ignore_names=True)
+        _raw, rows = self.export("dir")
+        self.assertEqual(len(rows), 2)
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"])
+
+    def test_dir_missing_original_and_missing_marked(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 24)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 24)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        marks = self.make_marked(rows, {a: "1"})
+        shutil.rmtree(b)
+        rep = self.check_xlsx(marks)
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "original_missing" for e in rep["errors"]))
+        # восстановим оригинал и проверим пропавший помеченный
+        self._mk_dir(b, 24)
+        shutil.rmtree(a)
+        rep2 = self.check_xlsx(marks)
+        self.assertFalse(rep2["blocking"], rep2)
+        self.assertTrue(any(w["code"] == "missing_marked" for w in rep2["warnings"]))
+        self.assertFalse(rep2["can_move"])
+
+    def test_dir_intersection_paths_blocks(self):
+        # ручной снимок: Album(g1,g2) и Sub(g1/Album/Sub, g2/Album/Sub, g3/Sub)
+        g1 = self._mk_dir(os.path.join(self.src, "g1", "Album"), 25)
+        self._mk_dir(os.path.join(self.src, "g2", "Album"), 25)
+        mk(os.path.join(g1, "Sub", "sub.bin"), big(26), T)
+        mk(os.path.join(self.src, "g2", "Album", "Sub", "sub.bin"), big(26), T)
+        g3 = os.path.join(self.src, "g3", "Sub")
+        mk(os.path.join(g3, "sub.bin"), big(26), T)
+        fix_tree_mtimes(os.path.join(self.src, "g1"))
+        fix_tree_mtimes(os.path.join(self.src, "g2"))
+        fix_tree_mtimes(os.path.join(self.src, "g3"))
+        self.add_source()
+        # индекс не нужен: строим снимок с dir_sig по диску
+        excl = server.make_excluder([])
+
+        def sig(pp):
+            s, err = server._subtree_sig_disk(pp, excl)
+            self.assertIsNone(err)
+            return move_engine.sig_digest(s)
+
+        eid = "20260101-010101-abcdef"
+        rows = []
+
+        def add(rid, gid, glabel, path):
+            st = os.stat(path)
+            rows.append({"row_id": eid + ":r" + rid, "kind": "dir",
+                         "group_id": gid, "group_label": glabel,
+                         "path": path, "size": 0, "files_count": 0,
+                         "mtime": int(st.st_mtime), "note": "",
+                         "is_error": False, "dir_sig": sig(path)})
+
+        add("000001", "dir-0", "Album", g1)
+        add("000002", "dir-0", "Album", os.path.join(self.src, "g2", "Album"))
+        add("000003", "dir-1", "Sub", os.path.join(g1, "Sub"))
+        add("000004", "dir-1", "Sub", os.path.join(self.src, "g2", "Album", "Sub"))
+        add("000005", "dir-1", "Sub", g3)
+        move_engine.save_snapshot(server.STORE, {
+            "version": 1, "export_id": eid, "created_at": time.time(),
+            "exported_at": "2026-01-01T01:01:01", "kind": "dir",
+            "params": {}, "stale": False, "rows": rows})
+        marked = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
+            ["1", g1, "", "", "", "", eid + ":r000001", ""],
+            ["1", g3, "", "", "", "", eid + ":r000005", ""],
+            ["0", os.path.join(g1, "Sub"), "", "", "", "", eid + ":r000003", ""],
+            ["0", os.path.join(self.src, "g2", "Album", "Sub"), "", "", "", "", eid + ":r000004", ""],
+            ["0", os.path.join(self.src, "g2", "Album"), "", "", "", "", eid + ":r000002", ""],
+        ])
+        rep = self.check_xlsx(marked)
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "path_intersection" for e in rep["errors"]),
+                        rep["errors"])
+
+    def test_dir_all_marked_warning(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 27)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 27)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1", b: "1"}))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(any(w["code"] == "all_marked" for w in rep["warnings"]))
+        self.assertTrue(rep["can_move"])
+
+    # ---- частичные ошибки, batch error, сервисные файлы, RO ----
+
+    def test_partial_failure_continues_and_logs_error(self):
+        # два файла в разных папках, один rename искусственно падает
+        a1 = os.path.join(self.src, "a1", "f.bin")
+        b1 = os.path.join(self.src, "b1", "f.bin")
+        a2 = os.path.join(self.src, "a2", "g.bin")
+        b2 = os.path.join(self.src, "b2", "g.bin")
+        mk(a1, big(28))
+        mk(b1, big(28))
+        mk(a2, big(29))
+        mk(b2, big(29))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        rep = self.check_xlsx(self.make_marked(rows, {b1: "1", b2: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        real_rename = move_engine.os.rename
+
+        def flaky(src, dst):
+            if src == b1:
+                raise OSError(13, "denied")
+            return real_rename(src, dst)
+
+        move_engine.os.rename = flaky
+        try:
+            res = self.execute_check(rep["check_id"])
+        finally:
+            move_engine.os.rename = real_rename
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertEqual(len(res["failed"]), 1, res)
+        self.assertEqual(res["failed"][0]["path"], b1)
+        self.assertFalse(os.path.exists(b2))  # успешно перемещён
+        self.assertTrue(os.path.isfile(a2))   # оригинал на месте
+        self.assertTrue(os.path.isfile(b1))   # не перемещён из-за ошибки
+        log = open(os.path.join(self.src, move_engine.SERVICE_BIN,
+                                "!DEDUP-LOG.txt"), "rb").read().decode("utf-8-sig")
+        self.assertIn("ПЕРЕМЕЩЁН", log)
+        self.assertIn("ОШИБКА", log)
+        code, hist = self.req("GET", "/api/history")
+        statuses = {e["source_path"]: e["status"] for e in hist["events"]}
+        self.assertEqual(statuses.get(b1), "error")
+        self.assertEqual(statuses.get(b2), "moved")
+
+    def test_batch_error_single_generic_record(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(30))
+        mk(b, big(30))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1", b: "1"}))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"])
+        # корзина существует как файл — подготовка партии невозможна
+        with open(os.path.join(self.src, move_engine.SERVICE_BIN), "wb") as f:
+            f.write(b"x")
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 0)
+        self.assertEqual(len(res["failed"]), 0)
+        self.assertEqual(len(res["batch_errors"]), 1)
+        code, hist = self.req("GET", "/api/history")
+        self.assertEqual(len(hist["events"]), 1)
+        self.assertEqual(hist["events"][0]["status"], "batch_error")
+        self.assertTrue(os.path.isfile(a) and os.path.isfile(b))
+
+    def test_service_files_excluded_from_index_and_hash(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(31))
+        mk(b, big(31))
+        # служебные файлы и корзина с "дубликатом" не должны индексироваться
+        mk(os.path.join(self.src, "a", "!DEDUP.txt"), b"note")
+        mk(os.path.join(self.src, "a", "!DEDUP-LOG.txt"), b"log")
+        binroot = os.path.join(self.src, move_engine.SERVICE_BIN)
+        mk(os.path.join(binroot, "x", "f.bin"), big(31))
+        self.add_source()
+        res = self.scan()
+        g = [x for x in res["groups"] if x["name"] == "f.bin"][0]
+        self.assertEqual(g["count"], 2)
+        self.assertIsNone(server.STORE.get_file(os.path.join(self.src, "a", "!DEDUP.txt")))
+        self.assertIsNone(server.STORE.get_file(os.path.join(binroot, "x", "f.bin")))
+
+    # ---- генератор и API тестовых данных ----
+
+    def test_testdata_generator_and_api(self):
+        target = os.path.join(self.case, "testdata")
+        os.makedirs(target)
+        code, res = self.req("POST", "/api/testdata/generate", {"path": target})
+        self.assertEqual(code, 200, res)
+        self.assertTrue(os.path.isdir(res["files_dir"]))
+        self.assertTrue(os.path.isdir(res["dirs_dir"]))
+        self.assertTrue(os.path.isfile(os.path.join(target, testdata.MARKER)))
+        # детерминированность содержимого и mtime
+        p1 = os.path.join(res["files_dir"], "01-normal", "a", "photo.jpg")
+        p2 = os.path.join(res["files_dir"], "01-normal", "b", "photo.jpg")
+        self.assertEqual(open(p1, "rb").read(), open(p2, "rb").read())
+        self.assertEqual(int(os.stat(p1).st_mtime), int(os.stat(p2).st_mtime))
+        self.assertTrue(os.path.isfile(os.path.join(
+            res["files_dir"], "01-normal", "a", "photo.jpg")))
+        # повтор без overwrite — ошибка
+        code, err = self.req("POST", "/api/testdata/generate", {"path": target})
+        self.assertEqual(code, 409, err)
+        # overwrite с маркером — успех
+        code, res2 = self.req("POST", "/api/testdata/generate",
+                              {"path": target, "overwrite": True})
+        self.assertEqual(code, 200, res2)
+        # чек-лист доступен
+        code, _hdr, raw = self.raw_get("/api/testdata/checklist")
+        self.assertEqual(code, 200)
+        self.assertIn("Чек-лист", raw.decode("utf-8")[:200])

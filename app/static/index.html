@@ -47,18 +47,13 @@
     <div class="hint" id="db-check-warn" hidden></div>
   </section>
 
-  <!-- Экспорт -->
-  <div class="exportbar">
-    <button class="btn" id="export-csv">Экспорт CSV</button>
-    <button class="btn" id="export-json">Экспорт JSON</button>
-    <span class="hint">результаты текущего поиска (файлы и/или каталоги); файл скачается в браузер</span>
-  </div>
-
   <!-- Вкладки-закладки единой секции -->
   <div class="tabswrap">
     <nav class="tabs">
       <button class="tab active" data-tab="file">Дубликаты файлов</button>
       <button class="tab" data-tab="dir">Дубликаты каталогов</button>
+      <button class="tab" data-tab="delete">Удаление</button>
+      <button class="tab" data-tab="history">История</button>
       <button class="tab" data-tab="settings">Настройки</button>
     </nav>
 
@@ -69,6 +64,7 @@
           <input type="number" id="file-min" value="1" min="0" step="0.1">
         </label>
         <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
+        <button class="btn" id="file-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
         <button class="btn" id="file-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
         <button class="btn" id="file-check" title="Точечная сверка найденных групп с диском">Проверить актуальность найденных</button>
         <button class="btn danger" id="file-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
@@ -89,6 +85,7 @@
           <input type="number" id="dir-min" value="1" min="0" step="0.1">
         </label>
         <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
+        <button class="btn" id="dir-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
         <button class="btn" id="dir-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
         <button class="btn" id="dir-check" title="Точечная сверка найденных групп с диском">Проверить актуальность найденных</button>
         <button class="btn danger" id="dir-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
@@ -107,10 +104,57 @@
       <div class="results" id="dir-results"></div>
     </section>
 
+    <!-- Вкладка: удаление (перемещение в корзину) -->
+    <section class="card tabpanel" id="tab-delete" hidden>
+      <h2>Удаление</h2>
+      <div class="controls">
+        <input type="file" id="move-file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+        <button class="btn" id="move-upload">Загрузить файл</button>
+        <span class="hint" id="move-filename">файл не загружен</span>
+      </div>
+      <div class="controls">
+        <button class="btn" id="move-check" disabled>Проверить файл</button>
+        <button class="btn danger" id="move-execute" disabled>Переместить в корзину</button>
+      </div>
+      <div class="hint">Программа ничего не удаляет безвозвратно: помеченные файлы и каталоги атомарно перемещаются в корзину <code>&lt;корень источника&gt;/!DEDUP-RECYCLE-BIN/&lt;партия&gt;/&lt;путь&gt;</code>. Место на диске освободится только после ручной очистки корзины через File Station или иным способом.</div>
+      <div class="progress" id="move-progress" hidden>
+        <div class="bar"><div class="bar-fill indet"></div></div>
+        <div class="ptext"><span id="move-ptext"></span>
+          <button class="btn small" id="move-slot">Остановить</button></div>
+      </div>
+      <div id="move-report"></div>
+    </section>
+
+    <!-- Вкладка: история перемещений -->
+    <section class="card tabpanel" id="tab-history" hidden>
+      <h2>История</h2>
+      <div class="controls">
+        <label>Статус
+          <select id="history-status">
+            <option value="">все</option>
+            <option value="moved">перемещено</option>
+            <option value="error">ошибка</option>
+            <option value="batch_error">ошибка партии</option>
+          </select>
+        </label>
+        <button class="btn" id="history-refresh">Обновить</button>
+        <span class="hint" id="history-count"></span>
+      </div>
+      <div class="hint">Журнал хранится в <code>!DEDUP-LOG.txt</code> в корне корзины каждого источника и дублируется в базе данных приложения.</div>
+      <div class="historywrap"><table class="htable" id="history-table">
+        <thead><tr>
+          <th>Дата и время</th><th>Партия</th><th>Статус</th><th>Тип</th>
+          <th>Откуда</th><th>Куда / причина</th><th>Оригиналы</th><th>Предупреждения</th>
+        </tr></thead>
+        <tbody id="history-body"></tbody>
+      </table></div>
+    </section>
+
     <!-- Вкладка: настройки -->
     <section class="card tabpanel" id="tab-settings" hidden>
       <h2>Настройки</h2>
       <div class="hint" id="ver-line"></div>
+      <div class="hint">Снимки экспорта для проверки XLSX хранятся в: <code id="exports-dir"></code> (папку можно чистить вручную).</div>
       <div class="controls">
         <button class="btn primary" id="btn-update">Загрузить новую версию</button>
       </div>
@@ -120,6 +164,14 @@
         приложение на месте. Если перезапуск не случится — перезапустите
         контейнер в DSM; прежний код лежит в <code>/config/app/prev</code>,
         вернуть его можно копированием файлов через File Station.</div>
+
+      <h2 style="margin-top:22px">Тестовые данные</h2>
+      <div class="hint">Создаёт в выбранной папке подпапки <code>acceptance-files/</code> и <code>acceptance-dirs/</code> с наборами для ручной приёмки. Выберите смонтированный тестовый источник (папка должна быть доступна для записи).</div>
+      <div class="controls">
+        <button class="btn" id="btn-testdata">Создать тестовый набор</button>
+        <a class="btn" id="testdata-checklist" href="/api/testdata/checklist" target="_blank" rel="noopener">Чек-лист приёмки</a>
+      </div>
+      <div class="hint" id="testdata-status"></div>
     </section>
   </div>
 
@@ -148,6 +200,19 @@
       <span class="spacer"></span>
       <button class="btn" id="picker-cancel">Отмена</button>
       <button class="btn primary" id="picker-select">Выбрать эту папку</button>
+    </div>
+  </div>
+</div>
+
+<!-- Универсальное окно подтверждения (предупреждения/итоговое) -->
+<div class="modal" id="confirm-modal" hidden>
+  <div class="modal-box confirm-box" id="confirm-box">
+    <h3 id="confirm-title"></h3>
+    <div id="confirm-body" class="confirm-body"></div>
+    <div class="modal-actions">
+      <span class="spacer"></span>
+      <button class="btn" id="confirm-cancel">Отмена</button>
+      <button class="btn danger" id="confirm-ok"></button>
     </div>
   </div>
 </div>

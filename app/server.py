@@ -20,14 +20,13 @@
               (переключение происходит на старте, если процесс от root)
 """
 
-import csv
 import errno
 import hashlib
-import io
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -43,14 +42,21 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
 TASKS_LIMIT = 50            # сколько задач храним в памяти
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+
+import move_engine  # noqa: E402
+import testdata  # noqa: E402
+import xlsx_io  # noqa: E402
 
 
 def log(msg):
@@ -119,8 +125,9 @@ def rss_mb():
 # раз (launcher), все обновления — кнопкой в «Настройках»: скачать в
 # staging → проверить (compile+import) → бэкап кода в prev → swap → execv.
 GH_RAW = "https://raw.githubusercontent.com/mdugaev/dedup2/main/app/"
-DEFAULT_FILES = ("server.py", "static/app.js", "static/index.html",
-                 "static/style.css")
+DEFAULT_FILES = ("server.py", "xlsx_io.py", "move_engine.py", "testdata.py",
+                 "acceptance_checklist.md",
+                 "static/app.js", "static/index.html", "static/style.css")
 HB_INTERVAL = 60        # хартбит журнала: строка не реже раза в минуту
 RESTART_DELAY = 1.0     # пауза перед execv — дать ответу дойти до клиента
 
@@ -300,6 +307,12 @@ class Store:
                     "CREATE INDEX IF NOT EXISTS ix_dirs_name ON dirs (name, size)")
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT)")
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS move_history ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, batch_id TEXT, "
+                    "status TEXT, item_type TEXT, source_path TEXT, dest_path TEXT, "
+                    "originals TEXT, warnings TEXT, reason TEXT, source_root TEXT, "
+                    "export_id TEXT, row_id TEXT, log_written INTEGER)")
         except (OSError, sqlite3.Error) as e:
             log("ВНИМАНИЕ: база %s недоступна (%s) — настройки не будут сохраняться" % (path, e))
             self._fallback_memory()
@@ -357,6 +370,12 @@ class Store:
             self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
             self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
             self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
+            self._conn.execute(
+                "CREATE TABLE move_history ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, batch_id TEXT, "
+                "status TEXT, item_type TEXT, source_path TEXT, dest_path TEXT, "
+                "originals TEXT, warnings TEXT, reason TEXT, source_root TEXT, "
+                "export_id TEXT, row_id TEXT, log_written INTEGER)")
 
     def _ensure_schema(self):
         """Идемпотентная миграция: БД, созданной старой версией, могут не
@@ -828,6 +847,48 @@ class Store:
                                "nsig = NULL")
             self._conn.commit()
 
+    # ---- история перемещений (зеркало !DEDUP-LOG.txt) ----
+
+    def history_add(self, ev):
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO move_history (ts, batch_id, status, item_type, "
+                "source_path, dest_path, originals, warnings, reason, source_root, "
+                "export_id, row_id, log_written) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ev.get("ts"), ev.get("batch_id"), ev.get("status"),
+                 ev.get("item_type"), ev.get("source_path"), ev.get("dest_path"),
+                 json.dumps(ev.get("originals") or [], ensure_ascii=False),
+                 json.dumps(ev.get("warnings") or [], ensure_ascii=False),
+                 ev.get("reason"), ev.get("source_root"), ev.get("export_id"),
+                 ev.get("row_id"), 1 if ev.get("log_written") else 0))
+            self._conn.commit()
+
+    def history_list(self, limit=2000):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, ts, batch_id, status, item_type, source_path, "
+                "dest_path, originals, warnings, reason, source_root, export_id, "
+                "row_id, log_written FROM move_history "
+                "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        out = []
+        for r in rows:
+            try:
+                originals = json.loads(r[7]) if r[7] else []
+            except (TypeError, ValueError):
+                originals = []
+            try:
+                warnings = json.loads(r[8]) if r[8] else []
+            except (TypeError, ValueError):
+                warnings = []
+            out.append({
+                "id": r[0], "ts": r[1], "batch_id": r[2], "status": r[3],
+                "item_type": r[4], "source_path": r[5], "dest_path": r[6],
+                "originals": originals, "warnings": warnings,
+                "reason": r[9], "source_root": r[10], "export_id": r[11],
+                "row_id": r[12], "log_written": bool(r[13]),
+            })
+        return out
+
     def set_meta(self, key, value):
         self._exec("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?,?)",
                    (key, json.dumps(value)))
@@ -969,6 +1030,8 @@ def make_excluder(excludes):
     ex = list(excludes)
 
     def excluded(path):
+        if move_engine.is_service_path(path):
+            return True
         for e in ex:
             base = e if e.endswith("/") else e + "/"
             if path == e or path.startswith(base):
@@ -1084,6 +1147,10 @@ def walk_index(sources, excludes, st, cancel, local=False):
         for ent in entries:
             try:
                 if ent.is_symlink():
+                    continue
+                # Служебные имена (!DEDUP.txt, !DEDUP-LOG.txt, корзина)
+                # не индексируются и не участвуют в подписях каталогов.
+                if move_engine.is_service_name(ent.name):
                     continue
                 if ent.is_dir(follow_symlinks=False):
                     if not excluded(ent.path):
@@ -1810,6 +1877,8 @@ def _subtree_sig_disk(path, excluded):
         try:
             if ent.is_symlink():
                 continue
+            if move_engine.is_service_name(ent.name):
+                continue
             rel = ent.path[len(base) + 1:]
             if ent.is_dir(follow_symlinks=False):
                 if excluded(ent.path):
@@ -2094,6 +2163,98 @@ _LAST_LOCK = threading.Lock()
 # и сервером при отсутствии сохранённых значений)
 DEFAULT_SHARED = {"use_date": True, "use_hash": False, "hash_mb": 1}
 
+# Состояние вкладки «Удаление»: один загруженный XLSX и один проверенный
+# план. Хранится в памяти процесса (после перезапуска файл загружается заново).
+MOVE_STATE = {"upload": None, "checked": None}
+_MOVE_LOCK = threading.Lock()
+
+
+def _current_hash_mb():
+    shared = STORE.get_setting("shared")
+    shared = shared if isinstance(shared, dict) else {}
+    try:
+        mb = int(shared.get("hash_mb", DEFAULT_SHARED["hash_mb"]))
+    except (TypeError, ValueError, OverflowError):
+        mb = DEFAULT_SHARED["hash_mb"]
+    return mb if mb >= 1 else DEFAULT_SHARED["hash_mb"]
+
+
+def _move_check_task(t):
+    """Задача «Проверить файл»: читает XLSX и диск, ничего не меняет."""
+    try:
+        report, plan = move_engine.check_move(
+            t, STORE, t["upload"], t["hash_mb"], t["sources"], t["excludes"],
+            make_excluder(t["excludes"]),
+            lambda p, ex: _subtree_sig_disk(p, ex))
+    except move_engine.MoveCancelled:
+        raise Cancelled()
+    if report.get("can_move"):
+        with _MOVE_LOCK:
+            # проверка действительна только для текущего загруженного файла
+            up = MOVE_STATE.get("upload")
+            if up and up.get("upload_id") == report.get("upload_id"):
+                MOVE_STATE["checked"] = {
+                    "check_id": report["check_id"],
+                    "upload_id": up["upload_id"],
+                    "upload_sha256": up["sha256"],
+                    "hash_mb": t["hash_mb"],
+                    "sources": list(t["sources"]),
+                    "excludes": list(t["excludes"]),
+                    "plan": plan,
+                    "report": report,
+                    "checked_at": time.time(),
+                }
+    return report
+
+
+def _refresh_index_after_moves(moved):
+    """Убрать перемещённые пути из индекса и обновить родителей/счётчики."""
+    if not moved:
+        return
+    st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+    cancel = threading.Event()
+    parents = set()
+    for m in moved:
+        p = m["path"]
+        try:
+            if m["kind"] == "dir":
+                STORE.drop_path(p)
+            else:
+                STORE.delete_file(p)
+            STORE.invalidate_ancestors(p)
+        except sqlite3.Error as e:
+            log("ВНИМАНИЕ: не удалось убрать %s из индекса: %s" % (p, e))
+        parents.add(os.path.dirname(p.rstrip("/")) or "/")
+    for parent in sorted(parents):
+        if parent == "/" or move_engine.is_service_path(parent):
+            continue
+        try:
+            if os.path.isdir(parent) and not os.path.islink(parent):
+                walk_index([parent], STORE.list("excludes"), st, cancel,
+                           local=True)
+                STORE.refresh_agg_chain(parent)
+        except Exception as e:
+            log("ВНИМАНИЕ: локальное обновление индекса %s не удалось: %s"
+                % (parent, e))
+    try:
+        STORE.refresh_stats()
+    except sqlite3.Error as e:
+        log("ВНИМАНИЕ: не удалось обновить счётчики индекса: %s" % e)
+    with _LAST_LOCK:
+        for k in LAST_RESULTS:
+            if LAST_RESULTS[k].get("scan"):
+                LAST_RESULTS[k]["stale"] = True
+
+
+def _move_exec_task(t):
+    """Задача «Переместить в корзину»: выполняет замороженный план."""
+    try:
+        result = move_engine.execute_moves(t, STORE, t["plan"], log_fn=log)
+    except move_engine.MoveCancelled:
+        raise Cancelled()
+    _refresh_index_after_moves(result.get("moved") or [])
+    return result
+
 
 def _draft_scope_ok(payload):
     """H6: область черновика (источники+исключения на момент паузы)
@@ -2133,7 +2294,9 @@ def create_task(kind, verify_of=None):
 
 
 def public_task(t):
-    return {k: v for k, v in t.items() if k not in ("cancel", "pause", "fn", "resume")}
+    return {k: v for k, v in t.items()
+            if k not in ("cancel", "pause", "fn", "resume", "upload", "plan",
+                         "sources", "excludes")}
 
 
 def _any_running():
@@ -2148,7 +2311,9 @@ def _worker(fn, task):
     try:
         task["result"] = fn(task)
         task["state"] = "done"
-        base = task["kind"].split("_", 1)[1]
+        kind_name = task["kind"]
+        is_scan = kind_name.startswith("scan_") and "_" in kind_name
+        base = kind_name.split("_", 1)[1] if "_" in kind_name else kind_name
         # M8 (частично): история задач для клиента — метаданные (poll только
         # активной задачи, /api/state — метаданные). Полные результаты
         # завершённых задач истории освобождаем: в памяти остаются последний
@@ -2159,21 +2324,21 @@ def _worker(fn, task):
                 if tid != task["id"] and t["kind"] == task["kind"] \
                         and t.get("result") is not None:
                     t["result"] = None
-        if not task.get("refresh_only"):
+        if is_scan and not task.get("refresh_only"):
             # M6: служебное обновление индекса не затирает последний результат
             with _LAST_LOCK:
                 LAST_RESULTS[base]["scan"] = task["result"]
                 LAST_RESULTS[base]["params"] = task.get("params")
                 LAST_RESULTS[base]["stale"] = False
             STORE.delete_paused(base)
-        else:
+        elif is_scan:
             # M6/M7: refresh_only только обновил индекс — прежний результат
             # остаётся, но помечается устаревшим (данные могли измениться)
             with _LAST_LOCK:
                 if LAST_RESULTS[base].get("scan"):
                     LAST_RESULTS[base]["stale"] = True
     except Paused as p:
-        base = task["kind"].split("_", 1)[1]
+        base = task["kind"].split("_", 1)[1] if "_" in task["kind"] else task["kind"]
         STORE.save_paused(base, task["kind"], task.get("params") or {},
                           {"ckpt": p.ckpt,
                            # H6: черновик привязан к области поиска —
@@ -2365,8 +2530,61 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/export":
             if method == "GET":
-                return self._export(qs.get("format", ["csv"])[0])
+                return self._export(qs.get("kind", [None])[0])
             return self._err(405, "метод не поддерживается")
+
+        if p == "/api/move/upload":
+            if method != "POST":
+                return self._err(405, "метод не поддерживается")
+            return self._move_upload(qs)
+
+        if p == "/api/move/check":
+            if method != "POST":
+                return self._err(405, "метод не поддерживается")
+            return self._move_check()
+
+        if p == "/api/move/execute":
+            if method != "POST":
+                return self._err(405, "метод не поддерживается")
+            return self._move_execute()
+
+        if p == "/api/history":
+            if method != "GET":
+                return self._err(405, "метод не поддерживается")
+            try:
+                limit = int(qs.get("limit", ["2000"])[0])
+            except (TypeError, ValueError):
+                limit = 2000
+            limit = max(1, min(limit, 10000))
+            try:
+                events = STORE.history_list(limit)
+            except sqlite3.Error as e:
+                return self._err(500, "не удалось прочитать историю: %s" % e)
+            return self._json(200, {"events": events, "count": len(events)})
+
+        if p == "/api/testdata/generate":
+            if method != "POST":
+                return self._err(405, "метод не поддерживается")
+            return self._testdata_generate()
+
+        if p == "/api/testdata/checklist":
+            if method != "GET":
+                return self._err(405, "метод не поддерживается")
+            try:
+                with open(os.path.join(APP_DIR, "acceptance_checklist.md"),
+                          "r", encoding="utf-8") as f:
+                    body = f.read()
+            except OSError as e:
+                return self._err(404, "чек-лист недоступен: %s" % e)
+            self.send_response(200)
+            data = body.encode("utf-8")
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
 
         if p in ("/api/sources", "/api/excludes"):
             table = "sources" if p == "/api/sources" else "excludes"
@@ -2382,6 +2600,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isdir(norm):
                     return self._err(400, "папка не существует: %s" % norm)
                 if table == "sources":
+                    if move_engine.is_service_path(norm):
+                        return self._err(400, "служебный каталог/корзина не может быть источником: %s" % norm)
                     # M8: перекрытие через симлинки — один реальный каталог
                     # не должен индексироваться дважды (lexically вложенные
                     # источники допустимы: обход защищает полем entered)
@@ -2637,6 +2857,7 @@ class Handler(BaseHTTPRequestHandler):
                 "code_path": os.path.join(APP_DIR, "server.py"),
                 "code_mtime": int(os.path.getmtime(os.path.join(APP_DIR, "server.py"))),
                 "settings": settings,
+                "exports_dir": move_engine.exports_dir(STORE),
                 "tasks": tasks, "drafts": drafts,
                 "index": {"files": stats["files"], "dirs": stats["dirs"],
                           "last_walk": STORE.get_meta("last_walk"),
@@ -2692,115 +2913,242 @@ class Handler(BaseHTTPRequestHandler):
         parent = None if p == "/" else (os.path.dirname(p.rstrip("/")) or "/")
         return self._json(200, {"path": p, "parent": parent, "dirs": full, "truncated": truncated})
 
-    # ---- экспорт результатов ----
+    # ---- экспорт результатов (XLSX для разметки) ----
 
-    CSV_HEADER = ["exported_at", "kind", "group_id", "group_name", "group_size_bytes",
-                  "group_date", "min_size_mb", "use_date", "use_hash", "hash_mb",
-                  "verified", "member_path", "member_size_bytes", "member_files_count",
-                  "member_mtime", "hash", "hash_prefix_mb", "match_count", "note",
-                  "ignore_names", "basis", "verified_at", "stale"]
-
-    @staticmethod
-    def _csv_basis(kind, params, has_hash):
-        """M7: основание совпадения группы — явные компоненты вместо совета
-        «группируйте по хэшу»: префиксный хэш может совпасть у разных
-        групп, без хэша совпадение слабее, чем кажется по size."""
-        parts = []
-        if kind == "dir" and params.get("ignore_names"):
-            parts.append("size")
-            parts.append("date" if params.get("use_date") else "names+sizes(sig)")
-        else:
-            parts.append("name")
-            parts.append("size")
-            if params.get("use_date"):
-                parts.append("date")
-        if has_hash:
-            parts.append("hash")
-        return "+".join(parts)
-
-    def _csv_verified_at(self, kind, paths):
-        """M7: время проверки группы — максимум времени последней записи
-        members (обновление индекса или пересчёт хэша). Пусто — группа
-        не проверена (быстрый режим без хэша)."""
-        if not paths:
-            return ""
-        table = "files" if kind == "file" else "dirs"
-        best = None
-        for i in range(0, len(paths), 500):
-            chunk = paths[i:i + 500]
-            q = ("SELECT MAX(updated) FROM %s WHERE path IN (%s)"
-                 % (table, ",".join("?" * len(chunk))))
-            (u,) = STORE.q(q, chunk)[0]
-            if u is not None and (best is None or u > best):
-                best = u
-        if best is None:
-            return ""
-        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(best))
-
-    def _export(self, fmt):
-        if fmt not in ("csv", "json"):
-            return self._err(400, "format должен быть csv или json")
+    def _export(self, kind):
+        if kind not in ("file", "dir"):
+            return self._err(400, "kind должен быть file или dir")
         with _LAST_LOCK:
-            snap = {k: {"scan": v["scan"], "params": v["params"],
-                        "stale": v.get("stale", False)}
-                    for k, v in LAST_RESULTS.items() if v["scan"]}
-        if not snap:
-            return self._err(400, "нет результатов для экспорта — сначала выполните поиск")
+            slot = LAST_RESULTS.get(kind) or {}
+            scan = slot.get("scan")
+            params = dict(slot.get("params") or {})
+            stale = bool(slot.get("stale"))
+        if not scan:
+            return self._err(400, "нет результата сканирования этой вкладки — сначала выполните поиск")
         ts = time.strftime("%Y%m%d-%H%M%S")
         exported_at = time.strftime("%Y-%m-%dT%H:%M:%S")
-        if fmt == "json":
-            body = json.dumps({"exported_at": exported_at, "results": snap},
-                              ensure_ascii=False).encode("utf-8")
-            ctype = "application/json; charset=utf-8"
-            fname = "dedup-export-%s.json" % ts
-        else:
-            buf = io.StringIO()
-            w = csv.writer(buf)
-            w.writerow(self.CSV_HEADER)
-            for kind in ("file", "dir"):
-                slot = snap.get(kind)
-                if not slot:
-                    continue
-                params = slot["params"] or {}
-                stale = "yes" if slot.get("stale") else "no"
-                for gi, g in enumerate(slot["scan"]["groups"]):
-                    h = g.get("hash", "")
-                    prefix_mb = params.get("hash_mb", "") if (params.get("use_hash") and h) else ""
-                    base = [exported_at, kind, gi, g["name"], g["size"],
-                            g["date"] if g["date"] is not None else "",
-                            params.get("min_size_mb", ""), params.get("use_date", ""),
-                            params.get("use_hash", ""), params.get("hash_mb", ""),
-                            "yes" if h else "no"]
-                    if kind == "file":
-                        entries = [(f["path"], f["size"], "", f["mtime"])
-                                   for f in (g.get("all_files") or g["files"])]
-                    else:
-                        entries = [(m["path"], m["size"], m["files"], m["mtime"])
-                                   for m in g["members"]]
-                    basis = self._csv_basis(kind, params, bool(h))
-                    verified_at = (self._csv_verified_at(kind, [e[0] for e in entries])
-                                   if h else "")
-                    for path, size, cnt, mtime in entries:
-                        w.writerow(base + [path, size, cnt, mtime, h, prefix_mb,
-                                           g["count"], "",
-                                           params.get("ignore_names", ""),
-                                           basis, verified_at, stale])
-                    for e in g.get("errors", []):
-                        w.writerow(base + [e["path"], "", "", "", "", "", "",
-                                           e["error"],
-                                           params.get("ignore_names", ""),
-                                           basis, verified_at, stale])
-            body = ("\ufeff" + buf.getvalue()).encode("utf-8")
-            ctype = "text/csv; charset=utf-8"
-            fname = "dedup-export-%s.csv" % ts
+        export_id = "%s-%s" % (ts, secrets.token_hex(3))
+        stale_note = "Результат сканирования устарел (индекс обновлён после поиска)." if stale else ""
+        rows = []
+        snap_rows = []
+        row_idx = 0
+        dir_sig_cache = {}
+        for gi, g in enumerate(scan.get("groups", [])):
+            gid = "%s-%d" % (kind, gi)
+            glabel = "%d — %s" % (gi + 1, g.get("name", ""))
+            if kind == "file":
+                entries = [(f["path"], f.get("size"), "", f.get("mtime"))
+                           for f in (g.get("all_files") or g.get("files") or [])]
+            else:
+                entries = [(m["path"], m.get("size"), m.get("files"), m.get("mtime"))
+                           for m in (g.get("members") or [])]
+            for path, size, cnt, mtime in entries:
+                row_idx += 1
+                rid = "%s:r%06d" % (export_id, row_idx)
+                dsig = None
+                if kind == "dir":
+                    if path not in dir_sig_cache:
+                        try:
+                            sig = _subtree_sig_index(path)
+                            dir_sig_cache[path] = (move_engine.sig_digest(sig)
+                                                   if sig is not None else None)
+                        except Exception:
+                            dir_sig_cache[path] = None
+                    dsig = dir_sig_cache[path]
+                srow = {
+                    "row_id": rid, "kind": kind, "group_id": gid,
+                    "group_label": glabel, "path": path,
+                    "size": int(size) if size is not None else None,
+                    "files_count": cnt if cnt not in (None, "") else None,
+                    "mtime": int(mtime) if mtime is not None else None,
+                    "note": stale_note, "is_error": False, "dir_sig": dsig,
+                }
+                snap_rows.append(srow)
+                rows.append([
+                    "", path, "Файл" if kind == "file" else "Каталог",
+                    glabel,
+                    move_engine.human_size(size) if size is not None else "",
+                    str(cnt) if cnt not in (None, "") else "",
+                    rid, stale_note,
+                ])
+            for e in g.get("errors", []) or []:
+                row_idx += 1
+                rid = "%s:r%06d" % (export_id, row_idx)
+                path = e.get("path", "")
+                note = ("ошибка: " + str(e.get("error", "")))
+                if stale_note:
+                    note = stale_note + " " + note
+                srow = {
+                    "row_id": rid, "kind": kind, "group_id": gid,
+                    "group_label": glabel, "path": path,
+                    "size": None, "files_count": None, "mtime": None,
+                    "note": note, "is_error": True, "dir_sig": None,
+                }
+                snap_rows.append(srow)
+                rows.append([
+                    "", path, "Файл" if kind == "file" else "Каталог",
+                    glabel, "", "", rid, note,
+                ])
+        snapshot = {
+            "version": 1, "export_id": export_id, "created_at": time.time(),
+            "exported_at": exported_at, "kind": kind, "params": params,
+            "stale": stale, "rows": snap_rows,
+        }
+        try:
+            move_engine.save_snapshot(STORE, snapshot)
+        except OSError as e:
+            log("ошибка сохранения снимка экспорта: %s" % e)
+            return self._err(500, "не удалось сохранить снимок экспорта в %s: %s"
+                             % (move_engine.exports_dir(STORE), e))
+        try:
+            body = xlsx_io.write_workbook(
+                move_engine.EXPORT_HEADERS, rows,
+                sheet_name="Файлы" if kind == "file" else "Каталоги",
+                col_widths=[36, 52, 10, 30, 12, 9, 26, 44])
+        except xlsx_io.XlsxError as e:
+            return self._err(400, str(e))
+        fname = "dedup-scan-%s-%s.xlsx" % (kind, ts)
         self.send_response(200)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type",
+                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+        log("экспорт сканирования %s: %d строк, %s" % (kind, len(rows), export_id))
+
+    # ---- удаление/перемещение: загрузка, проверка, выполнение ----
+
+    def _move_upload(self, qs):
+        if _any_running():
+            return self._err(409, "индекс занят: выполняется задача")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n <= 0:
+            return self._err(400, "пустой файл")
+        if n > MAX_UPLOAD_BYTES:
+            return self._err(413, "файл слишком большой (максимум %d МБ)"
+                             % (MAX_UPLOAD_BYTES // ONE_MB))
+        try:
+            data = self.rfile.read(n)
+        except Exception as e:
+            return self._err(400, "не удалось прочитать файл: %s" % e)
+        if len(data) != n:
+            return self._err(400, "файл загружен не полностью")
+        filename = (qs.get("filename", [""])[0] or "upload.xlsx").replace("\\", "/")
+        filename = os.path.basename(filename)[:255] or "upload.xlsx"
+        if not filename.lower().endswith(".xlsx"):
+            return self._err(400, "принимается только файл .xlsx")
+        upload_id = secrets.token_hex(8)
+        up = {"upload_id": upload_id, "filename": filename, "bytes": data,
+              "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+              "uploaded_at": time.time()}
+        with _MOVE_LOCK:
+            MOVE_STATE["upload"] = up
+            MOVE_STATE["checked"] = None
+        log("загружен файл разметки: %s (%d байт)" % (filename, len(data)))
+        return self._json(200, {"ok": True, "upload_id": upload_id,
+                                "filename": filename, "size": len(data),
+                                "sha256": up["sha256"]})
+
+    def _move_check(self):
+        body = self._read_json()
+        if body is None:
+            return self._err(400, "некорректный JSON")
+        upload_id = body.get("upload_id")
+        with _MOVE_LOCK:
+            up = MOVE_STATE.get("upload")
+            if not up or up.get("upload_id") != upload_id:
+                return self._err(404, "загруженный файл не найден — загрузите XLSX заново")
+            up = dict(up)
+            MOVE_STATE["checked"] = None
+        mb = _current_hash_mb()
+        if body.get("hash_mb") is not None:
+            try:
+                mb = int(body.get("hash_mb"))
+            except (TypeError, ValueError, OverflowError):
+                return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
+            if mb < 1:
+                return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
+            # текущая настройка N МБ сохраняется — проверка и последующее
+            # перемещение используют одно и то же значение
+            shared = STORE.get_setting("shared")
+            shared = dict(shared) if isinstance(shared, dict) else dict(DEFAULT_SHARED)
+            shared["hash_mb"] = mb
+            STORE.save_setting("shared", shared)
+        sources = STORE.list("sources")
+        excludes = STORE.list("excludes")
+        with _TASKS_LOCK:
+            if any(t["state"] == "running" for t in TASKS.values()):
+                return self._err(409, "индекс занят: выполняется задача — дождитесь завершения")
+            task = _create_task_locked("move_check")
+            task["upload"] = up
+            task["hash_mb"] = mb
+            task["sources"] = sources
+            task["excludes"] = excludes
+            task["fn"] = _move_check_task
+        log("проверка файла разметки: %s, N=%d МБ" % (up["filename"], mb))
+        start_thread(_move_check_task, task)
+        return self._json(200, {"id": task["id"]})
+
+    def _move_execute(self):
+        body = self._read_json()
+        if body is None:
+            return self._err(400, "некорректный JSON")
+        check_id = body.get("check_id")
+        with _MOVE_LOCK:
+            checked = MOVE_STATE.get("checked")
+            if not checked or checked.get("check_id") != check_id:
+                return self._err(409, "проверка устарела или не найдена — проверьте файл заново")
+            if checked.get("hash_mb") != _current_hash_mb():
+                return self._err(409, "настройка N МБ изменилась — проверьте файл заново")
+            cur_sources = sorted(STORE.list("sources"))
+            cur_excludes = sorted(STORE.list("excludes"))
+            plan = checked["plan"]
+            if sorted(plan.get("sources") or []) != cur_sources \
+                    or sorted(plan.get("excludes") or []) != cur_excludes:
+                return self._err(409, "источники или исключения изменились — проверьте файл заново")
+            up = MOVE_STATE.get("upload")
+            if not up or up.get("upload_id") != checked.get("upload_id"):
+                return self._err(409, "загруженный файл изменился — проверьте файл заново")
+            with _TASKS_LOCK:
+                if any(t["state"] == "running" for t in TASKS.values()):
+                    return self._err(409, "индекс занят: выполняется задача — дождитесь завершения")
+                task = _create_task_locked("move_exec")
+                task["plan"] = plan
+                task["fn"] = _move_exec_task
+            MOVE_STATE["checked"] = None
+        n = len(plan.get("targets") or [])
+        log("запуск перемещения в корзину: объектов=%d, партия будет создана при выполнении" % n)
+        start_thread(_move_exec_task, task)
+        return self._json(200, {"id": task["id"]})
+
+    def _testdata_generate(self):
+        if _any_running():
+            return self._err(409, "индекс занят: выполняется задача")
+        body = self._read_json()
+        if body is None:
+            return self._err(400, "некорректный JSON")
+        try:
+            target = normalize_path(body.get("path"))
+        except ValueError as e:
+            return self._err(400, str(e))
+        if not os.path.isdir(target):
+            return self._err(400, "папка не существует: %s" % target)
+        if move_engine.is_service_path(target):
+            return self._err(400, "нельзя генерировать данные в служебной папке")
+        try:
+            res = testdata.generate(target, overwrite=bool(body.get("overwrite")))
+        except testdata.TestDataError as e:
+            return self._err(409, str(e))
+        except OSError as e:
+            return self._err(500, "не удалось создать тестовые данные: %s" % e)
+        log("создан тестовый набор для приёмки: %s" % target)
+        return self._json(200, {"ok": True, "path": target, **res})
 
     def _scan_start(self):
         body = self._read_json()
