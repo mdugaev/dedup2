@@ -50,7 +50,7 @@ BENCH_CHUNK = 4 * ONE_MB    # блок чтения диагностики по�
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
 TASKS_LIMIT = 50            # сколько задач храним в памяти
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # = xlsx_io.MAX_FILE_BYTES
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -63,6 +63,8 @@ if APP_DIR not in sys.path:
 import move_engine  # noqa: E402
 import testdata  # noqa: E402
 import xlsx_io  # noqa: E402
+
+MAX_UPLOAD_BYTES = xlsx_io.MAX_FILE_BYTES  # P2-05: единый лимит с импортом
 
 
 def log(msg):
@@ -3868,18 +3870,6 @@ class Handler(BaseHTTPRequestHandler):
                 r.append(e["note"])
             r.append(e["row_id"])
             rows.append(r)
-        snapshot = {
-            "version": 1, "export_id": export_id, "created_at": time.time(),
-            "exported_at": exported_at, "kind": kind, "params": params,
-            "stale": stale, "index_generation": cur_gen,
-            "rows": snap_rows,
-        }
-        try:
-            move_engine.save_snapshot(STORE, snapshot)
-        except OSError as e:
-            log("ошибка сохранения снимка экспорта: %s" % e)
-            return self._err(500, "не удалось сохранить снимок экспорта в %s: %s"
-                             % (move_engine.exports_dir(STORE), e))
         widths = [20, 52, 10, 30, 12]
         if kind == "dir":
             widths.append(9)
@@ -3893,7 +3883,20 @@ class Handler(BaseHTTPRequestHandler):
                 col_widths=widths,
                 hidden_cols=[len(headers)])  # ID строки — скрытая колонка
         except xlsx_io.XlsxError as e:
+            # P2-05: не выдаём файл, который сами не сможем импортировать
             return self._err(400, str(e))
+        snapshot = {
+            "version": 1, "export_id": export_id, "created_at": time.time(),
+            "exported_at": exported_at, "kind": kind, "params": params,
+            "stale": stale, "index_generation": cur_gen,
+            "rows": snap_rows,
+        }
+        try:
+            move_engine.save_snapshot(STORE, snapshot)
+        except OSError as e:
+            log("ошибка сохранения снимка экспорта: %s" % e)
+            return self._err(500, "не удалось сохранить снимок экспорта в %s: %s"
+                             % (move_engine.exports_dir(STORE), e))
         fname = "dedup-scan-%s-%s.xlsx" % (kind, ts)
         self.send_response(200)
         self.send_header("Content-Type",

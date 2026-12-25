@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 MAX_ROWS = 500000
 MAX_ENTRIES = 10000
 MAX_UNCOMPRESSED = 200 * 1024 * 1024
+MAX_FILE_BYTES = 50 * 1024 * 1024
 
 
 class XlsxError(Exception):
@@ -72,8 +73,11 @@ def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
     (например, служебный ID строки); они остаются в файле для импорта.
     Шапка оформлена с переносом текста и высотой в две строки, выпадающих
     списков в колонке отметки нет."""
-    if len(rows) + 1 > 1048576:
-        raise XlsxError("слишком много строк для одного листа Excel (максимум 1 048 575 строк данных)")
+    # P2-05: экспорт обязан удовлетворять собственным ограничениям импорта
+    # (MAX_ROWS строк данных, MAX_UNCOMPRESSED распаковки, MAX_FILE_BYTES файла)
+    if len(rows) > MAX_ROWS:
+        raise XlsxError("слишком много строк для одного листа Excel "
+                        "(максимум %d строк данных)" % MAX_ROWS)
     sheet_name = re.sub(r"[\\/*?:\[\]]", "_", str(sheet_name or "Лист"))[:31] or "Лист"
     ncols = len(headers)
     col_widths = col_widths or ([18] + [14] * (ncols - 1))
@@ -182,6 +186,11 @@ def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
         '</Types>'
     ).encode("utf-8")
 
+    uncompressed = (len(content_types) + len(root_rels) + len(workbook_xml) +
+                    len(wb_rels) + len(styles) + len(sheet_xml))
+    if uncompressed > MAX_UNCOMPRESSED:
+        raise XlsxError("XLSX слишком большой после распаковки (максимум %d МБ)"
+                        % (MAX_UNCOMPRESSED // (1024 * 1024)))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", content_types)
@@ -190,7 +199,11 @@ def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
         zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
         zf.writestr("xl/styles.xml", styles)
         zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
-    return buf.getvalue()
+    body = buf.getvalue()
+    if len(body) > MAX_FILE_BYTES:
+        raise XlsxError("XLSX слишком большой для загрузки (максимум %d МБ)"
+                        % (MAX_FILE_BYTES // (1024 * 1024)))
+    return body
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +366,7 @@ def _read_sheet(zf, path, shared):
             except ValueError:
                 rnum = len(rows) + 1
             cells = {}
+            formulas = set()
             for c in elem:
                 if _local(c.tag) != "c":
                     continue
@@ -364,61 +378,115 @@ def _read_sheet(zf, path, shared):
                     col = 0
                     for ch in m.group(1).upper():
                         col = col * 26 + (ord(ch) - 64)
+                # P1-05: ячейка с формулой (<f>) отличается от значения
+                if any(_local(ch.tag) == "f" for ch in c):
+                    formulas.add(col)
                 val = _cell_value(c, shared)
                 if val != "":
                     cells[col] = val
-            if cells:
-                rows.append({"row": rnum, "cells": cells})
+            if cells or formulas:
+                row_obj = {"row": rnum, "cells": cells}
+                if formulas:
+                    row_obj["formulas"] = formulas
+                rows.append(row_obj)
             elem.clear()
     return rows
 
 
+def _header_cols(hrow):
+    """Найти управляющие колонки в строке-шапке.
+    Возвращает {"Удалить": [...], "Путь": [...], "ID строки": [...]}."""
+    found = {"Удалить": [], "Путь": [], "ID строки": []}
+    for col, val in hrow["cells"].items():
+        h = str(val).strip()
+        if h.startswith("Удалить"):
+            found["Удалить"].append(col)
+        elif h.lower() == "путь":
+            found["Путь"].append(col)
+        elif h.lower() == "id строки":
+            found["ID строки"].append(col)
+    return found
+
+
 def extract_marks(data):
-    """Прочитать лист с колонками «Удалить», «Путь», «ID строки».
-    Возвращает dict:
+    """Прочитать единственный подходящий лист с колонками «Удалить», «Путь»,
+    «ID строки». Возвращает dict:
       {"sheet": name, "rows": [{"row": n, "row_id": str, "path": str,
                                 "mark": str}], "error": str|None}
     mark нормализован: '1', '0' или '' (пусто); иные значения остаются
-    как есть — их классифицирует проверка.
-    При ошибке структуры возвращает {"error": "..."}."""
+    как есть — их классифицирует проверка. Пробелы в путях сохраняются
+    как есть (имена файлов могут заканчиваться пробелом).
+    P1-05/P1-06: формулы в управляющих колонках, несколько подходящих
+    листов/шапок/управляющих колонок — ошибка структуры."""
     try:
         sheets = read_sheets(data)
     except XlsxError as e:
         return {"error": str(e)}
     last_err = "не найден лист с обязательными колонками «Удалить», «Путь», «ID строки»"
+    candidates = []
     for sh in sheets:
         if not sh["rows"]:
             continue
-        # ищем строку-шапку: первая строка, где есть все три заголовка
         for hi, hrow in enumerate(sh["rows"][:10]):
-            col_del = col_path = col_id = None
-            for col, val in hrow["cells"].items():
-                h = str(val).strip()
-                if col_del is None and h.startswith("Удалить"):
-                    col_del = col
-                elif col_path is None and h.lower() == "путь":
-                    col_path = col
-                elif col_id is None and h.lower() == "id строки":
-                    col_id = col
-            if not (col_del and col_path and col_id):
+            found = _header_cols(hrow)
+            if all(found[k] for k in found):
+                candidates.append((sh, hi, found))
                 continue
-            out_rows = []
-            for rr in sh["rows"][hi + 1:]:
-                cells = rr["cells"]
-                raw_del = cells.get(col_del, "")
-                raw_path = cells.get(col_path, "")
-                raw_id = cells.get(col_id, "")
-                mark = str(raw_del).strip()
-                path = str(raw_path).strip()
-                rid = str(raw_id).strip()
-                if mark == "" and path == "" and rid == "":
-                    continue
-                out_rows.append({"row": rr["row"], "row_id": rid,
-                                 "path": path, "mark": mark})
-            return {"sheet": sh["name"], "rows": out_rows, "error": None}
-        # запомним более точную причину, если шапка почти есть
-        h0 = sh["rows"][0]["cells"]
-        hs = [str(v).strip() for v in h0.values()]
-        if any(h.startswith("Удалить") for h in hs) or "Путь" in hs:
-            last_err = "в листе нет всех обязательных колонок: «Удалить», «Путь», «ID строки»"
-    return {"error": last_err}
+            # запомним более точную причину, если шапка почти есть
+            hs = [str(v).strip() for v in hrow["cells"].values()]
+            if any(h.startswith("Удалить") for h in hs) or \
+                    any(h.lower() == "путь" for h in hs):
+                last_err = ("в листе нет всех обязательных колонок: "
+                            "«Удалить», «Путь», «ID строки»")
+    if not candidates:
+        return {"error": last_err}
+    # P1-06: неоднозначность — несколько листов/шапок/колонок
+    sheet_names = []
+    for sh, _hi, _f in candidates:
+        if sh["name"] not in sheet_names:
+            sheet_names.append(sh["name"])
+    if len(sheet_names) > 1:
+        return {"error": "найдено несколько листов с обязательными колонками: %s — "
+                         "оставьте один лист" % ", ".join("«%s»" % n for n in sheet_names)}
+    if len(candidates) > 1:
+        return {"error": "на листе «%s» найдено несколько строк-шапок с "
+                         "обязательными колонками — оставьте одну" % sheet_names[0]}
+    sh, hi, found = candidates[0]
+    for label in ("Удалить", "Путь", "ID строки"):
+        if len(found[label]) > 1:
+            return {"error": "на листе «%s» найдено несколько колонок «%s» — "
+                             "оставьте одну" % (sh["name"], label)}
+    col_del = found["Удалить"][0]
+    col_path = found["Путь"][0]
+    col_id = found["ID строки"][0]
+    hrow = sh["rows"][hi]
+    hformulas = hrow.get("formulas") or set()
+    for label, col in (("Удалить", col_del), ("Путь", col_path),
+                       ("ID строки", col_id)):
+        if col in hformulas:
+            return {"error": "формула в управляющей колонке «%s» (лист «%s», "
+                             "строка %d) запрещена — вставьте результат как значения"
+                             % (label, sh["name"], hrow["row"])}
+    out_rows = []
+    for rr in sh["rows"][hi + 1:]:
+        cells = rr["cells"]
+        formulas = rr.get("formulas") or set()
+        for label, col in (("Удалить", col_del), ("Путь", col_path),
+                           ("ID строки", col_id)):
+            if col in formulas:
+                return {"error": "формула в управляющей колонке «%s» "
+                                 "(лист «%s», строка %d) запрещена — вставьте "
+                                 "результат как значения"
+                                 % (label, sh["name"], rr["row"])}
+        raw_del = cells.get(col_del, "")
+        raw_path = cells.get(col_path, "")
+        raw_id = cells.get(col_id, "")
+        mark = str(raw_del).strip()
+        # P1-05/P1-06: путь не обрезаем — пробелы могут быть частью имени
+        path = str(raw_path)
+        rid = str(raw_id).strip()
+        if mark == "" and path == "" and rid == "":
+            continue
+        out_rows.append({"row": rr["row"], "row_id": rid,
+                         "path": path, "mark": mark})
+    return {"sheet": sh["name"], "rows": out_rows, "error": None}

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -234,6 +235,188 @@ class TestMove(unittest.TestCase):
         self.assertIn("error", xlsx_io.extract_marks(b"not a zip"))
         # 1.0 как число Excel нормализуется в 1; строковые "да" остаются как есть
         # (проверка меток покрыта отдельным тестом)
+
+    def _mutate_sheet(self, data, fn):
+        src = zipfile.ZipFile(io.BytesIO(data))
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+            for info in src.infolist():
+                b = src.read(info.filename)
+                if info.filename == "xl/worksheets/sheet1.xml":
+                    b = fn(b.decode("utf-8")).encode("utf-8")
+                dst.writestr(info.filename, b)
+        src.close()
+        return out.getvalue()
+
+    def test_p1_05_formulas_in_control_columns_blocked(self):
+        a = os.path.join(self.src, "a", "photo.jpg")
+        b = os.path.join(self.src, "b", "photo.jpg")
+        mk(a, big(41))
+        mk(b, big(41))
+        self.add_source()
+        self.scan("file")
+        raw, rows = self.export("file")
+        # mark=A2, path=B2, ID=? (последняя колонка F2 для файлов без Примечания)
+        marked = self.make_marked(rows, {a: "1"})
+        base_rows = xlsx_io.extract_marks(marked)["rows"]
+        self.assertEqual(len(base_rows), 2)
+        # формулы в каждой управляющей колонке (с кэшированным значением)
+        cases = {
+            "mark": ("A2", '<c r="A2"><f>IF(1=1,1,0)</f><v>1</v></c>'),
+            "path": ("B2", '<c r="B2"><f>"x"</f><v>%s</v></c>' % base_rows[0]["path"]),
+            "id": (xlsx_io._col_letter(FULL_HEADERS.index("ID строки") + 1) + "2",
+                   '<c r="%s2"><f>"id"</f><v>%s</v></c>'
+                   % (xlsx_io._col_letter(FULL_HEADERS.index("ID строки") + 1),
+                      base_rows[0]["row_id"])),
+        }
+        for name, (ref, repl) in cases.items():
+            def replacer(xml, ref=ref, repl=repl):
+                pat = re.compile(r'<c r="%s"[^>]*>.*?</c>' % ref)
+                if pat.search(xml):
+                    return pat.sub(repl, xml, count=1)
+                return xml
+            broken = self._mutate_sheet(marked, replacer)
+            parsed = xlsx_io.extract_marks(broken)
+            self.assertIsNotNone(parsed.get("error"), (name, parsed))
+            self.assertIn("формула", parsed["error"].lower(), name)
+            rep = self.check_xlsx(broken)
+            self.assertTrue(rep["blocking"], (name, rep))
+            self.assertFalse(rep["can_move"], name)
+            self.assertTrue(any(e["code"] == "xlsx" and
+                                "формула" in e["message"].lower()
+                                for e in rep["errors"]), (name, rep["errors"]))
+        # формула в необязательной колонке (если она есть) не блокирует:
+        # для файла без «Примечание» возьмём отдельную книгу с доп. колонкой
+        data = xlsx_io.write_workbook(
+            ["Удалить (1 — да; 0 или пусто — нет)", "Путь", "Тип", "Группа",
+             "Размер", "Примечание", "ID строки"],
+            [["1", base_rows[0]["path"], "", "", "", "=1+1", base_rows[0]["row_id"]]])
+        def extra_formula(xml):
+            return re.sub(r'<c r="F2"[^>]*>.*?</c>',
+                          '<c r="F2"><f>1+1</f><v>2</v></c>', xml, count=1)
+        data = self._mutate_sheet(data, extra_formula)
+        parsed = xlsx_io.extract_marks(data)
+        self.assertIsNone(parsed.get("error"), parsed)
+        self.assertEqual(parsed["rows"][0]["mark"], "1")
+
+    def test_p1_06_multiple_sheets_and_delete_columns_rejected(self):
+        headers = move_engine.export_headers("file", False)
+        row = ["1", "/src/a", "Файл", "1 — g", "1 КБ", "20260101-000000-abcdef:r000001"]
+        data = xlsx_io.write_workbook(headers, [row])
+        # второй лист с такими же заголовками
+        src = zipfile.ZipFile(io.BytesIO(data))
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+            for info in src.infolist():
+                b = src.read(info.filename)
+                if info.filename == "xl/worksheets/sheet1.xml":
+                    dst.writestr("xl/worksheets/sheet1.xml", b)
+                    dst.writestr("xl/worksheets/sheet2.xml", b)
+                    continue
+                if info.filename == "xl/workbook.xml":
+                    txt = b.decode("utf-8").replace(
+                        "</sheets>",
+                        '<sheet name="Копия" sheetId="2" r:id="rId2"/></sheets>')
+                    b = txt.encode("utf-8")
+                elif info.filename == "xl/_rels/workbook.xml.rels":
+                    txt = b.decode("utf-8").replace(
+                        "</Relationships>",
+                        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>')
+                    b = txt.encode("utf-8")
+                elif info.filename == "[Content_Types].xml":
+                    txt = b.decode("utf-8").replace(
+                        "</Types>",
+                        '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+                    b = txt.encode("utf-8")
+                dst.writestr(info.filename, b)
+        src.close()
+        multi = out.getvalue()
+        parsed = xlsx_io.extract_marks(multi)
+        self.assertIsNotNone(parsed.get("error"))
+        self.assertIn("несколько листов", parsed["error"])
+        # две колонки «Удалить»
+        h2 = ["Удалить (1 — да)", "Удалить ещё", "Путь", "ID строки"]
+        data2 = xlsx_io.write_workbook(
+            h2, [["1", "0", "/src/a", "20260101-000000-abcdef:r000001"]])
+        parsed2 = xlsx_io.extract_marks(data2)
+        self.assertIsNotNone(parsed2.get("error"))
+        self.assertIn("несколько колонок", parsed2["error"])
+        # две шапки на одном листе
+        def double_header(xml):
+            return xml.replace(
+                '<row r="2">',
+                '<row r="2">' + "".join(
+                    '<c r="%s2" t="inlineStr"><is><t>%s</t></is></c>'
+                    % ("ABCDEF"[i], h) for i, h in enumerate(headers)) + '</row><row r="3">',
+                1)
+        data3 = self._mutate_sheet(data, double_header)
+        parsed3 = xlsx_io.extract_marks(data3)
+        self.assertIsNotNone(parsed3.get("error"))
+        self.assertIn("несколько", parsed3["error"].lower())
+        # через проверку файла — блокирующая ошибка xlsx
+        rep = self.check_xlsx(multi)
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "xlsx" for e in rep["errors"]))
+
+    def test_p1_05_trailing_spaces_in_path_preserved(self):
+        name = "photo.jpg "  # пробел в конце имени — часть пути
+        a = os.path.join(self.src, "a", name)
+        b = os.path.join(self.src, "b", name)
+        mk(a, big(42))
+        mk(b, big(42))
+        self.add_source()
+        self.scan("file")
+        raw, rows = self.export("file")
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["path"].endswith("photo.jpg ") for r in rows))
+        marked = self.make_marked(rows, {a: "1"})
+        parsed = xlsx_io.extract_marks(marked)
+        self.assertIsNone(parsed["error"], parsed)
+        self.assertTrue(all(r["path"].endswith("photo.jpg ")
+                            for r in parsed["rows"]))
+        rep = self.check_xlsx(marked)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"], rep)
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertTrue(res["moved"][0]["dest"].endswith("photo.jpg "))
+        self.assertTrue(os.path.isfile(res["moved"][0]["dest"]))
+        self.assertFalse(os.path.exists(a))
+
+    def test_p2_05_export_limits_aligned_and_enforced(self):
+        # единый лимит загрузки; writer проверяет лимиты чтения до выдачи
+        self.assertEqual(server.MAX_UPLOAD_BYTES, xlsx_io.MAX_FILE_BYTES)
+        headers = ["Удалить", "Путь", "ID строки"]
+        orig_rows = xlsx_io.MAX_ROWS
+        orig_un = xlsx_io.MAX_UNCOMPRESSED
+        orig_file = xlsx_io.MAX_FILE_BYTES
+        try:
+            xlsx_io.MAX_ROWS = 2
+            with self.assertRaises(xlsx_io.XlsxError) as cm:
+                xlsx_io.write_workbook(headers, [["", "/a", "id1"],
+                                                 ["", "/b", "id2"],
+                                                 ["", "/c", "id3"]])
+            self.assertIn("строк", str(cm.exception))
+            # две строки (на границе) пишутся и читаются обратно
+            ok = xlsx_io.write_workbook(headers, [["", "/a", "id1"],
+                                                 ["", "/b", "id2"]])
+            self.assertEqual(len(xlsx_io.read_sheets(ok)[0]["rows"]), 3)
+        finally:
+            xlsx_io.MAX_ROWS = orig_rows
+        try:
+            xlsx_io.MAX_UNCOMPRESSED = 10
+            with self.assertRaises(xlsx_io.XlsxError) as cm:
+                xlsx_io.write_workbook(headers, [["", "/a", "id1"]])
+            self.assertIn("распаковки", str(cm.exception))
+        finally:
+            xlsx_io.MAX_UNCOMPRESSED = orig_un
+        try:
+            xlsx_io.MAX_FILE_BYTES = 10
+            with self.assertRaises(xlsx_io.XlsxError) as cm:
+                xlsx_io.write_workbook(headers, [["", "/a", "id1"]])
+            self.assertIn("слишком большой", str(cm.exception))
+        finally:
+            xlsx_io.MAX_FILE_BYTES = orig_file
 
     def test_export_xlsx_layout_wrap_hidden_id_no_dropdown(self):
         a = os.path.join(self.src, "a", "f.bin")
