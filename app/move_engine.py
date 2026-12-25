@@ -5,6 +5,7 @@
 переданный store; проверка на диск читает файлы заново.
 """
 
+import bisect
 import errno
 import gzip
 import hashlib
@@ -268,10 +269,15 @@ def _static_path_error(path, sources, excluded):
         return None, "путь не нормализован: %s" % path
     if is_service_path(path):
         return None, "служебный файл или корзина не может быть целью: %s" % path
+    pnorm = path.rstrip("/") or "/"
+    for s in sources:
+        sroot = str(s).rstrip("/") or "/"
+        if pnorm == sroot:
+            return None, "нельзя перемещать корень источника: %s" % path
+        if sroot != "/" and sroot.startswith(pnorm + "/"):
+            return None, "нельзя перемещать каталог, содержащий другой источник: %s (внутри %s)" % (path, s)
     src = source_of(path, sources)
     if src is None:
-        if any(path == s.rstrip("/") for s in sources):
-            return None, "нельзя перемещать корень источника: %s" % path
         return None, "путь вне разрешённых источников: %s" % path
     if excluded is not None and excluded(path):
         return None, "путь находится в исключениях: %s" % path
@@ -285,6 +291,75 @@ def _static_path_error(path, sources, excluded):
     if not (rpath.startswith(rsrc.rstrip("/") + os.sep)):
         return None, "путь выходит за пределы источника: %s" % path
     return src, None
+
+
+def _excluded_inside(path, excludes):
+    """Исключённый путь, лежащий строго внутри каталога path (или None)."""
+    base = path.rstrip("/") + "/"
+    for e in (excludes or []):
+        er = str(e).rstrip("/")
+        if er and er.startswith(base):
+            return er
+    return None
+
+
+def _unsupported_in_tree(root, excluded=None):
+    """Найти внутри дерева root неподдерживаемый объект (симлинк, особый
+    файл, точку монтирования) или ошибку чтения. Возвращает (problem, err):
+    problem — путь/problem-описание, err — True если это ошибка чтения."""
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError as e:
+            return ("не удалось прочитать каталог %s: %s" % (cur, e), True)
+        for ent in entries:
+            try:
+                if is_service_name(ent.name):
+                    continue
+                if excluded is not None and excluded(ent.path):
+                    continue
+                if ent.is_symlink():
+                    return ("симлинк внутри каталога: %s" % ent.path, False)
+                if ent.is_dir(follow_symlinks=False):
+                    try:
+                        if os.path.ismount(ent.path):
+                            return ("точка монтирования внутри каталога: %s" % ent.path, False)
+                    except OSError:
+                        pass
+                    stack.append(ent.path)
+                elif ent.is_file(follow_symlinks=False):
+                    continue
+                else:
+                    return ("неподдерживаемый объект файловой системы: %s" % ent.path, False)
+            except OSError as e:
+                return ("ошибка чтения объекта %s: %s" % (ent.path, e), True)
+    return None
+
+
+def _path_conflicts_with_set(path, sorted_paths, path_set, allow_equal=True):
+    """Найти путь из множества, равный/предок/потомок path (O(глубина+logN))."""
+    p = path.rstrip("/") or "/"
+    if p == "/":
+        if allow_equal and "/" in path_set:
+            return path
+        if sorted_paths:
+            return sorted_paths[0]
+        return None
+    parts = p.split("/")
+    # предки и равенство
+    for i in range(1, len(parts) + 1):
+        pref = "/".join(parts[:i]) or "/"
+        if (allow_equal or i < len(parts)) and pref in path_set:
+            return pref
+    # потомки
+    prefix = p + "/"
+    i = bisect.bisect_left(sorted_paths, prefix)
+    if i < len(sorted_paths) and sorted_paths[i].startswith(prefix):
+        return sorted_paths[i]
+    return None
 
 
 def _lstat_checked(path, kind, label):
@@ -521,6 +596,11 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                     "ctime_ns": st.st_ctime_ns,
                 }
                 if kind == "dir":
+                    issue = _unsupported_in_tree(p, excluded)
+                    if issue:
+                        _err(errors, "original_unsupported",
+                             "непомеченный оригинал: %s" % issue[0], path=p)
+                        continue
                     try:
                         sig, serr = sig_disk_fn(p, excluded)
                     except OSError:
@@ -539,6 +619,13 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         if perr:
             _err(errors, "target_path", perr, row_id=row["row_id"], path=p)
             continue
+        if kind == "dir":
+            ex_inside = _excluded_inside(p, excludes)
+            if ex_inside:
+                _err(errors, "excluded_inside",
+                     "нельзя перемещать каталог %s: внутри него исключённый путь %s"
+                     % (p, ex_inside), row_id=row["row_id"], path=p)
+                continue
         st, lerr = _lstat_checked(p, kind, "помеченный объект")
         if lerr == "missing":
             _warn(warnings, "missing_marked",
@@ -555,9 +642,14 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                 changed = True
             if row.get("mtime") is not None and int(st.st_mtime) != int(row["mtime"]):
                 changed = True
+            for field, cur in (("mtime_ns", st.st_mtime_ns),
+                               ("ctime_ns", st.st_ctime_ns),
+                               ("ino", st.st_ino), ("dev", st.st_dev)):
+                if row.get(field) is not None and cur != row.get(field):
+                    changed = True
             if changed:
                 _warn(warnings, "changed_file",
-                      "помеченный файл изменился с момента экспорта: %s" % p,
+                      "помеченный файл изменился или заменён с момента экспорта: %s" % p,
                       row_id=row["row_id"], path=p, group_id=row.get("group_id"))
         else:
             try:
@@ -568,6 +660,12 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                     continue
             except OSError:
                 pass
+            issue = _unsupported_in_tree(p, excluded)
+            if issue:
+                _err(errors, "unsupported_inside",
+                     "нельзя перемещать каталог %s: %s" % (p, issue[0]),
+                     row_id=row["row_id"], path=p)
+                continue
             expect = row.get("dir_sig")
             if not expect:
                 _err(errors, "dir_sig_missing",
@@ -605,33 +703,33 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                  "перемещение невозможно: %s — %s" % (werr, src_root),
                  path=src_root)
 
-    # пересечения путей в режиме каталогов
+    # пересечения путей в режиме каталогов (O((N+M) log(N+M)), с отменой)
     if kind == "dir" and not errors:
+        cancel_evt = task.get("cancel")
         all_dir_rows = [r for r in rows_snap.values()
                         if not r.get("is_error") and r.get("kind") == "dir"]
-        all_unmarked = [r for r in all_dir_rows
-                        if r.get("row_id") not in marked_ids]
+        unmarked_paths = sorted({r["path"] for r in all_dir_rows
+                                 if r.get("row_id") not in marked_ids})
+        unmarked_set = set(unmarked_paths)
         plan_paths = [(t["path"], t["row"]) for t in target_infos]
-        # помеченный каталог vs любой непомеченный путь любой группы
-        for tpath, trow in plan_paths:
-            for urow in all_unmarked:
-                up = urow["path"]
-                if up == tpath or up.startswith(tpath.rstrip("/") + "/") \
-                        or tpath.startswith(up.rstrip("/") + "/"):
-                    _err(errors, "path_intersection",
-                         "пересечение путей: помеченный каталог %s и непомеченный %s"
-                         % (tpath, up), row_id=trow.get("row_id"), path=tpath)
-                    break
-        # помеченный каталог vs другой помеченный
-        for i in range(len(plan_paths)):
-            for j in range(i + 1, len(plan_paths)):
-                a, ra = plan_paths[i]
-                b, rb = plan_paths[j]
-                if a == b or a.startswith(b.rstrip("/") + "/") \
-                        or b.startswith(a.rstrip("/") + "/"):
-                    _err(errors, "marked_intersection",
-                         "пересечение помеченных каталогов: %s и %s" % (a, b),
-                         row_id=rb.get("row_id"), path=b)
+        marked_paths = sorted({p for p, _r in plan_paths})
+        marked_set = set(marked_paths)
+        for idx, (tpath, trow) in enumerate(plan_paths):
+            if cancel_evt is not None and (idx & 255) == 0 and cancel_evt.is_set():
+                raise MoveCancelled()
+            conflict = _path_conflicts_with_set(
+                tpath, unmarked_paths, unmarked_set, allow_equal=True)
+            if conflict is not None:
+                _err(errors, "path_intersection",
+                     "пересечение путей: помеченный каталог %s и непомеченный %s"
+                     % (tpath, conflict), row_id=trow.get("row_id"), path=tpath)
+                continue
+            conflict = _path_conflicts_with_set(
+                tpath, marked_paths, marked_set, allow_equal=False)
+            if conflict is not None:
+                _err(errors, "marked_intersection",
+                     "пересечение помеченных каталогов: %s и %s" % (tpath, conflict),
+                     row_id=trow.get("row_id"), path=tpath)
 
     # помечены все участники группы
     all_marked_groups = []
@@ -1126,6 +1224,10 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                     reason = "оригинал изменился после проверки: %s" % op
                     break
                 if oc.get("kind") == "dir" and oc.get("dir_sig"):
+                    issue = _unsupported_in_tree(op, excluded)
+                    if issue:
+                        reason = "оригинал содержит неподдерживаемый объект после проверки: %s" % issue[0]
+                        break
                     if sig_disk_fn is None:
                         reason = "нет функции проверки состава оригинала: %s" % op
                         break
@@ -1141,8 +1243,15 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                         break
         # для каталога заново сверяем состав всего поддерева
         if reason is None and kind == "dir":
+            ex_inside = _excluded_inside(src, plan.get("excludes") or [])
+            if ex_inside:
+                reason = "внутри каталога есть исключённый путь после проверки: %s" % ex_inside
+            else:
+                issue = _unsupported_in_tree(src, excluded)
+                if issue:
+                    reason = "внутри каталога неподдерживаемый объект после проверки: %s" % issue[0]
             expected_sig = t.get("dir_sig")
-            if expected_sig:
+            if reason is None and expected_sig:
                 if sig_disk_fn is None:
                     reason = "нет функции повторной проверки состава каталога"
                 else:

@@ -414,14 +414,7 @@ function initPicker() {
     if (!path) return;
     if (state.picker.target === "testdata") {
       try {
-        let res;
-        try {
-          res = await api("/api/testdata/generate", "POST", { path: path });
-        } catch (e) {
-          if (!/уже существует/i.test(e.message)) throw e;
-          if (!confirm(e.message + "\n\nПерезаписать тестовый набор?")) return;
-          res = await api("/api/testdata/generate", "POST", { path: path, overwrite: true });
-        }
+        const res = await api("/api/testdata/generate", "POST", { path: path });
         $("testdata-status").textContent = "Создано: " + res.files_dir +
           " (" + res.files_count + " файлов) и " + res.dirs_dir +
           " (" + res.dirs_count + " каталогов). Добавьте эти папки как источники.";

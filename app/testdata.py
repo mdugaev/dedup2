@@ -217,28 +217,25 @@ def _mk_dirs(root):
         _fix_dir_mtimes(d)
 
 
-def generate(base_dir, overwrite=False):
-    """Создать тестовый набор в base_dir. Возвращает словарь путей.
-    Генерация идёт во временные папки и подменяет итоговые только после
-    успеха — при ошибке (например, ENAMETOOLONG) не остаётся полунабора."""
+def generate(base_dir):
+    """Создать тестовый набор в ПУСТОЙ base_dir. Возвращает словарь путей.
+    Перезапись существующих каталогов запрещена: генератор никогда не
+    удаляет пользовательские данные и создаёт набор только в пустой папке.
+    Генерация идёт во временные папки; при ошибке они удаляются."""
     base = os.path.abspath(base_dir)
     if not os.path.isdir(base):
         raise TestDataError("папка не существует: %s" % base)
+    try:
+        entries = os.listdir(base)
+    except OSError as e:
+        raise TestDataError("нет доступа к папке %s: %s" % (base, e))
+    if entries:
+        raise TestDataError(
+            "папка должна быть пустой для генерации тестового набора: %s. "
+            "Удалите старое содержимое вручную (File Station) и повторите" % base)
     fdir = os.path.join(base, FILES_DIR)
     ddir = os.path.join(base, DIRS_DIR)
     marker = os.path.join(base, MARKER)
-    existing = [p for p in (fdir, ddir) if os.path.lexists(p)]
-    if existing:
-        if not overwrite:
-            raise TestDataError(
-                "тестовый набор уже существует в %s (acceptance-files/ "
-                "acceptance-dirs/); подтвердите перезапись" % base)
-        for p in existing:
-            if os.path.islink(p):
-                raise TestDataError("нельзя перезаписать симлинк: %s" % p)
-            if not os.path.isdir(p):
-                raise TestDataError(
-                    "существующий путь не является каталогом: %s" % p)
     token = "%d-%s" % (os.getpid(), secrets.token_hex(4))
     tfdir = os.path.join(base, ".dedup-testdata-tmp-files-" + token)
     tddir = os.path.join(base, ".dedup-testdata-tmp-dirs-" + token)
@@ -249,9 +246,6 @@ def generate(base_dir, overwrite=False):
         _mk_dirs(tddir)
         _fix_dir_mtimes(tfdir)
         _fix_dir_mtimes(tddir)
-        if existing:
-            for p in existing:
-                shutil.rmtree(p)
         os.rename(tfdir, fdir)
         os.rename(tddir, ddir)
         meta = {
@@ -259,7 +253,10 @@ def generate(base_dir, overwrite=False):
             "files_dir": FILES_DIR, "dirs_dir": DIRS_DIR,
             "note": "Тестовые данные для приёмки dedup2; можно удалить вручную",
         }
-        with open(marker, "w", encoding="utf-8") as f:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(marker, flags, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
     except BaseException:
         for p in (tfdir, tddir):

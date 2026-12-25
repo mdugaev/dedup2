@@ -42,7 +42,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.9"
+VERSION = "2.2.0"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
 BENCH_CHUNK = 4 * ONE_MB    # блок чтения диагностики полного SHA-256
@@ -2146,11 +2146,13 @@ def scan_task(t):
     return res
 
 
-def _subtree_sig_disk(path, excluded):
+def _subtree_sig_disk(path, excluded, strict=False):
     """H2: сигнатура всего поддерева с диска — отсортированный список
     кортежей (относительный путь, "d"/"f", размер, время): у файлов —
     размер и mtime_ns, у каталогов — 0 и mtime в секундах (те же величины,
     что в индексе). Исключённые папки и симлинки пропускаются — как в обходе.
+    strict=True (проверка перед перемещением): любая ошибка чтения/stat
+    делает поддерево непроверенным (unreadable), а не пропускается.
     Возвращает (sig, err): err — None (успех), "gone" (каталога нет),
     "unreadable" (не читается: корень или вложенный каталог)."""
     base = path.rstrip("/")
@@ -2176,12 +2178,14 @@ def _subtree_sig_disk(path, excluded):
                     with os.scandir(ent.path) as it:
                         queue.extend(it)
                 except OSError as e:
-                    if e.errno == errno.ENOENT:
+                    if e.errno == errno.ENOENT and not strict:
                         continue  # вложенный каталог исчез между уровнями
                     return None, "unreadable"
                 try:
                     cmt = int(os.stat(ent.path).st_mtime)
                 except OSError:
+                    if strict:
+                        return None, "unreadable"
                     cmt = 0
                 out.append((rel, "d", 0, cmt, 0))
             elif ent.is_file(follow_symlinks=False):
@@ -2189,6 +2193,8 @@ def _subtree_sig_disk(path, excluded):
                 out.append((rel, "f", info.st_size, info.st_mtime_ns,
                             info.st_ctime_ns))
         except OSError:
+            if strict:
+                return None, "unreadable"
             continue
     out.sort()
     return out, None
@@ -2475,7 +2481,7 @@ def _move_check_task(t):
         report, plan = move_engine.check_move(
             t, STORE, t["upload"], t["hash_mb"], t["sources"], t["excludes"],
             make_excluder(t["excludes"]),
-            lambda p, ex: _subtree_sig_disk(p, ex))
+            lambda p, ex: _subtree_sig_disk(p, ex, strict=True))
     except move_engine.MoveCancelled:
         raise Cancelled()
     if report.get("can_move"):
@@ -2540,7 +2546,7 @@ def _move_exec_task(t):
     try:
         result = move_engine.execute_moves(
             t, STORE, plan, log_fn=log, excluded=excluded,
-            sig_disk_fn=lambda p, ex: _subtree_sig_disk(p, ex))
+            sig_disk_fn=lambda p, ex: _subtree_sig_disk(p, ex, strict=True))
     except move_engine.MoveCancelled:
         raise Cancelled()
     _refresh_index_after_moves(result.get("moved") or [])
@@ -3465,6 +3471,16 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             dir_sig_cache[path] = None
                     dsig = dir_sig_cache[path]
+                identity = {}
+                if kind == "file":
+                    fi = STORE.get_file(path)
+                    if fi:
+                        identity = {
+                            "mtime_ns": fi.get("mtime_ns"),
+                            "ctime_ns": fi.get("ctime_ns"),
+                            "ino": fi.get("ino"),
+                            "dev": fi.get("dev"),
+                        }
                 srow = {
                     "row_id": rid, "kind": kind, "group_id": gid,
                     "group_label": glabel, "path": path,
@@ -3473,6 +3489,7 @@ class Handler(BaseHTTPRequestHandler):
                     "mtime": int(mtime) if mtime is not None else None,
                     "note": stale_note, "is_error": False, "dir_sig": dsig,
                 }
+                srow.update(identity)
                 snap_rows.append(srow)
                 export_entries.append({
                     "path": path, "type": "Файл" if kind == "file" else "Каталог",
@@ -3492,6 +3509,8 @@ class Handler(BaseHTTPRequestHandler):
                     "row_id": rid, "kind": kind, "group_id": gid,
                     "group_label": glabel, "path": path,
                     "size": None, "files_count": None, "mtime": None,
+                    "mtime_ns": None, "ctime_ns": None, "ino": None,
+                    "dev": None,
                     "note": note, "is_error": True, "dir_sig": None,
                 }
                 snap_rows.append(srow)
@@ -3673,7 +3692,7 @@ class Handler(BaseHTTPRequestHandler):
         if move_engine.is_service_path(target):
             return self._err(400, "нельзя генерировать данные в служебной папке")
         try:
-            res = testdata.generate(target, overwrite=bool(body.get("overwrite")))
+            res = testdata.generate(target)
         except testdata.TestDataError as e:
             return self._err(409, str(e))
         except OSError as e:

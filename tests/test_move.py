@@ -854,6 +854,114 @@ class TestMove(unittest.TestCase):
 
     # ---- частичные ошибки, batch error, сервисные файлы, RO ----
 
+    def test_dir_excluded_subpath_blocks_move(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 71)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 71)
+        # исключённый путь внутри помеченного каталога (даже уникальный файл)
+        mk(os.path.join(a, "private", "secret.bin"), big(72), T)
+        fix_tree_mtimes(a, T)
+        code, ex = self.req("POST", "/api/excludes",
+                            {"path": os.path.join(a, "private")})
+        self.assertEqual(code, 200, ex)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        self.assertEqual(len(rows), 2)
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "excluded_inside"
+                            for e in rep["errors"]), rep["errors"])
+        self.assertTrue(os.path.isdir(a))
+
+    def test_dir_symlink_inside_blocks_move(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 73)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 73)
+        os.symlink(os.path.join(b, "cover.jpg"), os.path.join(a, "link.jpg"))
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        self.assertEqual(len(rows), 2)
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "unsupported_inside"
+                            for e in rep["errors"]), rep["errors"])
+
+    def test_dir_unsupported_object_appears_after_check_blocks_execute(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 74)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 74)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        os.symlink(os.path.join(b, "cover.jpg"),
+                   os.path.join(a, "sub", "late-link.jpg"))
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 0, res)
+        self.assertIn("неподдерживаемый объект", res["failed"][0]["reason"])
+        self.assertTrue(os.path.isdir(a))
+
+    def test_dir_unreadable_subdir_blocks_check(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 75)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 75)
+        sub = os.path.join(a, "sub")
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        os.chmod(sub, 0o000)
+        try:
+            rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        finally:
+            os.chmod(sub, 0o755)
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "unsupported_inside"
+                            for e in rep["errors"]), rep["errors"])
+
+    def test_static_path_nested_sources_blocked(self):
+        # P0-03: цель не может быть источником или содержать другой источник
+        base = os.path.join(self.case, "nested-src")
+        parent = os.path.join(base, "data")
+        sub = os.path.join(parent, "Archive")
+        inner = os.path.join(sub, "Inner")
+        container = os.path.join(parent, "Container")
+        inner_src = os.path.join(container, "SubSource")
+        os.makedirs(inner)
+        os.makedirs(inner_src)
+        src, err = move_engine._static_path_error(sub, [parent, sub], None)
+        self.assertIsNone(src)
+        self.assertIn("корень источника", err)
+        src, err = move_engine._static_path_error(
+            container, [parent, inner_src], None)
+        self.assertIsNone(src)
+        self.assertIn("содержащий другой источник", err)
+        # обычный вложенный файл/каталог по-прежнему разрешён
+        src, err = move_engine._static_path_error(inner, [parent], None)
+        self.assertEqual(src, parent)
+        self.assertIsNone(err)
+
+    def test_export_identity_fields_detect_replacement(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(76))
+        mk(b, big(76))
+        self.add_source()
+        self.scan()
+        raw, rows = self.export()
+        eid = rows[0]["row_id"].split(":")[0]
+        snap = move_engine.load_snapshot(server.STORE, eid)
+        r = [x for x in snap["rows"] if x["path"] == a][0]
+        for k in ("mtime_ns", "ctime_ns", "ino", "dev"):
+            self.assertIsNotNone(r.get(k), k)
+        marks = self.make_marked(rows, {a: "1"})
+        # заменяем файл другим с тем же размером и восстановленным mtime
+        with open(a, "wb") as f:
+            f.write(big(76))
+        os.utime(a, (T, T))
+        rep = self.check_xlsx(marks)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(any(w["code"] == "changed_file"
+                            for w in rep["warnings"]), rep["warnings"])
+
     def test_execute_rechecks_originals_before_move(self):
         # три группы; после проверки оригинал 1 удалён, оригинал 2 изменён
         # (размер/mtime те же, изменён ctime) — эти объекты не перемещаются,
@@ -1123,13 +1231,22 @@ class TestMove(unittest.TestCase):
         self.assertEqual(int(os.stat(p1).st_mtime), int(os.stat(p2).st_mtime))
         self.assertTrue(os.path.isfile(os.path.join(
             res["files_dir"], "01-normal", "a", "photo.jpg")))
-        # повтор без overwrite — ошибка
-        code, err = self.req("POST", "/api/testdata/generate", {"path": target})
+        # повтор (даже с overwrite) запрещён: перезаписи/удаления больше нет
+        before = open(p1, "rb").read()
+        code, err = self.req("POST", "/api/testdata/generate",
+                             {"path": target, "overwrite": True})
         self.assertEqual(code, 409, err)
-        # overwrite с маркером — успех
-        code, res2 = self.req("POST", "/api/testdata/generate",
-                              {"path": target, "overwrite": True})
-        self.assertEqual(code, 200, res2)
+        self.assertIn("пустой", err["error"])
+        self.assertEqual(open(p1, "rb").read(), before)
+        # непустая папка с пользовательским файлом не трогается
+        other = os.path.join(self.case, "real-data")
+        os.makedirs(other)
+        keep = os.path.join(other, "important.txt")
+        mk(keep, b"real user data")
+        code, err = self.req("POST", "/api/testdata/generate", {"path": other})
+        self.assertEqual(code, 409, err)
+        self.assertTrue(os.path.isfile(keep))
+        self.assertEqual(sorted(os.listdir(other)), ["important.txt"])
         # имена файлов/каталогов укладываются в 255 байт (ext4/btrfs)
         for root, dirs, files in os.walk(target):
             for name in dirs + files:
