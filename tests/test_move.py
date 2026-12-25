@@ -853,6 +853,83 @@ class TestMove(unittest.TestCase):
         self.assertEqual(len([e for e in hist2["events"]
                               if e["status"] == "moved"]), 1)
 
+    def test_p2_04_export_batches_identities_and_single_pass(self):
+        # P2-04/P2-03: экспорт не делает N+1 get_file на строку — отпечатки
+        # читаются пакетно на группу, снимок и XLSX строятся без дублей
+        paths = []
+        for i in range(4):
+            for root in ("a", "b"):
+                p = os.path.join(self.src, "g%d" % i, root, "f%d.bin" % i)
+                mk(p, big(50 + i))
+                paths.append(p)
+        self.add_source()
+        self.scan("file")
+        ids_calls = []
+        get_calls = []
+        orig_ids = server.STORE.file_identities
+        orig_get = server.STORE.get_file
+
+        def spy_ids(batch):
+            batch = list(batch)
+            ids_calls.append(len(batch))
+            return orig_ids(batch)
+
+        def spy_get(path):
+            get_calls.append(path)
+            return orig_get(path)
+
+        server.STORE.file_identities = spy_ids
+        server.STORE.get_file = spy_get
+        try:
+            raw, rows = self.export("file")
+        finally:
+            server.STORE.file_identities = orig_ids
+            server.STORE.get_file = orig_get
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(sum(ids_calls), 8)
+        self.assertTrue(all(n == 2 for n in ids_calls), ids_calls)
+        self.assertEqual(get_calls, [])
+        eid = rows[0]["row_id"].split(":")[0]
+        snap = move_engine.load_snapshot(server.STORE, eid)
+        self.assertEqual(len(snap["rows"]), 8)
+        self.assertTrue(all(r.get("ino") is not None and
+                            r.get("mtime_ns") is not None for r in snap["rows"]))
+
+    def test_p2_06_dir_original_deep_check_cached_in_batch(self):
+        # P2-06: состав оригинала-каталога глубоко проверяется один раз
+        # на партию, при этом лёгкая проверка корня остаётся перед каждым
+        # перемещением
+        o = os.path.join(self.src, "a", "data")
+        m1 = os.path.join(self.src, "b", "data")
+        m2 = os.path.join(self.src, "c", "data")
+        for d in (o, m1, m2):
+            mk(os.path.join(d, "inner.bin"), big(51))
+        self.add_source()
+        self.scan("dir", min_size_mb=0)
+        raw, rows = self.export("dir")
+        marks = {}
+        for r in rows:
+            if r["path"] in (m1, m2):
+                marks[r["path"]] = "1"
+        rep = self.check_xlsx(self.make_marked(rows, marks))
+        self.assertTrue(rep["can_move"], rep)
+        self.assertEqual(rep["planned_count"], 2)
+        calls = []
+        orig_sig = server._subtree_sig_disk
+
+        def spy_sig(path, excluded, strict=False):
+            calls.append(path)
+            return orig_sig(path, excluded, strict=strict)
+
+        server._subtree_sig_disk = spy_sig
+        try:
+            res = self.execute_check(rep["check_id"])
+        finally:
+            server._subtree_sig_disk = orig_sig
+        self.assertEqual(len(res["moved"]), 2, res)
+        self.assertEqual(calls.count(o), 1, calls)
+        self.assertTrue(os.path.isdir(o))
+
     def test_fast_mode_full_hash_mismatch_is_blocking(self):
         # одинаковые первые N МБ, разные хвосты: префиксный хэш совпал,
         # но полный SHA-256 различает файлы — блокирующая ошибка

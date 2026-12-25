@@ -42,7 +42,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.2.0"
+VERSION = "3.0.0"
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
@@ -723,6 +723,21 @@ class Store:
                     "mtime_ns": r[3], "hash": r[4], "hash_mb": r[5],
                     "ctime_ns": r[6], "ino": r[7], "dev": r[8],
                     "hash_scheme": r[9]} if r else None
+
+    def file_identities(self, paths):
+        """Пакетно прочитать отпечатки файлов для экспорта (P2-04/P2-03:
+        без N+1 SELECT на каждую строку)."""
+        items = list(paths)
+        out = {}
+        with self._lock:
+            for i in range(0, len(items), 500):
+                part = items[i:i + 500]
+                sql = ("SELECT path, mtime_ns, ctime_ns, ino, dev FROM files "
+                       "WHERE path IN (%s)" % ",".join("?" * len(part)))
+                for path, mtime_ns, ctime_ns, ino, dev in                         self._conn.execute(sql, part):
+                    out[path] = {"mtime_ns": mtime_ns, "ctime_ns": ctime_ns,
+                                 "ino": ino, "dev": dev}
+        return out
 
     def upsert_dir(self, path, name, mtime, meta, now):
         """True — строка каталога заменена (состав/время изменились):
@@ -1710,13 +1725,18 @@ def query_file_groups(min_bytes, use_date, excludes=(), sources=None, cancel=Non
     проиндексированных путях; sources — область поиска (H4): запрос
     ограничен активными источниками на уровне SQL (старые строки вне
     источников не читаются). ino/dev — идентичность для M3 (жёсткие
-    ссылки: одно физическое содержимое под разными именами)."""
+    ссылки: одно физическое содержимое под разными именами).
+    P2-03: участники всех подходящих групп выбираются одним
+    упорядоченным JOIN-запросом (вместо N+1 по группе), группировка —
+    последовательно в Python."""
     excluded = make_excluder(excludes)
     covered = make_cover(sources) if sources is not None else None
     if sources is not None:
         scope, sargs = scope_sql(sources)
+        scope_f, sargs_f = scope_sql(sources, "f.path")
     else:
         scope, sargs = "1=1", []
+        scope_f, sargs_f = "1=1", []
 
     def q(sql, args=()):
         if cancel is not None:
@@ -1724,30 +1744,36 @@ def query_file_groups(min_bytes, use_date, excludes=(), sources=None, cancel=Non
         return STORE.q(sql, args)
 
     if use_date:
-        rows = q(
-            "SELECT name, size, mtime, COUNT(*) c FROM files WHERE size > ? "
-            "AND " + scope + " GROUP BY name, size, mtime HAVING c >= 2 "
-            "ORDER BY name, size", (min_bytes,) + tuple(sargs))
+        inner = ("SELECT name, size, mtime FROM files WHERE size > ? AND "
+                 + scope + " GROUP BY name, size, mtime HAVING COUNT(*) >= 2")
+        cond = "f.name = g.name AND f.size = g.size AND f.mtime = g.mtime"
+        order = "f.name, f.size, f.mtime, f.path"
     else:
-        rows = q(
-            "SELECT name, size, MAX(mtime), COUNT(*) c FROM files WHERE size > ? "
-            "AND " + scope + " GROUP BY name, size HAVING c >= 2 "
-            "ORDER BY name, size", (min_bytes,) + tuple(sargs))
+        inner = ("SELECT name, size FROM files WHERE size > ? AND "
+                 + scope + " GROUP BY name, size HAVING COUNT(*) >= 2")
+        cond = "f.name = g.name AND f.size = g.size"
+        order = "f.name, f.size, f.path"
+    rows = q(
+        "SELECT f.name, f.size, f.mtime, f.path, f.hash, f.hash_mb, "
+        "f.ino, f.dev FROM files f JOIN (" + inner + ") g ON " + cond +
+        " WHERE " + scope_f + " ORDER BY " + order,
+        (min_bytes,) + tuple(sargs) + tuple(sargs_f))
+    groups = {}
+    for i, (name, size, mtime, path, h, hmb, ino, dev) in enumerate(rows):
+        if cancel is not None and (i & 1023) == 0 and cancel.is_set():
+            raise Cancelled()
+        if excluded(path):
+            continue
+        if covered is not None and not covered(path):
+            continue
+        key = (name, size, mtime if use_date else None)
+        groups.setdefault(key, []).append((path, size, mtime, h, hmb, ino, dev))
     cands = []
-    for name, size, mtime, _c in rows:
+    for key, members in groups.items():
         if cancel is not None and cancel.is_set():
             raise Cancelled()
-        members = q(
-            "SELECT path, size, mtime, hash, hash_mb, ino, dev FROM files "
-            "WHERE name = ? AND size = ? AND " + scope + " ORDER BY path",
-            (name, size) + tuple(sargs))
-        members = [m for m in members if not excluded(m[0])]
-        if covered is not None:
-            members = [m for m in members if covered(m[0])]
-        if use_date:
-            members = [m for m in members if m[2] == mtime]
         if len(members) >= 2:
-            cands.append(((name, size, mtime if use_date else None), members))
+            cands.append((key, members))
     return cands
 
 
@@ -1778,13 +1804,15 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     режимах вложенность схлопывается между любыми группами (ревью C2:
     эталон — «показывать только верхний дубликат»).
     sources — область поиска (H4): каталоги вне активных источников не
-    предлагаются."""
+    предлагаются. P2-03: один JOIN-запрос вместо N+1 по группам."""
     excluded = make_excluder(excludes)
     covered = make_cover(sources) if sources is not None else None
     if sources is not None:
         scope, sargs = scope_sql(sources)
+        scope_d, sargs_d = scope_sql(sources, "d.path")
     else:
         scope, sargs = "1=1", []
+        scope_d, sargs_d = "1=1", []
 
     def q(sql, args=()):
         if cancel is not None:
@@ -1794,55 +1822,78 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     cands = []
     if ignore_names:
         sig = "dsig" if use_date else "nsig"
+        inner = ("SELECT size, %s FROM dirs WHERE size > ? AND %s IS NOT NULL "
+                 "AND %s GROUP BY size, %s HAVING COUNT(*) >= 2"
+                 % (sig, sig, scope, sig))
         rows = q(
-            "SELECT size, MAX(mtime), %s, COUNT(*) c FROM dirs "
-            "WHERE size > ? AND %s IS NOT NULL AND %s "
-            "GROUP BY size, %s HAVING c >= 2 ORDER BY size" % (sig, sig, scope, sig),
-            (min_bytes,) + tuple(sargs))
-        for size, _mtime, s, _c in rows:
+            "SELECT d.path, d.size, d.count, d.mtime, g.%s FROM dirs d JOIN ("
+            % sig + inner + ") g ON d.size = g.size AND d.%s = g.%s WHERE %s "
+            "ORDER BY d.size, g.%s, d.path" % (sig, sig, scope_d, sig),
+            (min_bytes,) + tuple(sargs) + tuple(sargs_d))
+        groups = {}
+        for i, (path, size, count, mtime, s) in enumerate(rows):
+            if cancel is not None and (i & 1023) == 0 and cancel.is_set():
+                raise Cancelled()
+            if excluded(path):
+                continue
+            if covered is not None and not covered(path):
+                continue
+            groups.setdefault((size, s), []).append((path, size, count, mtime))
+        for (size, _s), members in groups.items():
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
-            members = q(
-                "SELECT path, size, count, mtime FROM dirs "
-                "WHERE size = ? AND %s = ? AND %s ORDER BY path" % (sig, scope),
-                (size, s) + tuple(sargs))
-            members = [m for m in members if not excluded(m[0])]
-            if covered is not None:
-                members = [m for m in members if covered(m[0])]
             if len(members) >= 2:
                 # имя группы — имя первого члена (сортировка по пути
                 # детерминирована); сами пути видны в составе группы
                 cands.append(((os.path.basename(members[0][0]), size, None),
                               members))
-    else:
-        if use_date:
-            rows = q(
-                "SELECT name, size, dsig, COUNT(*) c FROM dirs "
-                "WHERE size > ? AND dsig IS NOT NULL AND " + scope + " "
-                "GROUP BY name, size, dsig HAVING c >= 2 ORDER BY name, size",
-                (min_bytes,) + tuple(sargs))
-        else:
-            rows = q(
-                "SELECT name, size, MAX(mtime), COUNT(*) c FROM dirs "
-                "WHERE size > ? AND " + scope + " GROUP BY name, size "
-                "HAVING c >= 2 ORDER BY name, size", (min_bytes,) + tuple(sargs))
-        for name, size, sig, _c in rows:
+    elif use_date:
+        inner = ("SELECT name, size, dsig FROM dirs WHERE size > ? "
+                 "AND dsig IS NOT NULL AND " + scope +
+                 " GROUP BY name, size, dsig HAVING COUNT(*) >= 2")
+        rows = q(
+            "SELECT d.name, d.size, d.path, d.count, d.mtime, g.dsig "
+            "FROM dirs d JOIN (" + inner + ") g ON d.name = g.name "
+            "AND d.size = g.size AND d.dsig = g.dsig WHERE " + scope_d +
+            " ORDER BY d.name, d.size, g.dsig, d.path",
+            (min_bytes,) + tuple(sargs) + tuple(sargs_d))
+        groups = {}
+        for i, (name, size, path, count, mtime, dsig) in enumerate(rows):
+            if cancel is not None and (i & 1023) == 0 and cancel.is_set():
+                raise Cancelled()
+            if excluded(path):
+                continue
+            if covered is not None and not covered(path):
+                continue
+            groups.setdefault((name, size, dsig),
+                              []).append((path, size, count, mtime))
+        for (name, size, _dsig), members in groups.items():
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
-            if use_date:
-                members = q(
-                    "SELECT path, size, count, mtime FROM dirs "
-                    "WHERE name = ? AND size = ? AND dsig = ? AND " + scope +
-                    " ORDER BY path", (name, size, sig) + tuple(sargs))
-            else:
-                members = q(
-                    "SELECT path, size, count, mtime FROM dirs "
-                    "WHERE name = ? AND size = ? AND " + scope +
-                    " ORDER BY path", (name, size) + tuple(sargs))
-            members = [m for m in members if not excluded(m[0])]
-            if covered is not None:
-                members = [m for m in members if covered(m[0])]
-            cands.append(((name, size, None), members))
+            if len(members) >= 2:
+                cands.append(((name, size, None), members))
+    else:
+        inner = ("SELECT name, size FROM dirs WHERE size > ? AND " + scope +
+                 " GROUP BY name, size HAVING COUNT(*) >= 2")
+        rows = q(
+            "SELECT d.name, d.size, d.path, d.count, d.mtime FROM dirs d "
+            "JOIN (" + inner + ") g ON d.name = g.name AND d.size = g.size "
+            "WHERE " + scope_d + " ORDER BY d.name, d.size, d.path",
+            (min_bytes,) + tuple(sargs) + tuple(sargs_d))
+        groups = {}
+        for i, (name, size, path, count, mtime) in enumerate(rows):
+            if cancel is not None and (i & 1023) == 0 and cancel.is_set():
+                raise Cancelled()
+            if excluded(path):
+                continue
+            if covered is not None and not covered(path):
+                continue
+            groups.setdefault((name, size), []).append((path, size, count, mtime))
+        for (name, size), members in groups.items():
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if len(members) >= 2:
+                cands.append(((name, size, None), members))
     if hash_mode:
         return [(gk, ms) for gk, ms in cands if len(ms) >= 2]
     # быстрый режим: схлопывание вложенности между группами (ревью C2) —
@@ -3785,19 +3836,28 @@ class Handler(BaseHTTPRequestHandler):
         exported_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         export_id = "%s-%s" % (ts, secrets.token_hex(3))
         stale_note = "Результат сканирования устарел (индекс обновлён после поиска)." if stale else ""
-        export_entries = []
+        groups = scan.get("groups", [])
+        include_note = bool(stale_note) or any(bool(g.get("errors"))
+                                               for g in groups)
+        headers = move_engine.export_headers(kind, include_note)
+        # P2-04: строки для XLSX и снимка строятся за один проход, без
+        # промежуточных export_entries/копий; снимок пишется потоково и
+        # освобождается до сборки XLSX
+        rows = []
         snap_rows = []
         row_idx = 0
         dir_sig_cache = {}
-        for gi, g in enumerate(scan.get("groups", [])):
+        for gi, g in enumerate(groups):
             gid = "%s-%d" % (kind, gi)
             glabel = "%d — %s" % (gi + 1, g.get("name", ""))
             if kind == "file":
                 entries = [(f["path"], f.get("size"), "", f.get("mtime"))
                            for f in (g.get("all_files") or g.get("files") or [])]
+                ident_map = STORE.file_identities([e[0] for e in entries])
             else:
                 entries = [(m["path"], m.get("size"), m.get("files"), m.get("mtime"))
                            for m in (g.get("members") or [])]
+                ident_map = {}
             for path, size, cnt, mtime in entries:
                 row_idx += 1
                 rid = "%s:r%06d" % (export_id, row_idx)
@@ -3811,16 +3871,6 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             dir_sig_cache[path] = None
                     dsig = dir_sig_cache[path]
-                identity = {}
-                if kind == "file":
-                    fi = STORE.get_file(path)
-                    if fi:
-                        identity = {
-                            "mtime_ns": fi.get("mtime_ns"),
-                            "ctime_ns": fi.get("ctime_ns"),
-                            "ino": fi.get("ino"),
-                            "dev": fi.get("dev"),
-                        }
                 srow = {
                     "row_id": rid, "kind": kind, "group_id": gid,
                     "group_label": glabel, "path": path,
@@ -3829,15 +3879,19 @@ class Handler(BaseHTTPRequestHandler):
                     "mtime": int(mtime) if mtime is not None else None,
                     "note": stale_note, "is_error": False, "dir_sig": dsig,
                 }
-                srow.update(identity)
+                ident = ident_map.get(path)
+                if ident:
+                    srow.update(ident)
                 snap_rows.append(srow)
-                export_entries.append({
-                    "path": path, "type": "Файл" if kind == "file" else "Каталог",
-                    "group": glabel,
-                    "size": move_engine.human_size(size) if size is not None else "",
-                    "files": str(cnt) if cnt not in (None, "") else "",
-                    "note": stale_note, "row_id": rid,
-                })
+                r = ["", path, "Файл" if kind == "file" else "Каталог",
+                     glabel,
+                     move_engine.human_size(size) if size is not None else ""]
+                if kind == "dir":
+                    r.append(str(cnt) if cnt not in (None, "") else "")
+                if include_note:
+                    r.append(stale_note)
+                r.append(rid)
+                rows.append(r)
             for e in g.get("errors", []) or []:
                 row_idx += 1
                 rid = "%s:r%06d" % (export_id, row_idx)
@@ -3854,37 +3908,20 @@ class Handler(BaseHTTPRequestHandler):
                     "note": note, "is_error": True, "dir_sig": None,
                 }
                 snap_rows.append(srow)
-                export_entries.append({
-                    "path": path, "type": "Файл" if kind == "file" else "Каталог",
-                    "group": glabel, "size": "", "files": "",
-                    "note": note, "row_id": rid,
-                })
-        include_note = any(bool(e["note"]) for e in export_entries)
-        headers = move_engine.export_headers(kind, include_note)
-        rows = []
-        for e in export_entries:
-            r = ["", e["path"], e["type"], e["group"], e["size"]]
-            if kind == "dir":
-                r.append(e["files"])
-            if include_note:
-                r.append(e["note"])
-            r.append(e["row_id"])
-            rows.append(r)
+                r = ["", path, "Файл" if kind == "file" else "Каталог",
+                     glabel, ""]
+                if kind == "dir":
+                    r.append("")
+                if include_note:
+                    r.append(note)
+                r.append(rid)
+                rows.append(r)
         widths = [20, 52, 10, 30, 12]
         if kind == "dir":
             widths.append(9)
         if include_note:
             widths.append(44)
         widths.append(26)
-        try:
-            body = xlsx_io.write_workbook(
-                headers, rows,
-                sheet_name="Файлы" if kind == "file" else "Каталоги",
-                col_widths=widths,
-                hidden_cols=[len(headers)])  # ID строки — скрытая колонка
-        except xlsx_io.XlsxError as e:
-            # P2-05: не выдаём файл, который сами не сможем импортировать
-            return self._err(400, str(e))
         snapshot = {
             "version": 1, "export_id": export_id, "created_at": time.time(),
             "exported_at": exported_at, "kind": kind, "params": params,
@@ -3897,6 +3934,22 @@ class Handler(BaseHTTPRequestHandler):
             log("ошибка сохранения снимка экспорта: %s" % e)
             return self._err(500, "не удалось сохранить снимок экспорта в %s: %s"
                              % (move_engine.exports_dir(STORE), e))
+        snap_file = move_engine.snapshot_path(STORE, export_id)
+        del snapshot, snap_rows
+        try:
+            body = xlsx_io.write_workbook(
+                headers, rows,
+                sheet_name="Файлы" if kind == "file" else "Каталоги",
+                col_widths=widths,
+                hidden_cols=[len(headers)])  # ID строки — скрытая колонка
+        except xlsx_io.XlsxError as e:
+            # P2-05: не выдаём файл, который сами не сможем импортировать;
+            # снимок от неудавшегося экспорта не оставляем
+            try:
+                os.unlink(snap_file)
+            except OSError:
+                pass
+            return self._err(400, str(e))
         fname = "dedup-scan-%s-%s.xlsx" % (kind, ts)
         self.send_response(200)
         self.send_header("Content-Type",

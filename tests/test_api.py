@@ -2555,6 +2555,66 @@ class TestDedup(unittest.TestCase):
             shutil.rmtree(h)
 
 
+    def test_p2_03_query_groups_single_join_query(self):
+        # P2-03: участники всех групп выбираются одним SQL-запросом
+        # (а не N+1 по группе) для файлов и каталогов во всех режимах
+        hf = os.path.join(FIX, "p203f")
+        hd = os.path.join(FIX, "p203d")
+        try:
+            for i in range(5):
+                for root in ("a", "b"):
+                    mk(os.path.join(hf, "g%d" % i, root, "dup.bin"),
+                       bytes([i + 1]) * (1000 * (i + 1)))
+            for j in range(3):
+                for root in ("p", "q"):
+                    mk(os.path.join(hd, "dirgrp%d" % j, root,
+                                    "data%d" % j, "inner.bin"),
+                       bytes([10 + j]) * (2000 * (j + 1)))
+            st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            server.walk_index([hf, hd], [], st, threading.Event())
+            counts = {"q": 0, "q_cancel": 0}
+            orig_q = server.STORE.q
+            orig_qc = server.STORE.q_cancel
+
+            def spy_q(*args, **kw):
+                counts["q"] += 1
+                return orig_q(*args, **kw)
+
+            def spy_qc(*args, **kw):
+                counts["q_cancel"] += 1
+                return orig_qc(*args, **kw)
+
+            server.STORE.q = spy_q
+            server.STORE.q_cancel = spy_qc
+            try:
+                for use_date in (False, True):
+                    counts["q"] = counts["q_cancel"] = 0
+                    cands = server.query_file_groups(0, use_date, sources=[hf])
+                    self.assertEqual(len(cands), 5)
+                    self.assertEqual(counts["q"] + counts["q_cancel"], 1)
+                    for _gk, members in cands:
+                        self.assertEqual(len(members), 2)
+                for use_date in (False, True):
+                    for ignore_names in (False, True):
+                        counts["q"] = counts["q_cancel"] = 0
+                        cands = server.query_dir_groups(
+                            0, use_date, hash_mode=True,
+                            ignore_names=ignore_names, sources=[hd])
+                        self.assertTrue(cands, (use_date, ignore_names))
+                        self.assertEqual(counts["q"] + counts["q_cancel"], 1)
+                        if not ignore_names:
+                            names = sorted(gk[0] for gk, _m in cands)
+                            self.assertEqual(names,
+                                             ["data0", "data1", "data2"])
+                            for _gk, members in cands:
+                                self.assertEqual(len(members), 2)
+            finally:
+                server.STORE.q = orig_q
+                server.STORE.q_cancel = orig_qc
+        finally:
+            shutil.rmtree(hf, ignore_errors=True)
+            shutil.rmtree(hd, ignore_errors=True)
+
     def test_p1_03_global_index_generation_stale_both_tabs(self):
         # единая версия индекса: изменение индекса в одной вкладке делает
         # устаревшими результаты обеих вкладок; снимок экспорта помнит версию

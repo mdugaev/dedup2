@@ -119,9 +119,9 @@ def save_snapshot(store, snapshot):
     path = snapshot_path(store, eid)
     tmp = path + ".tmp-" + secrets.token_hex(4)
     try:
-        with gzip.open(tmp, "wb") as f:
-            f.write(json.dumps(snapshot, ensure_ascii=False,
-                               separators=(",", ":")).encode("utf-8"))
+        # P2-04: потоковая запись JSON в gzip без полной строки/байтов в RAM
+        with gzip.open(tmp, "wt", encoding="utf-8", newline="") as f:
+            json.dump(snapshot, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -1405,6 +1405,11 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
 
     notes = {}
     cancelled = False
+    # P2-06: глубокая проверка состава оригиналов-каталогов выполняется
+    # один раз на оригинал за партию; лёгкая проверка lstat/отпечатка
+    # по-прежнему идёт перед каждым перемещением и ловит исчезновение/
+    # изменение корня оригинала
+    verified_orig_dirs = set()
     for t in targets:
         if cancel_check():
             # P1-02: отмена прекращает новые перемещения; уже выполненные
@@ -1464,6 +1469,11 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                     reason = "оригинал изменился после проверки: %s" % op
                     break
                 if oc.get("kind") == "dir" and oc.get("dir_sig"):
+                    okey = (op, oc.get("dir_sig"), oc.get("dev"), oc.get("ino"),
+                            oc.get("size"), oc.get("mtime_ns"),
+                            oc.get("ctime_ns"))
+                    if okey in verified_orig_dirs:
+                        continue
                     issue = _unsupported_in_tree(op, excluded)
                     if issue:
                         reason = "оригинал содержит неподдерживаемый объект после проверки: %s" % issue[0]
@@ -1481,6 +1491,7 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                     if sig_digest(osig) != oc["dir_sig"]:
                         reason = "состав оригинала изменился после проверки: %s" % op
                         break
+                    verified_orig_dirs.add(okey)
         # для каталога заново сверяем состав всего поддерева
         if reason is None and kind == "dir":
             ex_inside = _excluded_inside(src, plan.get("excludes") or [])
@@ -1503,6 +1514,28 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                         reason = "не удалось перечитать состав каталога после проверки"
                     elif sig_digest(sig) != expected_sig:
                         reason = "состав каталога изменился после проверки"
+        # P2-08: финальная проверка цели максимально близко к rename —
+        # между первой проверкой и перемещением могли пройти проверки
+        # оригиналов и обход большого каталога
+        if reason is None:
+            try:
+                st2 = os.lstat(src)
+            except OSError as e:
+                reason = ("объект исчез после проверки"
+                          if e.errno == errno.ENOENT
+                          else "нет доступа к объекту: %s" % e)
+            else:
+                if stat.S_ISLNK(st2.st_mode):
+                    reason = "объект стал симлинком после проверки"
+                elif (kind == "dir" and not stat.S_ISDIR(st2.st_mode)) or \
+                        (kind == "file" and not stat.S_ISREG(st2.st_mode)):
+                    reason = "тип объекта изменился после проверки"
+                elif (st2.st_dev != t.get("dev") or st2.st_ino != t.get("ino")
+                      or st2.st_size != t.get("size")
+                      or st2.st_mtime_ns != t.get("mtime_ns")
+                      or (t.get("ctime_ns") is not None
+                          and st2.st_ctime_ns != t.get("ctime_ns"))):
+                    reason = "объект изменился после проверки"
         if reason is None:
             rel = os.path.relpath(src, t["source"])
             if rel.startswith(".."):
