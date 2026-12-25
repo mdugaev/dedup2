@@ -137,6 +137,8 @@ DEFAULT_FILES = ("server.py", "xlsx_io.py", "move_engine.py", "testdata.py",
                  "acceptance_checklist.md",
                  "static/app.js", "static/index.html", "static/style.css")
 HB_INTERVAL = 60        # хартбит журнала: строка не реже раза в минуту
+WALK_FILE_BATCH = 1000  # пакетная запись файлов обхода в индекс
+WALK_CHECK_EVERY = 256  # как часто внутри каталога обновлять прогресс/отмену
 RESTART_DELAY = 1.0     # пауза перед execv — дать ответу дойти до клиента
 UPDATE_CHECK_TIMEOUT = 120  # секунд на проверку нового кода (compile+import)
 _UPDATE_LOCK = threading.Lock()  # одно обновление одновременно
@@ -701,6 +703,56 @@ class Store:
             self._conn.commit()  # M1: каждая мутация долговечна сама по себе
             return row is not None
 
+    def upsert_files_batch(self, items, now):
+        """Пакетная запись файлов обхода: один SELECT существующих
+        отпечатков на пачку (до 500 путей) и один commit на вызов.
+        items — [(path, name, size, mtime, mtime_ns, ctime_ns, ino, dev)].
+        Возвращает пути существовавших строк, состояние которых изменилось
+        (их предков нужно инвалидировать); новые строки не возвращаются."""
+        items = list(items)
+        if not items:
+            return []
+        changed = []
+        wrote = False
+        with self._lock:
+            try:
+                for start in range(0, len(items), 500):
+                    chunk = items[start:start + 500]
+                    paths = [it[0] for it in chunk]
+                    sql = ("SELECT path, size, mtime, mtime_ns, ctime_ns, ino, dev "
+                           "FROM files WHERE path IN (%s)" % ",".join("?" * len(paths)))
+                    existing = {}
+                    for row in self._conn.execute(sql, paths):
+                        existing[row[0]] = (row[1], row[2], row[3],
+                                            row[4], row[5], row[6])
+                    rows = []
+                    for it in chunk:
+                        path, name, size, mtime, mtime_ns, ctime_ns, ino, dev = it
+                        old = existing.get(path)
+                        if old is not None and old == (size, mtime, mtime_ns,
+                                                      ctime_ns, ino, dev):
+                            continue  # без изменений — хэш сохраняем
+                        if old is not None:
+                            changed.append(path)
+                        rows.append((path, name, size, mtime, mtime_ns, now,
+                                     ctime_ns, ino, dev, _parent_of(path)))
+                    if rows:
+                        self._conn.executemany(
+                            "INSERT OR REPLACE INTO files (path, name, size, "
+                            "mtime, mtime_ns, updated, ctime_ns, ino, dev, "
+                            "parent_path) VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+                        wrote = True
+                if wrote:
+                    self._mut += 1
+                    self._conn.commit()
+            except BaseException:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        return changed
+
     def fill_identity(self, path, ctime_ns, ino, dev):
         """Дописать идентичность файла (H2) НЕ трогая хэш — для строк,
         созданных до появления столбцов, когда хэш пересчитан по текущему
@@ -847,6 +899,28 @@ class Store:
                 if nxt == p:
                     break
                 p = nxt
+            self._mut += 1
+            self._conn.commit()
+
+    def invalidate_ancestors_batch(self, paths):
+        """Пакетная инвалидация предков для нескольких изменённых файлов:
+        все уникальные каталоги-предки обновляются одним executemany/commit."""
+        anc = set()
+        for path in paths:
+            p = os.path.dirname(path.rstrip("/"))
+            while p:
+                anc.add(p)
+                nxt = os.path.dirname(p)
+                if nxt == p:
+                    break
+                p = nxt
+        if not anc:
+            return
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE dirs SET hash = NULL, hash_mb = NULL, "
+                "hash_scheme = NULL, dsig = NULL, nsig = NULL WHERE path = ?",
+                [(p,) for p in anc])
             self._mut += 1
             self._conn.commit()
 
@@ -999,7 +1073,7 @@ class Store:
             self._mut += 1
             self._conn.commit()
 
-    def sweep_dir(self, dirpath, seen_files, seen_dirs):
+    def sweep_dir(self, dirpath, seen_files, seen_dirs, cancel=None):
         """Удалить из индекса записи о непосредственных детях каталога,
         которые в текущем обходе не встретились (только для успешно
         прочитанных каталогов). Удалённые подкаталоги чистятся вместе
@@ -1013,28 +1087,47 @@ class Store:
 
         M6: дети выбираются и сравниваются в Python — без «NOT IN (?,…)?»
         из десятков тысяч параметров (лимит SQLite 32766); drop_subtree
-        итеративен (глубокая вложенность не переполняет стек)."""
+        итеративен (глубокая вложенность не переполняет стек).
+        Для больших каталогов выборка читается под замком, а сравнение —
+        без удержания замка БД; мире set-ы строятся только если в индексе
+        уже есть дети; поддерживается отмена."""
         with self._lock:
-            sel_f = "SELECT path FROM files WHERE parent_path = ?"
-            sel_d = "SELECT path FROM dirs WHERE parent_path = ?"
-            args = (dirpath,)
-
-            # файлы: непосредственные дети, не встретившиеся в обходе
+            rows_f = [r[0] for r in self._conn.execute(
+                "SELECT path FROM files WHERE parent_path = ?",
+                (dirpath,)).fetchall()]
+            rows_d = [r[0] for r in self._conn.execute(
+                "SELECT path FROM dirs WHERE parent_path = ?",
+                (dirpath,)).fetchall()]
+        gone = []
+        if rows_f:
             keep_f = set(seen_files)
-            gone = [(p,) for (p,) in
-                    self._conn.execute(sel_f, args).fetchall()
-                    if p not in keep_f]
+            for i, p in enumerate(rows_f):
+                if cancel is not None and (i & 1023) == 0 and cancel.is_set():
+                    raise Cancelled()
+                if p not in keep_f:
+                    gone.append((p,))
+        drop_dirs = []
+        if rows_d:
+            keep_d = set(seen_dirs)
+            for i, gp in enumerate(rows_d):
+                if cancel is not None and (i & 1023) == 0 and cancel.is_set():
+                    raise Cancelled()
+                if gp not in keep_d:
+                    drop_dirs.append(gp)
+        if not gone and not drop_dirs:
+            return 0
+        with self._lock:
             if gone:
                 self._conn.executemany("DELETE FROM files WHERE path = ?", gone)
-            # каталоги: то же; отсутствующие удаляются вместе с поддеревом
-            keep_d = set(seen_dirs)
-            dropped = 0
-            for (gp,) in self._conn.execute(sel_d, args).fetchall():
-                if gp not in keep_d:
-                    self._drop_subtree_locked(gp)
-                    dropped += 1
-            if gone or dropped:
-                self._mut += 1
+            for i, gp in enumerate(drop_dirs):
+                if cancel is not None and cancel.is_set():
+                    # уже выполненные удаления фиксируем и прерываемся;
+                    # индекс помечается неполным, следующий обход достроит
+                    self._mut += 1
+                    self._conn.commit()
+                    raise Cancelled()
+                self._drop_subtree_locked(gp)
+            self._mut += 1
             self._conn.commit()
             return len(gone)
 
@@ -1613,46 +1706,79 @@ def _walk_index(sources, excludes, st, cancel, local=False):
             log("хартбит: раскрытие — %d каталогов, %d записей, RSS %s МБ"
                 % (st["dirs_seen"], st["files_seen"], rss_mb()))
         kids = []
-        own_files = []
         meta = []
         read_ok = True
+        own_sum = 0
+        own_count = 0
+        batch = []
+        entries_seen = 0
+        # потоковый обход каталога: не держим в памяти одновременно список
+        # DirEntry и список файлов; файлы пишутся пакетами в индекс
         try:
             with os.scandir(d) as it:
-                entries = list(it)
+                for ent in it:
+                    entries_seen += 1
+                    if (entries_seen % WALK_CHECK_EVERY) == 0:
+                        if cancel.is_set():
+                            raise Cancelled()
+                        st["message"] = ("%s — обработано записей: %d"
+                                         % (d, entries_seen))
+                        if time.time() - last_hb >= HB_INTERVAL:
+                            last_hb = time.time()
+                            log("хартбит: раскрытие — %d каталогов, %d записей, "
+                                "в каталоге %s обработано %d, RSS %s МБ"
+                                % (st["dirs_seen"], st["files_seen"], d,
+                                   entries_seen, rss_mb()))
+                    try:
+                        if ent.is_symlink():
+                            continue
+                        # Служебные имена (!DEDUP.txt, !DEDUP-LOG.txt, корзина)
+                        # не индексируются и не участвуют в подписях каталогов.
+                        if move_engine.is_service_name(ent.name):
+                            continue
+                        if ent.is_dir(follow_symlinks=False):
+                            if not excluded(ent.path):
+                                kids.append(ent.path)
+                                try:
+                                    cmt = int(os.stat(ent.path).st_mtime)
+                                except OSError:
+                                    cmt = 0
+                                meta.append([ent.name, "d", 0, cmt])
+                        elif ent.is_file(follow_symlinks=False):
+                            info = ent.stat(follow_symlinks=False)
+                            size = info.st_size
+                            mtime = int(info.st_mtime)
+                            own_sum += size
+                            own_count += 1
+                            meta.append([ent.name, "f", size, mtime])
+                            st["files_seen"] += 1
+                            batch.append((ent.path, ent.name, size, mtime,
+                                          info.st_mtime_ns, info.st_ctime_ns,
+                                          info.st_ino, info.st_dev))
+                            if len(batch) >= WALK_FILE_BATCH:
+                                changed = STORE.upsert_files_batch(batch, now)
+                                if changed:
+                                    STORE.invalidate_ancestors_batch(changed)
+                                batch = []
+                    except OSError:
+                        continue
+        except Cancelled:
+            raise
         except OSError as e:
             inaccessible.append({"path": d, "error": str(e)})
-            entries = []
             read_ok = False
-        for ent in entries:
-            try:
-                if ent.is_symlink():
-                    continue
-                # Служебные имена (!DEDUP.txt, !DEDUP-LOG.txt, корзина)
-                # не индексируются и не участвуют в подписях каталогов.
-                if move_engine.is_service_name(ent.name):
-                    continue
-                if ent.is_dir(follow_symlinks=False):
-                    if not excluded(ent.path):
-                        kids.append(ent.path)
-                        stack.append((ent.path, False))
-                        try:
-                            cmt = int(os.stat(ent.path).st_mtime)
-                        except OSError:
-                            cmt = 0
-                        meta.append([ent.name, "d", 0, cmt])
-                elif ent.is_file(follow_symlinks=False):
-                    info = ent.stat(follow_symlinks=False)
-                    own_files.append((ent.path, ent.name, info.st_size,
-                                      int(info.st_mtime), info.st_mtime_ns,
-                                      info.st_ctime_ns, info.st_ino,
-                                      info.st_dev))
-                    meta.append([ent.name, "f", info.st_size, int(info.st_mtime)])
-                    st["files_seen"] += 1
-            except OSError:
-                continue
+            meta = []
+            kids = []
+            own_sum = 0
+            own_count = 0
+            batch = []
+        if read_ok and batch:
+            changed = STORE.upsert_files_batch(batch, now)
+            if changed:
+                STORE.invalidate_ancestors_batch(changed)
         meta.sort(key=lambda e: (e[0], e[1]))
         children[d] = kids
-        own[d] = (sum(f[2] for f in own_files), len(own_files))
+        own[d] = (own_sum, own_count)
         dread[d] = read_ok
         try:
             dmtime = int(os.stat(d).st_mtime)
@@ -1661,16 +1787,20 @@ def _walk_index(sources, excludes, st, cancel, local=False):
         if read_ok:
             # H4: недоступный каталог не перезаписывает запись индекса —
             # прежняя строка (и её хэш) сохраняются до успешного чтения
-            changed = STORE.upsert_dir(d, os.path.basename(d.rstrip("/")) or d, dmtime,
-                                       json.dumps(meta, ensure_ascii=False), now)
+            changed = STORE.upsert_dir(d, os.path.basename(d.rstrip("/")) or d,
+                                       dmtime,
+                                       json.dumps(meta, ensure_ascii=False),
+                                       now)
             if changed:
                 STORE.invalidate_ancestors(d)
-        for pth, name, size, mtime, mtime_ns, ctime_ns, ino, dev in own_files:
-            if STORE.upsert_file(pth, name, size, mtime, mtime_ns, now,
-                                 ctime_ns, ino, dev):
-                STORE.invalidate_ancestors(pth)
-        if read_ok:
-            STORE.sweep_dir(d, [f[0] for f in own_files], set(kids))
+            # sweep_dir получает поток имён файлов (set строится только
+            # если в индексе уже есть дети этого каталога)
+            STORE.sweep_dir(
+                d, (os.path.join(d, e[0]) for e in meta if e[1] == "f"),
+                kids, cancel=cancel)
+            # раскрываем детей только после успешного чтения каталога
+            for k in kids:
+                stack.append((k, False))
     log("обход: раскрытие завершено — %d каталогов, %d записей; начинается "
         "агрегация подписей" % (len(postorder), st["files_seen"]))
     n_post = len(postorder)
@@ -1710,7 +1840,9 @@ def _walk_index(sources, excludes, st, cancel, local=False):
         dm = STORE.get_dir(d)
         dlines = []
         nls = []
-        for name, kind, size, m in (dm["meta"] if dm else []):
+        for mi, (name, kind, size, m) in enumerate(dm["meta"] if dm else []):
+            if (mi & 4095) == 0 and cancel.is_set():
+                raise Cancelled()
             # ревью (аналог M12): префикс длины делает строку
             # неоднозначной только при равных кортежах — \t и \n в
             # именах не склеивают разные поддерева в одну подпись

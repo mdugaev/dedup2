@@ -2649,6 +2649,146 @@ class TestDedup(unittest.TestCase):
         finally:
             shutil.rmtree(h, ignore_errors=True)
 
+    def test_upsert_files_batch_and_invalidate_ancestors_batch(self):
+        st = server.STORE
+        p1 = "/bp/a/f1"
+        p2 = "/bp/a/f2"
+        changed = st.upsert_files_batch([
+            (p1, "f1", 10, T, T * 10 ** 9, 1, 2, 3),
+            (p2, "f2", 20, T, T * 10 ** 9, 1, 2, 4),
+        ], 100.0)
+        self.assertEqual(changed, [])
+        row = st.q("SELECT size, parent_path, hash FROM files WHERE path = ?",
+                   (p1,))[0]
+        self.assertEqual(row, (10, "/bp/a", None))
+        self.assertEqual(st.q("SELECT COUNT(*) FROM files")[0][0], 2)
+        # без изменений хэш сохраняется, строка не возвращается как changed
+        with st._lock:
+            st._conn.execute("UPDATE files SET hash = 'abc', hash_mb = 1 "
+                             "WHERE path = ?", (p1,))
+            st._conn.commit()
+        changed = st.upsert_files_batch([
+            (p1, "f1", 10, T, T * 10 ** 9, 1, 2, 3),
+        ], 101.0)
+        self.assertEqual(changed, [])
+        self.assertEqual(st.q("SELECT hash FROM files WHERE path = ?", (p1,))[0][0],
+                         "abc")
+        # изменение существующей строки → путь в changed, хэш обнулён
+        changed = st.upsert_files_batch([
+            (p1, "f1", 11, T, T * 10 ** 9, 1, 2, 3),
+        ], 102.0)
+        self.assertEqual(changed, [p1])
+        r = st.q("SELECT hash, size, updated FROM files WHERE path = ?", (p1,))[0]
+        self.assertIsNone(r[0])
+        self.assertEqual((r[1], r[2]), (11, 102.0))
+        # пакетная инвалидация предков
+        st.upsert_dir("/bp/a", "a", T, "[]", 100.0)
+        st.upsert_dir("/bp", "bp", T, "[]", 100.0)
+        with st._lock:
+            st._conn.execute(
+                "UPDATE dirs SET hash='h', hash_mb=1, dsig='d', nsig='n' "
+                "WHERE path IN ('/bp', '/bp/a')")
+            st._conn.commit()
+        st.invalidate_ancestors_batch([p1, "/bp/a/f2"])
+        rows = st.q("SELECT hash, hash_mb, dsig, nsig FROM dirs "
+                    "WHERE path IN ('/bp', '/bp/a')")
+        self.assertEqual(rows, [(None, None, None, None)] * 2)
+
+    def test_walk_streams_large_dir_batches_and_cancel(self):
+        h = os.path.join(FIX, "walk_big")
+        big = os.path.join(h, "big")
+        os.makedirs(big, exist_ok=True)
+        total = 2300
+        for i in range(total):
+            with open(os.path.join(big, "f%05d.bin" % i), "wb") as f:
+                f.write(b"123")
+        try:
+            calls = []
+            st = server.STORE
+            orig = st.upsert_files_batch
+
+            def spy(items, now):
+                items = list(items)
+                calls.append(len(items))
+                return orig(items, now)
+
+            st.upsert_files_batch = spy
+            info = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            try:
+                server.walk_index([h], [], info, threading.Event())
+            finally:
+                st.upsert_files_batch = orig
+            self.assertEqual(info["files_seen"], total)
+            self.assertGreaterEqual(len(calls), 3, calls)
+            self.assertTrue(all(n <= server.WALK_FILE_BATCH for n in calls), calls)
+            self.assertEqual(sum(calls), total)
+            drow = st.get_dir(big)
+            self.assertEqual(len(drow["meta"]), total)
+            self.assertEqual(drow["size"], total * 3)
+            self.assertEqual(drow["count"], total)
+            self.assertEqual(st.q("SELECT COUNT(*) FROM files")[0][0], total)
+            # отмена внутри большого каталога: успевает зафиксировать часть
+            # батчей, но прерывается на следующей проверке cancel
+            h2 = os.path.join(FIX, "walk_big_cancel")
+            big2 = os.path.join(h2, "big")
+            os.makedirs(big2, exist_ok=True)
+            total2 = 1200
+            for i in range(total2):
+                with open(os.path.join(big2, "c%05d.bin" % i), "wb") as f:
+                    f.write(b"x")
+            old_every = server.WALK_CHECK_EVERY
+            server.WALK_CHECK_EVERY = 1
+            cancel = threading.Event()
+
+            def spy_cancel(items, now):
+                r = orig(items, now)
+                cancel.set()
+                return r
+
+            st.upsert_files_batch = spy_cancel
+            info2 = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            try:
+                with self.assertRaises(server.Cancelled):
+                    server.walk_index([h2], [], info2, cancel)
+            finally:
+                st.upsert_files_batch = orig
+                server.WALK_CHECK_EVERY = old_every
+            partial = st.q("SELECT COUNT(*) FROM files WHERE path LIKE ?",
+                           (h2 + "/%",))[0][0]
+            self.assertGreater(partial, 0)
+            self.assertLess(partial, total2)
+            # повторный обход без отмены достраивает индекс целиком
+            info3 = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            server.walk_index([h2], [], info3, threading.Event())
+            self.assertEqual(st.q("SELECT COUNT(*) FROM files WHERE path LIKE ?",
+                                  (h2 + "/%",))[0][0], total2)
+            self.assertEqual(len(st.get_dir(big2)["meta"]), total2)
+        finally:
+            shutil.rmtree(h, ignore_errors=True)
+            shutil.rmtree(os.path.join(FIX, "walk_big_cancel"),
+                          ignore_errors=True)
+
+    def test_sweep_dir_cancel_keeps_rows(self):
+        d = os.path.join(FIX, "sweep_cancel", "dir")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "f.bin")
+        with open(p, "wb") as f:
+            f.write(b"x")
+        try:
+            info = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            server.walk_index([os.path.join(FIX, "sweep_cancel")], [], info,
+                              threading.Event())
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(server.Cancelled):
+                server.STORE.sweep_dir(d, [], [], cancel=cancel)
+            self.assertIsNotNone(server.STORE.get_file(p))
+            self.assertEqual(server.STORE.sweep_dir(d, [], [], cancel=None), 1)
+            self.assertIsNone(server.STORE.get_file(p))
+        finally:
+            shutil.rmtree(os.path.join(FIX, "sweep_cancel"),
+                          ignore_errors=True)
+
     def test_p2_03_query_groups_single_join_query(self):
         # P2-03: участники всех групп выбираются одним SQL-запросом
         # (а не N+1 по группе) для файлов и каталогов во всех режимах
