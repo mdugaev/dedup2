@@ -26,10 +26,6 @@ _SERVICE_PREFIXES = ("!dedup.txt.tmp-", "!dedup-log.txt.tmp-")
 ONE_MB = 1024 * 1024
 
 MARK_HEADER = "Удалить (1 — да; 0 или пусто — нет)"
-EXPORT_HEADERS = [
-    MARK_HEADER, "Путь", "Тип", "Группа", "Размер", "Файлов",
-    "Примечание", "ID строки",
-]
 
 
 def export_headers(kind, include_note):
@@ -246,11 +242,6 @@ def _warn(warnings, code, message, row_id=None, path=None, row=None,
                      "group_id": group_id})
 
 
-def _is_within(path, root):
-    r = root.rstrip("/")
-    return path != r and path.startswith(r + "/")
-
-
 def _has_symlink_component(path, source):
     """Проверить симлинки в компонентах от корня источника до path."""
     rel = os.path.relpath(path, source)
@@ -294,10 +285,6 @@ def _static_path_error(path, sources, excluded):
     if not (rpath.startswith(rsrc.rstrip("/") + os.sep)):
         return None, "путь выходит за пределы источника: %s" % path
     return src, None
-
-
-def _expected_type(kind):
-    return stat.S_ISDIR if kind == "dir" else stat.S_ISREG
 
 
 def _lstat_checked(path, kind, label):
@@ -685,7 +672,6 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     task["files_seen"] = 0
     task["dirs_seen"] = 0
     hash_by_group = {}
-    hash_by_path = {}
 
     def cancel_check():
         return bool(task.get("cancel") and task["cancel"].is_set())
@@ -709,7 +695,6 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
             h = None
         if h is not None:
             hash_by_group.setdefault(gid, []).append((p, h))
-            hash_by_path[p] = h
         task["hashed"] += 1
         if kind == "file":
             task["files_seen"] += 1

@@ -26,6 +26,7 @@ import testdata  # noqa: E402
 MFIX = os.path.join(ROOT, ".runtime", "tmp", "movefix")
 T = 1700000000
 ONE_MB = 1024 * 1024
+FULL_HEADERS = move_engine.export_headers("dir", True)
 
 
 def rmtree_force(path):
@@ -176,7 +177,7 @@ class TestMove(unittest.TestCase):
                 continue
             m = marks.get(r["path"], marks.get(r["row_id"], ""))
             out.append([m, r["path"], "", "", "", "", "", r["row_id"]])
-        return xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, out)
+        return xlsx_io.write_workbook(FULL_HEADERS, out)
 
     def upload_bytes(self, data, filename="marked.xlsx"):
         url = self.base + "/api/move/upload?filename=" + urllib.parse.quote(filename)
@@ -215,7 +216,7 @@ class TestMove(unittest.TestCase):
     # ---- XLSX ----
 
     def test_xlsx_roundtrip_special_values_and_bad_zip(self):
-        headers = move_engine.EXPORT_HEADERS
+        headers = FULL_HEADERS
         vals = [
             ["", "/src/имя, с запятой \"и\" кавычками\tтаб\nновая строка.txt",
              "Файл", "1 — группа", "1,25 МБ", "", "=формула не исполняется", "e:r000001"],
@@ -686,12 +687,12 @@ class TestMove(unittest.TestCase):
         rep = self.check_xlsx(bad)
         self.assertTrue(rep["blocking"])
         # неизвестный ID строки
-        bad = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
+        bad = xlsx_io.write_workbook(FULL_HEADERS, [
             ["1", a, "", "", "", "", "", "20260101-010101-abcdef:r999999"]])
         rep = self.check_xlsx(bad)
         self.assertTrue(rep["blocking"])
         # путь изменён в Excel
-        bad = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
+        bad = xlsx_io.write_workbook(FULL_HEADERS, [
             ["1", "/other/path", "", "", "", "", "", rows[0]["row_id"]]])
         rep = self.check_xlsx(bad)
         self.assertTrue(any(e["code"] == "path_changed" for e in rep["errors"]))
@@ -828,7 +829,7 @@ class TestMove(unittest.TestCase):
             "version": 1, "export_id": eid, "created_at": time.time(),
             "exported_at": "2026-01-01T01:01:01", "kind": "dir",
             "params": {}, "stale": False, "rows": rows})
-        marked = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
+        marked = xlsx_io.write_workbook(FULL_HEADERS, [
             ["1", g1, "", "", "", "", "", eid + ":r000001"],
             ["1", g3, "", "", "", "", "", eid + ":r000005"],
             ["0", os.path.join(g1, "Sub"), "", "", "", "", "", eid + ":r000003"],
