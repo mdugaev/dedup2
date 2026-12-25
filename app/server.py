@@ -38,11 +38,13 @@ import time
 import traceback
 import urllib.request
 from collections import deque
+from contextlib import contextmanager
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
+SCHEMA_VERSION = 4
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
@@ -141,6 +143,9 @@ WALK_FILE_BATCH = 1000  # пакетная запись файлов обход�
 WALK_CHECK_EVERY = 256  # как часто внутри каталога обновлять прогресс/отмену
 RESTART_DELAY = 1.0     # пауза перед execv — дать ответу дойти до клиента
 SHUTDOWN_CLOSE_TIMEOUT = 3.0  # максимум ждём закрытия БД при остановке
+WAL_SOFT_LIMIT = 256 * ONE_MB   # предупреждение о размере WAL
+WAL_HARD_LIMIT = 1024 * ONE_MB  # остановка обхода, если WAL не сбрасывается
+WAL_CHECK_INTERVAL = 10.0       # как часто делать inline PASSIVE checkpoint
 UPDATE_CHECK_TIMEOUT = 120  # секунд на проверку нового кода (compile+import)
 _UPDATE_LOCK = threading.Lock()  # одно обновление одновременно
 
@@ -372,6 +377,26 @@ def scope_sql(sources, column="path"):
     return "(" + " OR ".join(parts) + ")", args
 
 
+def _path_in_root(path, root):
+    root = str(root).rstrip("/")
+    if root == "":
+        return path == "/" or path.startswith("/")
+    return path == root or path.startswith(root + "/")
+
+
+def disjoint_sources(sources):
+    """Нормализовать активные источники в непересекающиеся корни:
+    вложенный источник не суммируется дважды, если уже покрыт родителем."""
+    cleaned = sorted({str(x).rstrip("/") or "/" for x in sources},
+                     key=lambda x: (x != "/", len(x), x))
+    out = []
+    for s in cleaned:
+        if any(_path_in_root(s, r) for r in out):
+            continue
+        out.append(s)
+    return out
+
+
 class Store:
     def __init__(self, path):
         self._lock = threading.Lock()
@@ -382,7 +407,9 @@ class Store:
         self.persistent = True
         self._conn = None
         self._path = None
-        self._stats = None  # кэш счётчиков; None — ещё не считали
+        self._stats = None  # совместимость; счётчики теперь в source_counts
+        self._ro_conn = None
+        self._ro_lock = threading.Lock()
         self._gen = None     # глобальная версия индекса (P1-03)
         self._dir_epoch = None  # эпоха кэшей хэшей/подписей каталогов (M5)
         self._mut = 0        # счётчик мутаций индекса в процессе
@@ -391,7 +418,9 @@ class Store:
             d = os.path.dirname(path)
             if d:
                 os.makedirs(d, exist_ok=True)
-            self._conn = sqlite3.connect(path, check_same_thread=False)
+            self._conn = sqlite3.connect(path, check_same_thread=False,
+                                         timeout=30)
+            self._conn.execute("PRAGMA busy_timeout=30000")
             self._path = path
             # производительность: WAL + synchronous=NORMAL убирают fsync
             # на каждый коммит (обход 3000+ файлов с commit на вставку
@@ -403,42 +432,49 @@ class Store:
                 self._conn.execute("PRAGMA synchronous=NORMAL")
             except sqlite3.Error as e:
                 log("ВНИМАНИЕ: не удалось включить WAL: %s" % e)
-            with self._conn:
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS excludes (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
-                    "params TEXT, payload TEXT, created REAL)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, name TEXT, "
-                    "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, "
-                    "hash_scheme TEXT, updated REAL, "
-                    "ctime_ns INTEGER, ino INTEGER, dev INTEGER)")
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS ix_files_name ON files (name, size)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS dirs (path TEXT PRIMARY KEY, name TEXT, "
-                    "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                    "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER, "
-                    "hash_epoch INTEGER NOT NULL DEFAULT 0, sig_epoch INTEGER NOT NULL DEFAULT 0)")
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS ix_dirs_name ON dirs (name, size)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS move_history ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, batch_id TEXT, "
-                    "status TEXT, item_type TEXT, source_path TEXT, dest_path TEXT, "
-                    "originals TEXT, warnings TEXT, reason TEXT, source_root TEXT, "
-                    "export_id TEXT, row_id TEXT, log_written INTEGER)")
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS move_runs ("
-                    "id TEXT PRIMARY KEY, ts REAL, batch_id TEXT, plan TEXT, "
-                    "state TEXT, finished REAL)")
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] \
+                    < SCHEMA_VERSION:
+                with self._conn:
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS excludes (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
+                        "params TEXT, payload TEXT, created REAL)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, name TEXT, "
+                        "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, "
+                        "hash_scheme TEXT, updated REAL, "
+                        "ctime_ns INTEGER, ino INTEGER, dev INTEGER)")
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS ix_files_name ON files (name, size)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS dirs (path TEXT PRIMARY KEY, name TEXT, "
+                        "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
+                        "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER, "
+                        "hash_epoch INTEGER NOT NULL DEFAULT 0, sig_epoch INTEGER NOT NULL DEFAULT 0)")
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS ix_dirs_name ON dirs (name, size)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS move_history ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, batch_id TEXT, "
+                        "status TEXT, item_type TEXT, source_path TEXT, dest_path TEXT, "
+                        "originals TEXT, warnings TEXT, reason TEXT, source_root TEXT, "
+                        "export_id TEXT, row_id TEXT, log_written INTEGER)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS move_runs ("
+                        "id TEXT PRIMARY KEY, ts REAL, batch_id TEXT, plan TEXT, "
+                        "state TEXT, finished REAL)")
+                    self._conn.execute(
+                        "CREATE TABLE IF NOT EXISTS source_counts ("
+                        "path TEXT PRIMARY KEY, files INTEGER NOT NULL DEFAULT 0, "
+                        "dirs INTEGER NOT NULL DEFAULT 0, "
+                        "known INTEGER NOT NULL DEFAULT 1)")
         except (OSError, sqlite3.Error) as e:
             log("ВНИМАНИЕ: база %s недоступна (%s) — настройки не будут сохраняться" % (path, e))
             self._fallback_memory()
@@ -451,24 +487,18 @@ class Store:
             log("ВНИМАНИЕ: схема базы %s повреждена (%s) — работаем в памяти" % (path, e))
             self._fallback_memory()
         if self.persistent:
-            # счётчики индекса из index_meta — /api/state не должен делать
-            # COUNT(*) по гигабайтной таблице под записью обхода
+            # короткое read-only соединение для /api/state и быстрых чтений
+            # UI: не блокируется длинными SQL писателя и не держит долгих
+            # транзакций (WAL-checkpoint не тормозит)
             try:
-                row = self._conn.execute(
-                    "SELECT value FROM index_meta WHERE key = 'stat_files'").fetchone()
-                row2 = self._conn.execute(
-                    "SELECT value FROM index_meta WHERE key = 'stat_dirs'").fetchone()
-                row3 = self._conn.execute(
-                    "SELECT value FROM index_meta WHERE key = 'stat_scope'").fetchone()
-                scope = sorted(self.list("sources"))
-                cached_scope = json.loads(row3[0]) if row3 and row3[0] else None
-                if row and row2 and isinstance(cached_scope, list) \
-                        and sorted(cached_scope) == scope:
-                    self._stats = {"files": int(row[0]), "dirs": int(row2[0])}
-                else:
-                    self._stats = None
-            except (sqlite3.Error, ValueError, TypeError):
-                self._stats = None
+                ro = sqlite3.connect(self._path, check_same_thread=False,
+                                     timeout=5)
+                ro.execute("PRAGMA busy_timeout=5000")
+                ro.execute("PRAGMA query_only=ON")
+                self._ro_conn = ro
+            except sqlite3.Error as e:
+                log("ВНИМАНИЕ: read-only соединение недоступно: %s" % e)
+                self._ro_conn = None
 
     def _fallback_memory(self):
         """Деградация в in-memory: старое соединение (если было) закрыть,
@@ -490,6 +520,7 @@ class Store:
         self._gen = None
         self._dir_epoch = None
         self._mut = 0
+        self._ro_conn = None
         self._db_check = None
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         with self._conn:
@@ -508,7 +539,7 @@ class Store:
                                "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
                                "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER, "
                                "hash_epoch INTEGER NOT NULL DEFAULT 0, sig_epoch INTEGER NOT NULL DEFAULT 0, "
-                               "parent_path TEXT)")
+                               "dsig TEXT, nsig TEXT, parent_path TEXT)")
             self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
             self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
             self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
@@ -522,6 +553,32 @@ class Store:
                 "CREATE TABLE move_runs ("
                 "id TEXT PRIMARY KEY, ts REAL, batch_id TEXT, plan TEXT, "
                 "state TEXT, finished REAL)")
+            self._conn.execute(
+                "CREATE TABLE source_counts ("
+                "path TEXT PRIMARY KEY, files INTEGER NOT NULL DEFAULT 0, "
+                "dirs INTEGER NOT NULL DEFAULT 0, "
+                "known INTEGER NOT NULL DEFAULT 1)")
+        self._create_count_triggers()
+        self._conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
+        self._conn.commit()
+
+    def _create_count_triggers(self):
+        cond = ("{ref}.path = source_counts.path OR "
+                "(source_counts.path = '/' AND {ref}.path >= '/' AND "
+                "{ref}.path < '0') OR "
+                "(source_counts.path != '/' AND {ref}.path >= "
+                "source_counts.path || '/' AND {ref}.path < "
+                "source_counts.path || '0')")
+        for table, field in (("files", "files"), ("dirs", "dirs")):
+            for ev, ref, expr in (
+                    ("INSERT", "NEW", "%s + 1" % field),
+                    ("DELETE", "OLD", "MAX(0, %s - 1)" % field)):
+                self._conn.execute(
+                    "CREATE TRIGGER IF NOT EXISTS trg_%s_count_%s AFTER %s "
+                    "ON %s BEGIN UPDATE source_counts SET %s = %s WHERE %s; "
+                    "END"
+                    % (table, ev.lower(), ev, table, field, expr,
+                       cond.format(ref=ref)))
 
     def _ensure_schema(self):
         """Идемпотентная миграция: БД, созданной старой версией, могут не
@@ -533,6 +590,9 @@ class Store:
         же обходе проставится, хэши пересчитаются; nsig — дособирается
         один раз из dirs.meta под гейтом user_version (без обращения к диску)."""
         try:
+            if self._conn.execute(
+                    "PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
             cols = [r[1] for r in self._conn.execute("PRAGMA table_info(dirs)")]
             if "dsig" not in cols:
                 self._conn.execute("ALTER TABLE dirs ADD COLUMN dsig TEXT")
@@ -613,6 +673,21 @@ class Store:
                 self._backfill_nsig()
                 self._conn.execute("PRAGMA user_version = 2")
                 self._conn.commit()
+            # v4: инкрементальные счётчики по источникам, триггеры, индексы
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS source_counts ("
+                "path TEXT PRIMARY KEY, files INTEGER NOT NULL DEFAULT 0, "
+                "dirs INTEGER NOT NULL DEFAULT 0, "
+                "known INTEGER NOT NULL DEFAULT 1)")
+            if ver < 4:
+                # старые строки индекса не пересчитываем COUNT'ом при старте:
+                # счётчики источников помечаются unknown до обхода/пересчёта
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO source_counts(path, files, dirs, known) "
+                    "SELECT path, 0, 0, 0 FROM sources")
+            self._create_count_triggers()
+            self._conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
+            self._conn.commit()
         except sqlite3.Error as e:
             # не глотаем: __init__ по этой ошибке деградирует в память —
             # БД с битой схемой роняла бы каждый запрос
@@ -648,6 +723,10 @@ class Store:
         with self._lock:
             try:
                 self._conn.execute("INSERT INTO %s (path) VALUES (?)" % table, (path,))
+                if table == "sources":
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO source_counts(path, files, dirs, known) "
+                        "VALUES (?, 0, 0, 1)", (path,))
                 self._conn.commit()
                 return True
             except sqlite3.IntegrityError:
@@ -717,9 +796,14 @@ class Store:
                     and row[4] == ino and row[5] == dev:
                 return False  # без изменений — хэш сохраняем
             self._conn.execute(
-                "INSERT OR REPLACE INTO files (path, name, size, mtime, "
-                "mtime_ns, updated, ctime_ns, ino, dev, parent_path) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO files (path, name, size, mtime, mtime_ns, updated, "
+                "ctime_ns, ino, dev, parent_path) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(path) DO UPDATE SET name=excluded.name, "
+                "size=excluded.size, mtime=excluded.mtime, "
+                "mtime_ns=excluded.mtime_ns, updated=excluded.updated, "
+                "ctime_ns=excluded.ctime_ns, ino=excluded.ino, dev=excluded.dev, "
+                "parent_path=excluded.parent_path, hash=NULL, hash_mb=NULL, "
+                "hash_scheme=NULL",
                 (path, name, size, mtime, mtime_ns, now, ctime_ns, ino, dev,
                  _parent_of(path)))
             self._mut += 1
@@ -761,9 +845,16 @@ class Store:
                                      ctime_ns, ino, dev, _parent_of(path)))
                     if rows:
                         self._conn.executemany(
-                            "INSERT OR REPLACE INTO files (path, name, size, "
-                            "mtime, mtime_ns, updated, ctime_ns, ino, dev, "
-                            "parent_path) VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+                            "INSERT INTO files (path, name, size, mtime, "
+                            "mtime_ns, updated, ctime_ns, ino, dev, parent_path) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                            "ON CONFLICT(path) DO UPDATE SET "
+                            "name=excluded.name, size=excluded.size, "
+                            "mtime=excluded.mtime, mtime_ns=excluded.mtime_ns, "
+                            "updated=excluded.updated, ctime_ns=excluded.ctime_ns, "
+                            "ino=excluded.ino, dev=excluded.dev, "
+                            "parent_path=excluded.parent_path, hash=NULL, "
+                            "hash_mb=NULL, hash_scheme=NULL", rows)
                         wrote = True
                 if wrote:
                     self._mut += 1
@@ -838,8 +929,13 @@ class Store:
             if row and row[0] == mtime and row[1] == meta:
                 return False  # состав не изменился — хэш и агрегаты сохраняем
             self._conn.execute(
-                "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, updated, "
-                "parent_path) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO dirs (path, name, mtime, meta, updated, parent_path) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+                "name=excluded.name, mtime=excluded.mtime, meta=excluded.meta, "
+                "updated=excluded.updated, parent_path=excluded.parent_path, "
+                "size=NULL, count=NULL, hash=NULL, hash_mb=NULL, "
+                "hash_scheme=NULL, read_ok=NULL, dsig=NULL, nsig=NULL, "
+                "hash_epoch=0, sig_epoch=0",
                 (path, name, mtime, meta, now, _parent_of(path)))
             self._mut += 1
             self._conn.commit()
@@ -1155,18 +1251,43 @@ class Store:
             return len(gone)
 
     def clear_index(self):
+        """Очистка индекса в базе батчами: не одна гигантская транзакция,
+        WAL ограничен checkpoint'ами; триггеры счётчиков отрабатывают,
+        затем source_counts сбрасывается. Файлы на диске не трогаются."""
         with self._lock:
             g = self._gen_locked() + 1
-            self._conn.execute("DELETE FROM files")
-            self._conn.execute("DELETE FROM dirs")
+        for table in ("files", "dirs"):
+            batches = 0
+            while True:
+                with self._lock:
+                    cur = self._conn.execute(
+                        "DELETE FROM %s WHERE path IN (SELECT path FROM %s "
+                        "LIMIT 5000)" % (table, table))
+                    n = cur.rowcount
+                    self._conn.commit()
+                    if n == 0:
+                        break
+                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    self._conn.commit()
+                batches += 1
+                if batches % 20 == 0:
+                    log("очистка индекса в базе: %s — удалено ~%d записей"
+                        % (table, batches * 5000))
+        with self._lock:
+            self._conn.execute("DELETE FROM paused_jobs")
+            self._conn.execute("DELETE FROM source_counts")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO source_counts(path, files, dirs, known) "
+                "SELECT path, 0, 0, 1 FROM sources")
             self._conn.execute("DELETE FROM index_meta")
-            self._conn.execute("DELETE FROM paused_jobs")  # M11: черновики ссылаются на индекс
             self._gen = g
             self._dir_epoch = None
             self._conn.execute(
                 "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?,?)",
                 ("index_generation", str(g)))
             self._mut += 1
+            self._conn.commit()
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             self._conn.commit()
 
     def _dir_cache_epoch_locked(self):
@@ -1421,140 +1542,230 @@ class Store:
                 self._mut += 1
             self._conn.commit()
 
+    def _stats_from_rows(self, sources, count_rows):
+        roots = disjoint_sources(sources)
+        by = {r[0]: r for r in count_rows}
+        nf = nd = 0
+        known = True
+        for root in roots:
+            r = by.get(root)
+            if not r or not r[3]:
+                known = False
+                continue
+            nf += int(r[1] or 0)
+            nd += int(r[2] or 0)
+        return {"files": nf, "dirs": nd}, known
+
     def index_stats(self):
-        """Счётчики индекса без полного COUNT(*) в запросах: кэш
-        обновляет refresh_stats (обход, сверка, удаления), при первом
-        вызове на старой БД — один COUNT. Отчёт пользователя: COUNT под
-        записью обхода на 9,5 ГБ подвисал на минуты и блокировал
-        и обход, и загрузку страницы (прогресс «пропадал» после
-        перезагрузки)."""
-        if self._stats is None:
-            self.refresh_stats()
-        return dict(self._stats)
+        """Счётчики активной области из инкрементальной таблицы
+        source_counts — без COUNT(*) по большому индексу."""
+        with self._lock:
+            sources = [r[0] for r in self._conn.execute(
+                "SELECT path FROM sources ORDER BY id")]
+            rows = self._conn.execute(
+                "SELECT path, files, dirs, known FROM source_counts").fetchall()
+        stats, _known = self._stats_from_rows(sources, rows)
+        return stats
+
+    def index_stats_known(self):
+        with self._lock:
+            sources = [r[0] for r in self._conn.execute(
+                "SELECT path FROM sources ORDER BY id")]
+            rows = self._conn.execute(
+                "SELECT path, files, dirs, known FROM source_counts").fetchall()
+        _stats, known = self._stats_from_rows(sources, rows)
+        return known
+
+    @staticmethod
+    def _json_or(raw, default):
+        try:
+            return json.loads(raw) if raw is not None else default
+        except (TypeError, ValueError):
+            return default
+
+    def _read_state_conn(self, conn):
+        sources = [r[0] for r in conn.execute(
+            "SELECT path FROM sources ORDER BY id")]
+        excludes = [r[0] for r in conn.execute(
+            "SELECT path FROM excludes ORDER BY id")]
+        settings = {}
+        for k, v in conn.execute("SELECT key, value FROM settings"):
+            try:
+                settings[k] = json.loads(v)
+            except (TypeError, ValueError):
+                pass
+        drafts = {}
+        for tab, kind, params, payload, created in conn.execute(
+                "SELECT tab, kind, params, payload, created FROM paused_jobs"):
+            try:
+                p = json.loads(params) if params else {}
+                pay = json.loads(payload) if payload else {}
+            except (TypeError, ValueError):
+                continue
+            ck = pay.get("ckpt") if isinstance(pay, dict) else None
+            done_n = len(ck.get("done", {})) if isinstance(ck, dict) else 0
+            drafts[tab] = {"kind": kind, "params": p,
+                           "created": created, "done": done_n}
+        meta = {}
+        for k, v in conn.execute(
+                "SELECT key, value FROM index_meta WHERE key IN "
+                "('last_walk', 'walk_incomplete', 'index_generation')"):
+            meta[k] = v
+        last_walk = self._json_or(meta.get("last_walk"), None)
+        walk_inc = bool(self._json_or(meta.get("walk_incomplete"), 0))
+        try:
+            gen = int(meta.get("index_generation") or 0)
+        except (TypeError, ValueError):
+            gen = 0
+        count_rows = conn.execute(
+            "SELECT path, files, dirs, known FROM source_counts").fetchall()
+        stats, stats_known = self._stats_from_rows(sources, count_rows)
+        return {"sources": sources, "excludes": excludes,
+                "settings": settings, "drafts": drafts, "stats": stats,
+                "stats_known": stats_known, "stats_pending": False,
+                "last_walk": last_walk, "walk_incomplete": walk_inc,
+                "generation": gen}
+
+    def state_bundle(self):
+        """Быстрое чтение состояния для /api/state через короткое read-only
+        соединение (не ждёт длинных SQL писателя)."""
+        if self._ro_conn is not None:
+            try:
+                with self._ro_lock:
+                    return self._read_state_conn(self._ro_conn)
+            except sqlite3.Error as e:
+                log("ВНИМАНИЕ: read-only state недоступен (%s) — fallback" % e)
+        with self._lock:
+            return self._read_state_conn(self._conn)
+
+    def set_source_counts(self, counts):
+        """Установить счётчики источников после полного обхода:
+        counts: {source_path: (files, dirs) | None}; None = unknown."""
+        with self._lock:
+            for path, val in counts.items():
+                if val is None:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO source_counts(path, files, dirs, known) "
+                        "VALUES (?, 0, 0, 0)", (path,))
+                    self._conn.execute(
+                        "UPDATE source_counts SET known = 0 WHERE path = ?",
+                        (path,))
+                else:
+                    self._conn.execute(
+                        "INSERT INTO source_counts(path, files, dirs, known) "
+                        "VALUES (?, ?, ?, 1) ON CONFLICT(path) DO UPDATE SET "
+                        "files=excluded.files, dirs=excluded.dirs, known=1",
+                        (path, int(val[0]), int(val[1])))
+            self._conn.commit()
 
     def refresh_stats(self, sources=None, cancel=None):
-        """Пересчитать счётчики активных источников (или переданного
-        списка). Старые строки отключённых источников остаются в базе,
-        но в COUNT не попадают благодаря диапазонам по индексу path.
-        COUNT идёт отдельным read-соединением (WAL: чтение не блокирует
-        запись обхода), затем кэш в index_meta — быстрые для /api/state."""
+        """Явный пересчёт счётчиков активных источников (обслуживание/тест):
+        COUNT выполняется только здесь по запросу, не в /api/state и не
+        фоново. Обновляет source_counts для непересекающихся корней."""
         srcs = self.list("sources") if sources is None else list(sources)
-        clause, sargs = scope_sql(srcs)
-        with self._stats_lock:
-            epoch = self._stats_epoch
-        if not self.persistent:
-            with self._lock:
-                if cancel is not None:
-                    self._conn.set_progress_handler(
-                        lambda: 1 if cancel.is_set() else 0, 10000)
-                try:
-                    nf = self._conn.execute(
-                        "SELECT COUNT(*) FROM files WHERE " + clause, sargs).fetchone()[0]
-                    nd = self._conn.execute(
-                        "SELECT COUNT(*) FROM dirs WHERE " + clause, sargs).fetchone()[0]
-                except sqlite3.OperationalError:
-                    if cancel is not None and cancel.is_set():
-                        raise Cancelled()
-                    raise
-                finally:
-                    if cancel is not None:
-                        self._conn.set_progress_handler(None, 0)
-                with self._stats_lock:
-                    stale = epoch != self._stats_epoch
-            if not stale:
-                self._stats = {"files": nf, "dirs": nd}
-            return
-        conn = sqlite3.connect(self._path, timeout=60)
-        try:
+        roots = disjoint_sources(srcs)
+        with self._lock:
             if cancel is not None:
-                conn.set_progress_handler(
+                self._conn.set_progress_handler(
                     lambda: 1 if cancel.is_set() else 0, 10000)
             try:
-                nf = conn.execute(
-                    "SELECT COUNT(*) FROM files WHERE " + clause, sargs).fetchone()[0]
-                nd = conn.execute(
-                    "SELECT COUNT(*) FROM dirs WHERE " + clause, sargs).fetchone()[0]
+                for root in roots:
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    clause, sargs = scope_sql([root])
+                    nf = self._conn.execute(
+                        "SELECT COUNT(*) FROM files WHERE " + clause,
+                        sargs).fetchone()[0]
+                    nd = self._conn.execute(
+                        "SELECT COUNT(*) FROM dirs WHERE " + clause,
+                        sargs).fetchone()[0]
+                    self._conn.execute(
+                        "INSERT INTO source_counts(path, files, dirs, known) "
+                        "VALUES (?, ?, ?, 1) ON CONFLICT(path) DO UPDATE SET "
+                        "files=excluded.files, dirs=excluded.dirs, known=1",
+                        (root, nf, nd))
+                self._conn.commit()
             except sqlite3.OperationalError:
                 if cancel is not None and cancel.is_set():
                     raise Cancelled()
                 raise
-        finally:
-            conn.close()
-        with self._lock:
-            with self._stats_lock:
-                stale = epoch != self._stats_epoch
-            if not stale:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO index_meta (key, value) "
-                    "VALUES ('stat_files', ?)", (str(nf),))
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO index_meta (key, value) "
-                    "VALUES ('stat_dirs', ?)", (str(nd),))
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO index_meta (key, value) "
-                    "VALUES ('stat_scope', ?)", (json.dumps(sorted(srcs)),))
-                self._conn.commit()
-                self._stats = {"files": nf, "dirs": nd}
-            else:
-                self._stats = self._stats or {"files": 0, "dirs": 0}
-
-    def refresh_stats_async(self):
-        """Запустить пересчёт активных счётчиков в фоне (не блокируя HTTP:
-        добавление/удаление источника с миллионами строк не должно вешать UI).
-        Повторный запрос во время работы помечает необходимость ещё одного
-        прохода, чтобы не потерять изменение списка источников."""
-        with self._stats_lock:
-            if self._stats_refreshing:
-                self._stats_dirty = True
-                return
-            self._stats_refreshing = True
-            self._stats_dirty = False
-
-        def _run():
-            while True:
-                try:
-                    self.refresh_stats()
-                except Exception:
-                    pass
-                with self._stats_lock:
-                    if self._stats_dirty:
-                        self._stats_dirty = False
-                        continue
-                    self._stats_refreshing = False
-                    return
-
-        threading.Thread(target=_run, daemon=True, name="stats-refresh").start()
+            finally:
+                if cancel is not None:
+                    self._conn.set_progress_handler(None, 0)
 
     def stats_pending(self):
-        with self._stats_lock:
-            return self._stats_refreshing or self._stats_dirty
+        # фонового пересчёта статистики больше нет
+        return False
 
     def zero_stats(self):
-        """«Удалить индекс»: счётчики — ноль; инвалидирует фоновый подсчёт."""
-        with self._stats_lock:
-            self._stats_epoch += 1
-        srcs = sorted(self.list("sources"))
-        self._stats = {"files": 0, "dirs": 0}
+        """«Очистить индекс в базе»: обнулить счётчики источников."""
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) "
-                "VALUES ('stat_files', '0')")
-            self._conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) "
-                "VALUES ('stat_dirs', '0')")
-            self._conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) "
-                "VALUES ('stat_scope', ?)", (json.dumps(srcs),))
+                "UPDATE source_counts SET files = 0, dirs = 0, known = 1")
             self._conn.commit()
+
+    def wal_size(self):
+        if not self._path:
+            return 0
+        try:
+            return os.path.getsize(self._path + "-wal")
+        except OSError:
+            return 0
+
+    def db_size(self):
+        if not self._path:
+            return 0
+        try:
+            return os.path.getsize(self._path)
+        except OSError:
+            return 0
+
+    def wal_checkpoint(self, mode="PASSIVE"):
+        mode = str(mode).upper()
+        if mode not in ("PASSIVE", "TRUNCATE"):
+            raise ValueError("недопустимый режим checkpoint")
+        with self._lock:
+            row = self._conn.execute(
+                "PRAGMA wal_checkpoint(%s)" % mode).fetchone()
+            self._conn.commit()
+        return {"busy": int(row[0]) if row else 0,
+                "log": int(row[1]) if row else 0,
+                "checkpointed": int(row[2]) if row else 0,
+                "wal_bytes": self.wal_size()}
+
+    def integrity_check(self, cancel=None):
+        """Явная проверка целостности (PRAGMA quick_check) на основном
+        соединении; запускается только как foreground-обслуживание."""
+        with self._lock:
+            if cancel is not None:
+                self._conn.set_progress_handler(
+                    lambda: 1 if cancel.is_set() else 0, 10000)
+            try:
+                rows = self._conn.execute("PRAGMA quick_check").fetchall()
+            except sqlite3.OperationalError:
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                raise
+            finally:
+                if cancel is not None:
+                    self._conn.set_progress_handler(None, 0)
+        bad = [str(r[0]) for r in rows if r and str(r[0]).lower() != "ok"]
+        if bad:
+            return {"status": "corrupt", "detail": "; ".join(bad[:5])}
+        return {"status": "ok"}
 
     # ---- целостность и аккуратное завершение ----
 
     def close(self):
-        """Аккуратное закрытие: SQLite при закрытии последнего соединения
-        делает checkpoint и удаляет -wal. Без этого любой docker stop
-        оставлял бы ненулевой WAL и проверка целостности на старте срабатывала
-        бы на каждом рестарте. При OOM/SIGKILL хендлер не выполняется — WAL
-        остаётся, проверка запустится (безопасная сторона)."""
+        """Закрытие соединений; вызывается в best-effort потоке с
+        таймаутом при остановке (WAL при необходимости восстановится)."""
+        try:
+            if self._ro_conn is not None:
+                with self._ro_lock:
+                    self._ro_conn.close()
+                self._ro_conn = None
+        except sqlite3.Error:
+            pass
         acquired = self._lock.acquire(timeout=10)
         try:
             self._conn.close()
@@ -1666,16 +1877,59 @@ def fast_file_hash(path, prefix=ONE_MB, check=None):
 # индекс: обход (метаданные), запросы групп, хэши по требованию
 # ---------------------------------------------------------------------------
 
-def walk_index(sources, excludes, st, cancel, local=False):
+def walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
     """Обход индекса + P1-03: любое изменение индекса увеличивает его
-    глобальную версию — результаты обеих вкладок становятся устаревшими."""
+    глобальную версию — результаты обеих вкладок становятся устаревшими.
+    count_sources — если задано, это полный обход перечисленных источников:
+    в конце source_counts для них заменяются точными счётчиками обхода
+    (без COUNT(*) по индексу)."""
     try:
-        return _walk_index(sources, excludes, st, cancel, local=local)
+        return _walk_index(sources, excludes, st, cancel, local=local,
+                           count_sources=count_sources)
     finally:
         STORE.bump_index_generation()
 
 
-def _walk_index(sources, excludes, st, cancel, local=False):
+def _wal_checkpoint_step(st, force=False):
+    """Inline-обслуживание WAL внутри писательской операции (без фоновых
+    потоков): PASSIVE checkpoint по интервалу, TRUNCATE при росте выше
+    мягкого порога; при превышении жёсткого порога — остановка обхода."""
+    if not STORE.persistent or not STORE._path:
+        return
+    now = time.time()
+    last = st.get("_wal_last_ckpt", 0.0)
+    wal = STORE.wal_size()
+    if not force and (now - last) < WAL_CHECK_INTERVAL \
+            and wal < WAL_SOFT_LIMIT:
+        return
+    res = STORE.wal_checkpoint("PASSIVE")
+    st["_wal_last_ckpt"] = now
+    wal = res.get("wal_bytes", STORE.wal_size())
+    bad = bool(res["busy"] or (res["log"] > 0
+                               and res["checkpointed"] < res["log"]))
+    if bad:
+        log("ВНИМАНИЕ: WAL PASSIVE checkpoint не завершён: busy=%s "
+            "log=%s checkpointed=%s, WAL %.1f МБ"
+            % (res["busy"], res["log"], res["checkpointed"], wal / ONE_MB))
+    if wal > WAL_SOFT_LIMIT:
+        if not st.get("_wal_soft_warned"):
+            st["_wal_soft_warned"] = True
+            log("ВНИМАНИЕ: WAL достиг %.1f МБ — выполняю TRUNCATE checkpoint"
+                % (wal / ONE_MB))
+        res2 = STORE.wal_checkpoint("TRUNCATE")
+        wal = res2.get("wal_bytes", STORE.wal_size())
+        if res2["busy"]:
+            log("ВНИМАНИЕ: WAL TRUNCATE checkpoint вернул busy=%s, WAL %.1f МБ"
+                % (res2["busy"], wal / ONE_MB))
+        if wal > WAL_HARD_LIMIT:
+            raise RuntimeError(
+                "WAL не сбрасывается (%.0f МБ, предел %.0f МБ): проверьте, "
+                "не открыт ли файл базы другим процессом и свободное место; "
+                "обход остановлен, индекс в базе помечен неполным"
+                % (wal / ONE_MB, WAL_HARD_LIMIT / ONE_MB))
+
+
+def _walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
     """Метаданные-обход источников: обновляет индекс файлов и каталогов.
     Хэши НЕ считаются — только размер/время/состав каталогов, датовая
     подпись dsig (C1) и безымянная подпись nsig (имена+размеры вложенных,
@@ -1705,7 +1959,13 @@ def _walk_index(sources, excludes, st, cancel, local=False):
     dagg = {}     # path -> (size, count): агрегат поддерева (для предка)
     dok = {}      # path -> 0/1: полнота чтения поддерева (для предка)
     log("обход: старт%s, источников=%d" % (" (local)" if local else "", len(sources)))
+    if count_sources is None and isinstance(st, dict):
+        count_sources = st.get("_count_sources")
     last_hb = time.time()
+    src_count = None
+    if count_sources is not None:
+        STORE.set_source_counts({s: None for s in count_sources})
+        src_count = {s: [0, 0] for s in count_sources}
     while stack:
         if cancel.is_set():
             raise Cancelled()
@@ -1718,6 +1978,10 @@ def _walk_index(sources, excludes, st, cancel, local=False):
         entered.add(d)
         stack.append((d, True))  # маркер ниже детей → извлечётся после них
         st["dirs_seen"] += 1
+        if src_count is not None:
+            for _s in src_count:
+                if _path_in_root(d, _s):
+                    src_count[_s][1] += 1
         st["message"] = d
         if (st["dirs_seen"] & 65535) == 0:
             log("обход: раскрытие %d каталогов, %d записей, RSS %s МБ"
@@ -1744,6 +2008,7 @@ def _walk_index(sources, excludes, st, cancel, local=False):
                     if (entries_seen % WALK_CHECK_EVERY) == 0:
                         if cancel.is_set():
                             raise Cancelled()
+                        _wal_checkpoint_step(st)
                         st["message"] = ("%s — обработано записей: %d"
                                          % (d, entries_seen))
                         if time.time() - last_hb >= HB_INTERVAL:
@@ -1775,6 +2040,10 @@ def _walk_index(sources, excludes, st, cancel, local=False):
                             own_count += 1
                             meta.append([ent.name, "f", size, mtime])
                             st["files_seen"] += 1
+                            if src_count is not None:
+                                for _s in src_count:
+                                    if _path_in_root(ent.path, _s):
+                                        src_count[_s][0] += 1
                             batch.append((ent.path, ent.name, size, mtime,
                                           info.st_mtime_ns, info.st_ctime_ns,
                                           info.st_ino, info.st_dev))
@@ -1821,6 +2090,7 @@ def _walk_index(sources, excludes, st, cancel, local=False):
             STORE.sweep_dir(
                 d, (os.path.join(d, e[0]) for e in meta if e[1] == "f"),
                 kids, cancel=cancel)
+            _wal_checkpoint_step(st)
             # раскрываем детей только после успешного чтения каталога
             for k in kids:
                 stack.append((k, False))
@@ -1832,6 +2102,7 @@ def _walk_index(sources, excludes, st, cancel, local=False):
         if cancel.is_set():
             raise Cancelled()
         if (i & 1023) == 0:
+            _wal_checkpoint_step(st)
             st["message"] = "агрегация подписей: %d из %d каталогов" % (i, n_post)
         kids = children[d]
         if not dread[d]:
@@ -1916,6 +2187,10 @@ def _walk_index(sources, excludes, st, cancel, local=False):
         STORE.set_meta("last_walk", now)
         # обход завершён целиком — индекс снова полон
         STORE.set_meta("walk_incomplete", 0)
+    if src_count is not None:
+        STORE.set_source_counts({s: (v[0], v[1]) for s, v in src_count.items()})
+    if not local or count_sources is not None:
+        _wal_checkpoint_step(st, force=True)
     log("обход: готов — %d каталогов, %d записей, непрочитано %d, RSS %s МБ"
         % (len(postorder), st["files_seen"], len(inaccessible), rss_mb()))
     return inaccessible
@@ -2580,7 +2855,11 @@ def scan_task(t):
         STORE.set_meta("walk_incomplete", 1)
         # local=True: обход не перезаписывает глобальные метаданные сам —
         # ниже объединяем накопленный список обойдённых источников.
-        inaccessible = walk_index(ws, excludes, t, t["cancel"], local=True)
+        t["_count_sources"] = ws
+        try:
+            inaccessible = walk_index(ws, excludes, t, t["cancel"], local=True)
+        finally:
+            t.pop("_count_sources", None)
         if t["cancel"].is_set():
             raise Cancelled()
         known, per = _walk_meta()
@@ -2597,7 +2876,6 @@ def scan_task(t):
         t["message"] = "подсчёт активного индекса…"
         if t["cancel"].is_set():
             raise Cancelled()
-        STORE.refresh_stats(sources=sources, cancel=t["cancel"])
         indexed = STORE.index_stats()
     else:
         inaccessible = []
@@ -2789,14 +3067,14 @@ def build_verified_result(tab, rep, mb):
     return res
 
 
-def verify_index(tab, groups, mb, use_date=False):
+def verify_index(tab, groups, mb, use_date=False, task=None):
     """Сверка с диском + P1-03: изменения индекса увеличивают его версию;
     к отчёту добавляется updated_result — новый список только
-    подтверждённых хэшем дубликатов."""
+    подтверждённых хэшем дубликатов. task — явная задача с прогрессом/отменой."""
     gen0 = STORE.index_generation()
     seq0 = STORE.index_mutation_seq()
     try:
-        rep = _verify_index(tab, groups, mb, use_date=use_date)
+        rep = _verify_index(tab, groups, mb, use_date=use_date, task=task)
     finally:
         if STORE.index_mutation_seq() != seq0:
             STORE.bump_index_generation()
@@ -2806,7 +3084,7 @@ def verify_index(tab, groups, mb, use_date=False):
     return rep
 
 
-def _verify_index(tab, groups, mb, use_date=False):
+def _verify_index(tab, groups, mb, use_date=False, task=None):
     """Точечная сверка найденных групп с диском и переоценка членства (C2):
     после обновления статусов каждый член получает текущий хэш при N МБ
     (пересчёт принудителен — хэши при разном N и устаревшие хэши
@@ -2828,8 +3106,15 @@ def _verify_index(tab, groups, mb, use_date=False):
     цепочку агрегатов предков (M10); хэши предков инвалидируются обходом
     и заменой строки файла (C3, H6). Локальный обход не трогает глобальные
     метаданные (H3)."""
-    st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
-    cancel = threading.Event()
+    if task is not None:
+        st = task
+        cancel = task["cancel"]
+        task["phase"] = "verify"
+        task["total"] = sum(len(g.get("paths") or []) for g in groups)
+        task["hashed"] = 0
+    else:
+        st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+        cancel = threading.Event()
     now = time.time()
     excluded = make_excluder(STORE.list("excludes"))
     covered = make_cover(STORE.list("sources"))  # H4: область сверки
@@ -2847,11 +3132,18 @@ def _verify_index(tab, groups, mb, use_date=False):
             STORE.refresh_agg_chain(parent)
 
     for g in groups:
+        if cancel.is_set():
+            raise Cancelled()
         ohash = g.get("hash")
         gdate = g.get("date")
         statuses = []
         confirm = {}  # path → подтверждённый хэш при mb
         for p in g.get("paths", []):
+            if cancel.is_set():
+                raise Cancelled()
+            if task is not None:
+                task["message"] = p
+                task["hashed"] = task.get("hashed", 0) + 1
             entry = {"path": p}
             if not covered(p):
                 # индекс хранит строки и отключённых источников, но сверка
@@ -3006,7 +3298,6 @@ def _verify_index(tab, groups, mb, use_date=False):
                     "date": g.get("date"), "statuses": statuses,
                     "still_duplicate": still, "left": left,
                     "buckets": confirmed_buckets, "dropped": dropped})
-    STORE.refresh_stats()  # удаления и локальные обходы меняли состав индекса
     return {"tab": tab, "groups": out, "checked_at": now,
             "hash_mb": mb, "use_date": bool(use_date)}
 
@@ -3015,6 +3306,7 @@ def _verify_index(tab, groups, mb, use_date=False):
 
 TASKS = {}
 _TASKS_LOCK = threading.Lock()
+_SYNC_ACTIVE = 0
 _task_seq = 0
 
 # последние результаты по каждому виду (для экспорта):
@@ -3101,7 +3393,6 @@ def _refresh_index_after_moves(moved):
     except sqlite3.Error as e:
         log("ВНИМАНИЕ: не удалось обновить индекс после перемещения: %s" % e)
     STORE.bump_index_generation()
-    STORE.refresh_stats_async()  # счётчики активной области — в фоне
     with _LAST_LOCK:
         for k in LAST_RESULTS:
             if LAST_RESULTS[k].get("scan"):
@@ -3322,12 +3613,40 @@ def public_task(t):
                          "sources", "excludes")}
 
 
+def _busy_without_update_locked():
+    return (_SYNC_ACTIVE > 0
+            or any(t["state"] == "running" for t in TASKS.values()))
+
+
+def _any_running_locked():
+    return _busy_without_update_locked() or _UPDATE_LOCK.locked()
+
+
 def _any_running():
-    """H5: есть ли выполняющаяся задача (любого вида) или идёт обновление
-    кода — операции над индексом/источниками на это время блокируются."""
+    """Единый writer-gate: активная задача, синхронная операция
+    (сверка/обслуживание/изменение источников) или обновление кода."""
     with _TASKS_LOCK:
-        busy = any(t["state"] == "running" for t in TASKS.values())
-    return busy or _UPDATE_LOCK.locked()
+        return _any_running_locked()
+
+
+class BusyError(Exception):
+    pass
+
+
+@contextmanager
+def _sync_operation():
+    """Эксклюзивная короткая/явная операция без фонового процесса:
+    блокирует задачи и другие изменения на время выполнения."""
+    global _SYNC_ACTIVE
+    with _TASKS_LOCK:
+        if _any_running_locked():
+            raise BusyError("индекс в базе занят: выполняется задача или обновление")
+        _SYNC_ACTIVE += 1
+    try:
+        yield
+    finally:
+        with _TASKS_LOCK:
+            _SYNC_ACTIVE -= 1
 
 
 def _worker(fn, task):
@@ -3406,6 +3725,38 @@ STATIC_TYPES = {
     "app.js": "application/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
+
+
+def _store_verify_result(tab, rep):
+    """Обновить LAST_RESULTS вкладки после сверки (общая часть sync/async)."""
+    new_scan = rep.get("updated_result")
+    with _LAST_LOCK:
+        old = LAST_RESULTS.get(tab) or {}
+        old_scan = old.get("scan")
+        rep["summary_before"] = _scan_summary(old_scan)
+        if new_scan is not None and old_scan is not None:
+            params = dict(old.get("params") or {})
+            params["use_hash"] = True
+            params["hash_mb"] = rep.get("hash_mb")
+            rep["summary_after"] = _scan_summary(new_scan)
+            LAST_RESULTS[tab] = {
+                "scan": new_scan, "verify": rep, "params": params,
+                "stale": False,
+                "generation": STORE.index_generation(),
+            }
+        else:
+            old["verify"] = rep
+            LAST_RESULTS[tab] = old
+
+
+def _verify_task(t):
+    try:
+        rep = verify_index(t["tab"], t["groups"], t["hash_mb"],
+                           use_date=t.get("use_date", False), task=t)
+    except Cancelled:
+        raise
+    _store_verify_result(t["tab"], rep)
+    return rep
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3566,10 +3917,10 @@ class Handler(BaseHTTPRequestHandler):
             if not _UPDATE_LOCK.acquire(False):
                 return self._err(409, "обновление уже выполняется — дождитесь завершения")
             with _TASKS_LOCK:
-                busy = any(t["state"] == "running" for t in TASKS.values())
+                busy = _busy_without_update_locked()
             if busy:
                 _release_update_lock()
-                return self._err(409, "идёт задача — дождитесь завершения")
+                return self._err(409, "идёт задача или операция — дождитесь завершения")
             try:
                 path = do_update()
             except Exception as e:
@@ -3661,79 +4012,69 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if p in ("/api/sources", "/api/excludes"):
-            table = "sources" if p == "/api/sources" else "excludes"
-            if method == "POST":
-                if _any_running():
-                    return self._err(409, "индекс занят: выполняется поиск или обновление")
-                body = self._read_json()
-                if body is None:
-                    return self._err(400, "некорректный JSON")
-                raw = body.get("path")
-                try:
-                    norm = normalize_path(raw)
-                except ValueError as e:
-                    return self._err(400, str(e))
-                if not os.path.isdir(norm):
-                    return self._err(400, "папка не существует: %s" % norm)
-                if table == "sources":
-                    if move_engine.is_service_path(norm):
-                        return self._err(400, "служебный каталог/корзина не может быть источником: %s" % norm)
-                    # M8: перекрытие через симлинки — один реальный каталог
-                    # не должен индексироваться дважды (lexically вложенные
-                    # источники допустимы: обход защищает полем entered)
-                    real = os.path.realpath(norm)
-                    for s in STORE.list("sources"):
-                        rs = os.path.realpath(s)
-                        if real == rs:
-                            return self._err(400,
-                                             "тот же каталог уже добавлен как источник: %s" % s)
-                        if (real.startswith(rs + "/") or rs.startswith(real + "/")) \
-                                and not norm.startswith(s.rstrip("/") + "/") \
-                                and not s.startswith(norm.rstrip("/") + "/"):
-                            return self._err(400,
-                                             "пересекается с источником %s (вложенность через симлинк)" % s)
-                if table == "excludes":
-                    # M5: смена списка исключений меняет хэши каталогов —
-                    # во время поиска это запрещено, после — сбрасываем кэш
-                    if _any_running():
-                        return self._err(409, "индекс занят: выполняется поиск")
-                    STORE.add(table, norm)
-                    STORE.clear_dir_hashes()
-                    STORE.bump_index_generation()
-                    return self._json(200, {"ok": True, "path": norm})
-                added = STORE.add(table, norm)
-                if added:
-                    STORE.bump_index_generation()
-                if table == "sources":
-                    # активная область изменилась — счётчики пересчитаем
-                    # в фоне, не блокируя ответ и интерфейс
-                    STORE.refresh_stats_async()
-                return self._json(200, {"ok": True, "path": norm})
-            if method == "DELETE":
-                if _any_running():
-                    return self._err(409, "индекс занят: выполняется поиск")
-                raw = qs.get("path", [None])[0]
-                if raw is None:
-                    return self._err(400, "не передан path")
-                try:
-                    norm = normalize_path(raw)
-                except ValueError as e:
-                    return self._err(400, str(e))
-                removed = STORE.remove(table, norm)
-                if table == "sources" and removed:
-                    # Строки индекса сохраняются для повторного подключения
-                    # источника (без переобхода). Активная область изменилась —
-                    # пересчитываем счётчики в фоне (пустой список — сразу 0).
-                    if not STORE.list("sources"):
-                        STORE.zero_stats()
-                    else:
-                        STORE.refresh_stats_async()
-                if table == "excludes" and removed:
-                    STORE.clear_dir_hashes()  # M5
-                if removed:
-                    STORE.bump_index_generation()
-                return self._json(200, {"ok": True, "removed": removed})
-            return self._err(405, "метод не поддерживается")
+            try:
+                with _sync_operation():
+                    table = "sources" if p == "/api/sources" else "excludes"
+                    if method == "POST":
+                        body = self._read_json()
+                        if body is None:
+                            return self._err(400, "некорректный JSON")
+                        raw = body.get("path")
+                        try:
+                            norm = normalize_path(raw)
+                        except ValueError as e:
+                            return self._err(400, str(e))
+                        if not os.path.isdir(norm):
+                            return self._err(400, "папка не существует: %s" % norm)
+                        if table == "sources":
+                            if move_engine.is_service_path(norm):
+                                return self._err(400, "служебный каталог/корзина не может быть источником: %s" % norm)
+                            # M8: перекрытие через симлинки — один реальный каталог
+                            # не должен индексироваться дважды (lexically вложенные
+                            # источники допустимы: обход защищает полем entered)
+                            real = os.path.realpath(norm)
+                            for s in STORE.list("sources"):
+                                rs = os.path.realpath(s)
+                                if real == rs:
+                                    return self._err(400,
+                                                     "тот же каталог уже добавлен как источник: %s" % s)
+                                if (real.startswith(rs + "/") or rs.startswith(real + "/")) \
+                                        and not norm.startswith(s.rstrip("/") + "/") \
+                                        and not s.startswith(norm.rstrip("/") + "/"):
+                                    return self._err(400,
+                                                     "пересекается с источником %s (вложенность через симлинк)" % s)
+                        if table == "excludes":
+                            STORE.add(table, norm)
+                            STORE.clear_dir_hashes()
+                            STORE.bump_index_generation()
+                            return self._json(200, {"ok": True, "path": norm})
+                        added = STORE.add(table, norm)
+                        if added:
+                            STORE.bump_index_generation()
+                        return self._json(200, {"ok": True, "path": norm})
+                    if method == "DELETE":
+                        raw = qs.get("path", [None])[0]
+                        if raw is None:
+                            return self._err(400, "не передан path")
+                        try:
+                            norm = normalize_path(raw)
+                        except ValueError as e:
+                            return self._err(400, str(e))
+                        removed = STORE.remove(table, norm)
+                        if table == "sources" and removed:
+                            # Строки индекса и source_counts сохраняются для
+                            # повторного подключения источника; активные счётчики
+                            # считаются по сумме активных корней сразу.
+                            pass
+                        if table == "excludes" and removed:
+                            STORE.clear_dir_hashes()  # M5
+                        if removed:
+                            STORE.bump_index_generation()
+                        return self._json(200, {"ok": True, "removed": removed})
+                    return self._err(405, "метод не поддерживается")
+
+            except BusyError as e:
+                return self._err(409, str(e))
 
         if p == "/api/scan" and method == "POST":
             return self._scan_start()
@@ -3741,30 +4082,42 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/index/verify" and method == "POST":
             return self._index_verify()
 
+        if p == "/api/db/info" and method == "GET":
+            return self._db_info()
+
+        if p == "/api/db/check" and method == "POST":
+            return self._db_check()
+
+        if p == "/api/db/checkpoint" and method == "POST":
+            return self._db_checkpoint()
+
+        if p == "/api/db/recount" and method == "POST":
+            return self._db_recount()
+
         if p == "/api/index/delete" and method == "POST":
-            if _any_running():
-                return self._err(409, "индекс занят: выполняется поиск")
             try:
-                STORE.clear_index()
-            except sqlite3.Error as e:
-                # Повреждённая база: «Удалить индекс» обязан завершиться
-                # успехом — это путь восстановления из плашки «индекс
-                # повреждён». Индекс производный (пересобирается обходом),
-                # поэтому деградируем в память; файл на диске не трогаем.
-                log("ВНИМАНИЕ: индекс не очищен (%s) — деградация в память" % e)
-                STORE._fallback_memory()
-            STORE.zero_stats()
-            STORE.refresh_stats_async()  # если фоновый подсчёт был в полёте
-            STORE._db_check = None  # прежний результат проверки неактуален
-            # M1: старые результаты и задачи недействительны вместе с
-            # индексом — иначе экспорт и loadState показывают устаревшее
-            with _TASKS_LOCK:
-                TASKS.clear()
-            with _LAST_LOCK:
-                for k in LAST_RESULTS:
-                    LAST_RESULTS[k] = {"scan": None, "verify": None,
-                                       "params": None, "stale": False,
-                                       "generation": None}
+                with _sync_operation():
+                    log("очистка индекса в базе: начинаю")
+                    STORE.set_meta("walk_incomplete", 1)
+                    try:
+                        STORE.clear_index()
+                    except sqlite3.Error as e:
+                        log("ВНИМАНИЕ: индекс в базе не очищен (%s) — "
+                            "деградация в память" % e)
+                        STORE._fallback_memory()
+                    STORE.zero_stats()
+                    STORE._db_check = None
+                    STORE.set_meta("walk_incomplete", 0)
+                    with _TASKS_LOCK:
+                        TASKS.clear()
+                    with _LAST_LOCK:
+                        for k in LAST_RESULTS:
+                            LAST_RESULTS[k] = {"scan": None, "verify": None,
+                                               "params": None, "stale": False,
+                                               "generation": None}
+                    log("индекс в базе очищен (файлы на Synology не менялись)")
+            except BusyError as e:
+                return self._err(409, str(e))
             return self._json(200, {"ok": True})
 
         m = re.fullmatch(r"/api/task/([\w-]+)", p)
@@ -3808,9 +4161,8 @@ class Handler(BaseHTTPRequestHandler):
             with _TASKS_LOCK:
                 # H8: единый writer-guard — resume меняет индекс, поэтому
                 # запрещён при ЛЮБОЙ выполняющейся задаче или обновлении
-                if any(x["state"] == "running" for x in TASKS.values()) \
-                        or _UPDATE_LOCK.locked():
-                    return self._err(409, "индекс занят: выполняется поиск или обновление")
+                if _any_running_locked():
+                    return self._err(409, "индекс в базе занят: выполняется поиск или обновление")
             rec = STORE.get_paused(base)
             if rec is None:
                 return self._err(409, "черновик задачи утрачен — запустите заново")
@@ -3865,9 +4217,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, "черновик повреждён")
             with _TASKS_LOCK:
                 # H8: единый writer-guard — проверка и создание атомарны
-                if any(x["state"] == "running" for x in TASKS.values()) \
-                        or _UPDATE_LOCK.locked():
-                    return self._err(409, "индекс занят: выполняется поиск или обновление")
+                if _any_running_locked():
+                    return self._err(409, "индекс в базе занят: выполняется поиск или обновление")
                 t = _create_task_locked(kind)
             ck = payload.get("ckpt")
             ck = ck if isinstance(ck, dict) else None  # ревью: ckpt не-словарь → заново
@@ -3907,36 +4258,33 @@ class Handler(BaseHTTPRequestHandler):
         tasks = {}
         with _TASKS_LOCK:
             for tid, t in TASKS.items():
-                base = t["kind"].split("_", 1)[1]
-                cur = tasks.get(base)
+                kind = t["kind"]
+                if kind.startswith("verify_"):
+                    key = kind
+                else:
+                    key = kind.split("_", 1)[1] if "_" in kind else kind
+                cur = tasks.get(key)
                 if cur is None or t["created"] > cur["created"]:
-                    tasks[base] = {"id": tid, "state": t["state"], "kind": t["kind"],
-                                   "created": t["created"]}
-                    # P3: живая фаза и счётчики — видны без опроса задачи
+                    tasks[key] = {"id": tid, "state": t["state"],
+                                  "kind": kind, "created": t["created"]}
                     if t["state"] == "running":
-                        tasks[base].update({
+                        tasks[key].update({
                             "phase": t.get("phase", ""),
                             "message": t.get("message", ""),
                             "files_seen": t.get("files_seen", 0),
-                            "dirs_seen": t.get("dirs_seen", 0)})
-        drafts = {}
-        for tab in ("file", "dir"):
-            rec = STORE.get_paused(tab)
-            if rec:
-                # M7: повреждённый черновик не должен ронять /api/state
-                payload = rec["payload"] if isinstance(rec["payload"], dict) else {}
-                ck = payload.get("ckpt")
-                done_n = len(ck.get("done", {})) if isinstance(ck, dict) else 0
-                drafts[tab] = {"kind": rec["kind"], "params": rec["params"],
-                               "created": rec["created"], "done": done_n}
-        stats = STORE.index_stats()
-        # M2: глобальные настройки — один ключ "shared"; min_size_mb — по вкладкам.
-        # L1: серверная выдача дополняет сохранённые значения дефолтами —
-        # клиент и экспорт видят одинаковые настройки даже на чистой БД
+                            "dirs_seen": t.get("dirs_seen", 0),
+                            "total": t.get("total", 0),
+                            "hashed": t.get("hashed", 0),
+                            "full_total_bytes": t.get("full_total_bytes"),
+                            "full_done_bytes": t.get("full_done_bytes")})
+        # короткое read-only чтение состояния (не ждёт тяжёлых SQL писателя)
+        bundle = STORE.state_bundle()
+        stats = bundle["stats"]
+        stored_settings = bundle["settings"]
         shared = dict(DEFAULT_SHARED)
-        stored = STORE.get_setting("shared")
+        stored = stored_settings.get("shared")
         if not isinstance(stored, dict):
-            old = STORE.get_setting("file")  # БД до перехода: берём из "file"
+            old = stored_settings.get("file")  # БД до перехода: берём из "file"
             old = old if isinstance(old, dict) else {}
             for k in DEFAULT_SHARED:
                 if old.get(k) is not None:
@@ -3947,15 +4295,14 @@ class Handler(BaseHTTPRequestHandler):
                     shared[k] = stored[k]
         settings = {"shared": shared}
         for k in ("file", "dir"):
-            s = STORE.get_setting(k)
-            s = s if isinstance(s, dict) else {}
-            st = {"min_size_mb": s.get("min_size_mb", 0)}
+            sset = stored_settings.get(k)
+            sset = sset if isinstance(sset, dict) else {}
+            st = {"min_size_mb": sset.get("min_size_mb", 0)}
             if k == "dir":
-                # «Игнорировать имена папок» — настройка только вкладки dir
-                st["ignore_names"] = bool(s.get("ignore_names"))
+                st["ignore_names"] = bool(sset.get("ignore_names"))
             settings[k] = st
-        return {"sources": STORE.list("sources"),
-                "excludes": STORE.list("excludes"),
+        return {"sources": bundle["sources"],
+                "excludes": bundle["excludes"],
                 "db_persistent": STORE.persistent,
                 "db_check": STORE.db_check,
                 "version": VERSION,
@@ -3964,16 +4311,15 @@ class Handler(BaseHTTPRequestHandler):
                 "code_mtime": APP_MTIME,
                 "settings": settings,
                 "exports_dir": move_engine.exports_dir(STORE),
-                "tasks": tasks, "drafts": drafts,
+                "tasks": tasks, "drafts": bundle["drafts"],
                 "index": {"files": stats["files"], "dirs": stats["dirs"],
-                          "last_walk": STORE.get_meta("last_walk"),
-                          "walk_incomplete": bool(STORE.get_meta("walk_incomplete")),
-                          "generation": STORE.index_generation(),
-                          "stats_pending": STORE.stats_pending()}}
+                          "last_walk": bundle["last_walk"],
+                          "walk_incomplete": bundle["walk_incomplete"],
+                          "generation": bundle["generation"],
+                          "stats_known": bundle["stats_known"],
+                          "stats_pending": False}}
 
     def _index_verify(self):
-        if _any_running():
-            return self._err(409, "индекс занят: выполняется поиск")
         body = self._read_json()
         if body is None:
             return self._err(400, "некорректный JSON")
@@ -3987,33 +4333,85 @@ class Handler(BaseHTTPRequestHandler):
             mb = int(body.get("hash_mb", 1))
         except (TypeError, ValueError, OverflowError):
             return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
-        if mb < 1:  # M7: невалидный hash_mb — ошибка, а не молчаливая подмена
+        if mb < 1:
             return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
-        # C2: use_date от клиента — переоценка членства учитывает дату группы
         use_date = bool(body.get("use_date"))
-        rep = verify_index(tab, groups, mb, use_date=use_date)
-        new_scan = rep.get("updated_result")
-        with _LAST_LOCK:
-            old = LAST_RESULTS.get(tab) or {}
-            old_scan = old.get("scan")
-            rep["summary_before"] = _scan_summary(old_scan)
-            if new_scan is not None and old_scan is not None:
-                # после сверки результат вкладки становится обновлённым
-                # списком подтверждённых дубликатов — его же использует экспорт
-                params = dict(old.get("params") or {})
-                params["use_hash"] = True
-                params["hash_mb"] = mb
-                rep["summary_after"] = _scan_summary(new_scan)
-                LAST_RESULTS[tab] = {
-                    "scan": new_scan, "verify": rep, "params": params,
-                    "stale": False,
-                    "generation": STORE.index_generation(),
-                }
-            else:
-                old["verify"] = rep  # для экспорта (M7)
-                if isinstance(old, dict):
-                    LAST_RESULTS[tab] = old
-        return self._json(200, rep)
+        if body.get("async"):
+            with _TASKS_LOCK:
+                if _any_running_locked():
+                    return self._err(409, "индекс в базе занят: выполняется другая операция")
+                task = _create_task_locked("verify_" + tab)
+                task["tab"] = tab
+                task["groups"] = groups
+                task["hash_mb"] = mb
+                task["use_date"] = use_date
+                task["phase"] = "verify"
+                task["total"] = sum(len(g.get("paths") or []) for g in groups)
+                task["hashed"] = 0
+                task["message"] = "подготовка…"
+                task["fn"] = _verify_task
+            log("запуск сверки актуальности (%s): групп=%d, N=%d МБ"
+                % (tab, len(groups), mb))
+            start_thread(_verify_task, task)
+            return self._json(200, {"id": task["id"]})
+        try:
+            with _sync_operation():
+                rep = verify_index(tab, groups, mb, use_date=use_date)
+                _store_verify_result(tab, rep)
+                return self._json(200, rep)
+        except BusyError as e:
+            return self._err(409, str(e))
+
+    # ---- обслуживание базы данных (явные foreground-операции) ----
+
+    def _db_info(self):
+        return self._json(200, {
+            "db_bytes": STORE.db_size(),
+            "wal_bytes": STORE.wal_size(),
+            "db_check": STORE.db_check,
+            "stats_known": STORE.index_stats_known(),
+            "stats": STORE.index_stats(),
+        })
+
+    def _db_check(self):
+        if _UPDATE_LOCK.locked():
+            return self._err(409, "идёт обновление кода — дождитесь завершения")
+        try:
+            with _sync_operation():
+                res = STORE.integrity_check()
+                STORE._db_check = res
+                log("проверка целостности базы вручную: %s" % res["status"])
+                return self._json(200, {"ok": res["status"] == "ok", **res})
+        except BusyError as e:
+            return self._err(409, str(e))
+
+    def _db_checkpoint(self):
+        if _UPDATE_LOCK.locked():
+            return self._err(409, "идёт обновление кода — дождитесь завершения")
+        try:
+            with _sync_operation():
+                before = STORE.wal_size()
+                res = STORE.wal_checkpoint("TRUNCATE")
+                after = STORE.wal_size()
+                log("checkpoint WAL вручную: busy=%s, было %.1f МБ, стало %.1f МБ"
+                    % (res["busy"], before / ONE_MB, after / ONE_MB))
+                return self._json(200, {
+                    "ok": res["busy"] == 0, **res,
+                    "wal_bytes_before": before, "wal_bytes_after": after,
+                })
+        except BusyError as e:
+            return self._err(409, str(e))
+
+    def _db_recount(self):
+        if _UPDATE_LOCK.locked():
+            return self._err(409, "идёт обновление кода — дождитесь завершения")
+        try:
+            with _sync_operation():
+                STORE.refresh_stats()
+                return self._json(200, {"ok": True,
+                                        "stats": STORE.index_stats()})
+        except BusyError as e:
+            return self._err(409, str(e))
 
     def _browse(self, raw):
         try:
@@ -4111,8 +4509,8 @@ class Handler(BaseHTTPRequestHandler):
         if not stat.S_ISREG(st.st_mode):
             return self._err(400, "выбранный путь не является обычным файлом")
         with _TASKS_LOCK:
-            if any(t["state"] == "running" for t in TASKS.values()):
-                return self._err(409, "индекс занят: выполняется задача — дождитесь завершения")
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется задача — дождитесь завершения")
             task = _create_task_locked("bench_hash")
             task["path"] = path
             task["size_bytes"] = st.st_size
@@ -4143,133 +4541,175 @@ class Handler(BaseHTTPRequestHandler):
         include_note = bool(stale_note) or any(bool(g.get("errors"))
                                                for g in groups)
         headers = move_engine.export_headers(kind, include_note)
-        # P2-04: строки для XLSX и снимка строятся за один проход, без
-        # промежуточных export_entries/копий; снимок пишется потоково и
-        # освобождается до сборки XLSX
-        rows = []
-        snap_rows = []
-        row_idx = 0
-        dir_sig_cache = {}
-        for gi, g in enumerate(groups):
-            gid = "%s-%d" % (kind, gi)
-            glabel = "%d — %s" % (gi + 1, g.get("name", ""))
-            if kind == "file":
-                entries = [(f["path"], f.get("size"), "", f.get("mtime"))
-                           for f in (g.get("all_files") or g.get("files") or [])]
-                ident_map = STORE.file_identities([e[0] for e in entries])
-            else:
-                entries = [(m["path"], m.get("size"), m.get("files"), m.get("mtime"))
-                           for m in (g.get("members") or [])]
-                ident_map = {}
-            for path, size, cnt, mtime in entries:
-                row_idx += 1
-                rid = "%s:r%06d" % (export_id, row_idx)
-                dsig = None
-                if kind == "dir":
-                    if path not in dir_sig_cache:
-                        try:
-                            sig = _subtree_sig_index(path)
-                            dir_sig_cache[path] = (move_engine.sig_digest(sig)
-                                                   if sig is not None else None)
-                        except Exception:
-                            dir_sig_cache[path] = None
-                    dsig = dir_sig_cache[path]
-                srow = {
-                    "row_id": rid, "kind": kind, "group_id": gid,
-                    "group_label": glabel, "path": path,
-                    "size": int(size) if size is not None else None,
-                    "files_count": cnt if cnt not in (None, "") else None,
-                    "mtime": int(mtime) if mtime is not None else None,
-                    "note": stale_note, "is_error": False, "dir_sig": dsig,
-                }
-                ident = ident_map.get(path)
-                if ident:
-                    srow.update(ident)
-                snap_rows.append(srow)
-                r = ["", path, "Файл" if kind == "file" else "Каталог",
-                     glabel,
-                     move_engine.human_size(size) if size is not None else ""]
-                if kind == "dir":
-                    r.append(str(cnt) if cnt not in (None, "") else "")
-                if include_note:
-                    r.append(stale_note)
-                r.append(rid)
-                rows.append(r)
-            for e in g.get("errors", []) or []:
-                row_idx += 1
-                rid = "%s:r%06d" % (export_id, row_idx)
-                path = e.get("path", "")
-                note = ("ошибка: " + str(e.get("error", "")))
-                if stale_note:
-                    note = stale_note + " " + note
-                srow = {
-                    "row_id": rid, "kind": kind, "group_id": gid,
-                    "group_label": glabel, "path": path,
-                    "size": None, "files_count": None, "mtime": None,
-                    "mtime_ns": None, "ctime_ns": None, "ino": None,
-                    "dev": None,
-                    "note": note, "is_error": True, "dir_sig": None,
-                }
-                snap_rows.append(srow)
-                r = ["", path, "Файл" if kind == "file" else "Каталог",
-                     glabel, ""]
-                if kind == "dir":
-                    r.append("")
-                if include_note:
-                    r.append(note)
-                r.append(rid)
-                rows.append(r)
         widths = [20, 52, 10, 30, 12]
         if kind == "dir":
             widths.append(9)
         if include_note:
             widths.append(44)
         widths.append(26)
-        snapshot = {
+        exp_dir = move_engine.exports_dir(STORE)
+        try:
+            os.makedirs(exp_dir, exist_ok=True)
+        except OSError as e:
+            return self._err(500, "не удалось создать папку снимков %s: %s"
+                             % (exp_dir, e))
+        meta = {
             "version": 1, "export_id": export_id, "created_at": time.time(),
             "exported_at": exported_at, "kind": kind, "params": params,
             "stale": stale, "index_generation": cur_gen,
-            "rows": snap_rows,
         }
+        tmp_xlsx = os.path.join(exp_dir, ".export-%s-%s.xlsx"
+                                % (export_id, secrets.token_hex(3)))
+        snap = None
+        wb = None
+        row_idx = 0
+        dir_sig_cache = {}
         try:
-            move_engine.save_snapshot(STORE, snapshot)
-        except OSError as e:
-            log("ошибка сохранения снимка экспорта: %s" % e)
-            return self._err(500, "не удалось сохранить снимок экспорта в %s: %s"
-                             % (move_engine.exports_dir(STORE), e))
-        snap_file = move_engine.snapshot_path(STORE, export_id)
-        del snapshot, snap_rows
-        try:
-            body = xlsx_io.write_workbook(
-                headers, rows,
+            snap = move_engine.SnapshotStream(STORE, export_id, meta)
+            wb = xlsx_io.WorkbookStream(
+                tmp_xlsx, headers,
                 sheet_name="Файлы" if kind == "file" else "Каталоги",
                 col_widths=widths,
-                hidden_cols=[len(headers)])  # ID строки — скрытая колонка
+                hidden_cols=[len(headers)])
+            for gi, g in enumerate(groups):
+                gid = "%s-%d" % (kind, gi)
+                glabel = "%d — %s" % (gi + 1, g.get("name", ""))
+                if kind == "file":
+                    entries = [(f["path"], f.get("size"), "", f.get("mtime"))
+                               for f in (g.get("all_files") or g.get("files") or [])]
+                    ident_map = STORE.file_identities([e[0] for e in entries])
+                else:
+                    entries = [(m["path"], m.get("size"), m.get("files"),
+                                m.get("mtime"))
+                               for m in (g.get("members") or [])]
+                    ident_map = {}
+                for path, size, cnt, mtime in entries:
+                    row_idx += 1
+                    rid = "%s:r%06d" % (export_id, row_idx)
+                    dsig = None
+                    if kind == "dir":
+                        if path not in dir_sig_cache:
+                            try:
+                                sig = _subtree_sig_index(path)
+                                dir_sig_cache[path] = (
+                                    move_engine.sig_digest(sig)
+                                    if sig is not None else None)
+                            except Exception:
+                                dir_sig_cache[path] = None
+                        dsig = dir_sig_cache[path]
+                    srow = {
+                        "row_id": rid, "kind": kind, "group_id": gid,
+                        "group_label": glabel, "path": path,
+                        "size": int(size) if size is not None else None,
+                        "files_count": cnt if cnt not in (None, "") else None,
+                        "mtime": int(mtime) if mtime is not None else None,
+                        "note": stale_note, "is_error": False, "dir_sig": dsig,
+                    }
+                    ident = ident_map.get(path)
+                    if ident:
+                        srow.update(ident)
+                    snap.add_row(srow)
+                    r = ["", path, "Файл" if kind == "file" else "Каталог",
+                         glabel,
+                         move_engine.human_size(size) if size is not None else ""]
+                    if kind == "dir":
+                        r.append(str(cnt) if cnt not in (None, "") else "")
+                    if include_note:
+                        r.append(stale_note)
+                    r.append(rid)
+                    wb.add_row(r)
+                for e in g.get("errors", []) or []:
+                    row_idx += 1
+                    rid = "%s:r%06d" % (export_id, row_idx)
+                    path = e.get("path", "")
+                    note = ("ошибка: " + str(e.get("error", "")))
+                    if stale_note:
+                        note = stale_note + " " + note
+                    srow = {
+                        "row_id": rid, "kind": kind, "group_id": gid,
+                        "group_label": glabel, "path": path,
+                        "size": None, "files_count": None, "mtime": None,
+                        "mtime_ns": None, "ctime_ns": None, "ino": None,
+                        "dev": None,
+                        "note": note, "is_error": True, "dir_sig": None,
+                    }
+                    snap.add_row(srow)
+                    r = ["", path, "Файл" if kind == "file" else "Каталог",
+                         glabel, ""]
+                    if kind == "dir":
+                        r.append("")
+                    if include_note:
+                        r.append(note)
+                    r.append(rid)
+                    wb.add_row(r)
+            wb.finish()
+            wb = None
+            snap.finish()
+            snap = None
         except xlsx_io.XlsxError as e:
-            # P2-05: не выдаём файл, который сами не сможем импортировать;
-            # снимок от неудавшегося экспорта не оставляем
+            if wb is not None:
+                wb.abort()
+            if snap is not None:
+                snap.abort()
             try:
-                os.unlink(snap_file)
+                os.unlink(tmp_xlsx)
             except OSError:
                 pass
             return self._err(400, str(e))
+        except OSError as e:
+            if wb is not None:
+                wb.abort()
+            if snap is not None:
+                snap.abort()
+            try:
+                os.unlink(tmp_xlsx)
+            except OSError:
+                pass
+            log("ошибка экспорта XLSX/снимка: %s" % e)
+            return self._err(500, "не удалось сохранить экспорт в %s: %s"
+                             % (exp_dir, e))
+        except Exception as e:
+            if wb is not None:
+                wb.abort()
+            if snap is not None:
+                snap.abort()
+            try:
+                os.unlink(tmp_xlsx)
+            except OSError:
+                pass
+            raise e
         fname = "dedup-scan-%s-%s.xlsx" % (kind, ts)
-        self.send_response(200)
-        self.send_header("Content-Type",
-                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-        log("экспорт сканирования %s: %d строк, %s" % (kind, len(rows), export_id))
+        try:
+            size = os.path.getsize(tmp_xlsx)
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % fname)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                with open(tmp_xlsx, "rb") as f:
+                    while True:
+                        chunk = f.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            log("экспорт сканирования %s: %d строк, %s"
+                % (kind, row_idx, export_id))
+        finally:
+            try:
+                os.unlink(tmp_xlsx)
+            except OSError:
+                pass
 
     # ---- удаление/перемещение: загрузка, проверка, выполнение ----
 
     def _move_upload(self, qs):
         if _any_running():
-            return self._err(409, "индекс занят: выполняется задача")
+            return self._err(409, "индекс в базе занят: выполняется задача")
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
@@ -4329,9 +4769,8 @@ class Handler(BaseHTTPRequestHandler):
         sources = STORE.list("sources")
         excludes = STORE.list("excludes")
         with _TASKS_LOCK:
-            if any(t["state"] == "running" for t in TASKS.values()) \
-                    or _UPDATE_LOCK.locked():
-                return self._err(409, "индекс занят: выполняется задача или обновление — дождитесь завершения")
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется задача или обновление — дождитесь завершения")
             task = _create_task_locked("move_check")
             task["upload"] = up
             task["hash_mb"] = mb
@@ -4363,9 +4802,8 @@ class Handler(BaseHTTPRequestHandler):
             if not up or up.get("upload_id") != checked.get("upload_id"):
                 return self._err(409, "загруженный файл изменился — проверьте файл заново")
             with _TASKS_LOCK:
-                if any(t["state"] == "running" for t in TASKS.values()) \
-                        or _UPDATE_LOCK.locked():
-                    return self._err(409, "индекс занят: выполняется задача или обновление — дождитесь завершения")
+                if _any_running_locked():
+                    return self._err(409, "индекс в базе занят: выполняется задача или обновление — дождитесь завершения")
                 task = _create_task_locked("move_exec")
                 task["plan"] = plan
                 task["fn"] = _move_exec_task
@@ -4377,7 +4815,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _testdata_generate(self):
         if _any_running():
-            return self._err(409, "индекс занят: выполняется задача")
+            return self._err(409, "индекс в базе занят: выполняется задача")
         body = self._read_json()
         if body is None:
             return self._err(400, "некорректный JSON")
@@ -4408,9 +4846,8 @@ class Handler(BaseHTTPRequestHandler):
         with _TASKS_LOCK:
             # H8: единый writer-guard — пока идёт ЛЮБАЯ задача (любой
             # вкладки) или обновление кода, индекс изменять нельзя
-            if any(t["state"] == "running" for t in TASKS.values()) \
-                    or _UPDATE_LOCK.locked():
-                return self._err(409, "индекс занят: выполняется поиск или обновление — дождитесь завершения")
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется поиск или обновление — дождитесь завершения")
         sources = STORE.list("sources")
         excludes = STORE.list("excludes")
         if not sources:
@@ -4472,9 +4909,8 @@ class Handler(BaseHTTPRequestHandler):
 
         with _TASKS_LOCK:
             # H8: повторная проверка под той же блокировкой, что и создание
-            if any(t["state"] == "running" for t in TASKS.values()) \
-                    or _UPDATE_LOCK.locked():
-                return self._err(409, "индекс занят: выполняется поиск или обновление — дождитесь завершения")
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется поиск или обновление — дождитесь завершения")
             task = _create_task_locked("scan_" + kind)
         task["params"] = params
         task["refresh_only"] = refresh_only
@@ -4527,8 +4963,6 @@ def main():
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
     try:
-        if STORE.persistent:
-            threading.Thread(target=STORE.startup_db_check, daemon=True).start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass

@@ -1377,7 +1377,8 @@ class TestDedup(unittest.TestCase):
         # M9: версия схемы фиксируется в БД (текущая — 2: backfill nsig)
         db = os.path.join(FIX, "uv.db")
         s = server.Store(db)
-        self.assertEqual(s.q("PRAGMA user_version")[0][0], 2)
+        self.assertEqual(s.q("PRAGMA user_version")[0][0],
+                         server.SCHEMA_VERSION)
         # производительность: WAL + synchronous=NORMAL (fsync не на
         # каждый коммит — обход тысяч файлов не должен занимать минуты)
         self.assertEqual(s.q("PRAGMA journal_mode")[0][0].lower(), "wal")
@@ -1724,7 +1725,8 @@ class TestDedup(unittest.TestCase):
         conn.commit()
         conn.close()
         server.STORE = server.Store(db)
-        self.assertEqual(server.STORE.q("PRAGMA user_version")[0][0], 2)
+        self.assertEqual(server.STORE.q("PRAGMA user_version")[0][0],
+                         server.SCHEMA_VERSION)
         sigs = dict(server.STORE.q("SELECT path, nsig FROM dirs"))
         self.assertIsNotNone(sigs["/x/A"])
         # meta совпадают → подписи совпадают: пара найдена без обхода диска
@@ -2294,10 +2296,12 @@ class TestDedup(unittest.TestCase):
         s.upsert_file(os.path.join(FIX, "h9m", "x", "f.bin"), "f.bin",
                       10, T, T * 10 ** 9, 0.0)
         s.upsert_dir(os.path.join(FIX, "h9m", "x"), "x", T, "[]", 0.0)
-        # имитация БД старой схемы: ключ стёрт
+        # имитация БД старой схемы: ключ стёрт и версия схемы старая
         with s._lock, s._conn:
             s._conn.execute("UPDATE files SET parent_path = NULL")
             s._conn.execute("UPDATE dirs SET parent_path = NULL")
+            s._conn.execute("PRAGMA user_version = 3")
+            s._conn.commit()
         s2 = server.Store(db)  # «перезапуск» — миграция и backfill
         self.assertEqual(
             s2.q("SELECT parent_path FROM files WHERE path = ?",
@@ -2789,6 +2793,174 @@ class TestDedup(unittest.TestCase):
             shutil.rmtree(os.path.join(FIX, "sweep_cancel"),
                           ignore_errors=True)
 
+    def test_state_readonly_does_not_wait_for_writer_lock(self):
+        # /api/state идёт через короткое read-only соединение и отвечает,
+        # даже если писательское соединение занято длинным SQL
+        self.add_source(FIX)
+        lock = server.STORE._lock
+        lock.acquire()
+        try:
+            t0 = time.time()
+            code, st = self.req("GET", "/api/state")
+            elapsed = time.time() - t0
+        finally:
+            lock.release()
+        self.assertEqual(code, 200, st)
+        self.assertIn(FIX, st["sources"])
+        self.assertLess(elapsed, 2.0, "state ждал блокировку писателя")
+
+    def test_incremental_counters_triggers_and_nested_sources(self):
+        st = server.STORE
+        st.add("sources", "/s")
+        st.add("sources", "/s/sub")
+        st.upsert_file("/s/a", "a", 10, T, T * 10 ** 9, 1.0)
+        st.upsert_file("/s/sub/b", "b", 20, T, T * 10 ** 9, 1.0)
+        # активные корни: /s покрывает /s/sub → без двойного счёта
+        self.assertEqual(st.index_stats(), {"files": 2, "dirs": 0})
+        # изменение существующей строки и повтор без изменений не меняют счётчик
+        st.upsert_file("/s/a", "a", 11, T, T * 10 ** 9, 1.0)
+        self.assertEqual(st.index_stats(), {"files": 2, "dirs": 0})
+        # удаление родительского источника: остаётся вложенный, его счётчик
+        # поддерживался триггерами отдельно
+        st.remove("sources", "/s")
+        self.assertEqual(st.index_stats(), {"files": 1, "dirs": 0})
+        # удаление строки уменьшает счётчик
+        st.delete_file("/s/sub/b")
+        self.assertEqual(st.index_stats(), {"files": 0, "dirs": 0})
+        # повторное подключение родителя: сохранённые счётчики без COUNT
+        st.add("sources", "/s")
+        self.assertEqual(st.index_stats(), {"files": 1, "dirs": 0})
+        # сброс индекса обнуляет счётчики и сохраняет источники
+        st.clear_index()
+        self.assertEqual(st.index_stats(), {"files": 0, "dirs": 0})
+        self.assertEqual(sorted(st.list("sources")), ["/s", "/s/sub"])
+
+    def test_async_verify_task_progress_and_gate(self):
+        h = os.path.join(FIX, "verify_async")
+        try:
+            for sub in ("a", "b"):
+                mk(os.path.join(h, sub, "f.bin"), b"V" * ONE_MB)
+            self.add_source(h)
+            task0 = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                         "use_date": False})
+            res = task0["result"]
+            self.assertEqual(res["group_count"], 1)
+            groups = [{
+                "name": g["name"], "size": g["size"], "date": g.get("date"),
+                "hash": g.get("hash"),
+                "paths": [f["path"] for f in (g.get("all_files") or g["files"])],
+            } for g in res["groups"]]
+            gate = threading.Event()
+            orig = server.fast_file_hash
+
+            def gated(path, prefix=server.ONE_MB, check=None):
+                gate.wait(10)
+                return orig(path, prefix, check=check)
+
+            server.fast_file_hash = gated
+            try:
+                code, t = self.req("POST", "/api/index/verify",
+                                   {"tab": "file", "groups": groups,
+                                    "hash_mb": 1, "use_date": False,
+                                    "async": True})
+                self.assertEqual(code, 200, t)
+                tid = t["id"]
+                end = time.time() + 5
+                while time.time() < end:
+                    code, task = self.req("GET", "/api/task/" + tid)
+                    if task["state"] == "running" and task.get("total"):
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(task["state"], "running")
+                self.assertEqual(task["phase"], "verify")
+                self.assertEqual(task["total"], 2)
+                # пока идёт сверка, любые изменения/задачи получают 409
+                code, b = self.req("POST", "/api/sources", {"path": h})
+                self.assertEqual(code, 409, b)
+                code, b = self.req("POST", "/api/db/check")
+                self.assertEqual(code, 409, b)
+                code, st = self.req("GET", "/api/state")
+                self.assertEqual(code, 200)
+                self.assertIn("verify_file", st["tasks"])
+                gate.set()
+                code, task = self.req("GET", "/api/task/" + tid)
+                end = time.time() + 10
+                while time.time() < end:
+                    code, task = self.req("GET", "/api/task/" + tid)
+                    if task["state"] != "running":
+                        break
+                    time.sleep(0.03)
+            finally:
+                gate.set()
+                server.fast_file_hash = orig
+            self.assertEqual(task["state"], "done", task.get("error"))
+            rep = task["result"]
+            self.assertTrue(rep["groups"][0]["still_duplicate"], rep)
+            self.assertIn("updated_result", rep)
+            self.assertEqual(rep["updated_result"]["files_total"], 2)
+            with server._LAST_LOCK:
+                self.assertEqual(server.LAST_RESULTS["file"]["scan"]["files_total"], 2)
+        finally:
+            shutil.rmtree(h, ignore_errors=True)
+
+    def test_db_maintenance_endpoints(self):
+        h = os.path.join(FIX, "dbmaint")
+        try:
+            for sub in ("a", "b"):
+                mk(os.path.join(h, sub, "f.bin"), b"W" * ONE_MB)
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
+                                        "use_date": False})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            code, info = self.req("GET", "/api/db/info")
+            self.assertEqual(code, 200, info)
+            self.assertGreater(info["db_bytes"], 0)
+            self.assertEqual(info["stats"], {"files": 2, "dirs": 3})
+            # сжатие WAL
+            code, cp = self.req("POST", "/api/db/checkpoint")
+            self.assertEqual(code, 200, cp)
+            self.assertTrue(cp["ok"], cp)
+            self.assertEqual(cp["busy"], 0)
+            self.assertLessEqual(cp["wal_bytes_after"],
+                                 cp["wal_bytes_before"])
+            # проверка целостности — только явная операция
+            code, chk = self.req("POST", "/api/db/check")
+            self.assertEqual(code, 200, chk)
+            self.assertTrue(chk["ok"], chk)
+            self.assertEqual(chk["status"], "ok")
+            # пересчёт счётчиков
+            code, rc = self.req("POST", "/api/db/recount")
+            self.assertEqual(code, 200, rc)
+            self.assertEqual(rc["stats"], {"files": 2, "dirs": 3})
+            # во время задачи обслуживание недоступно (409)
+            server.TASKS["fake-run"] = {
+                "id": "fake-run", "kind": "scan_file", "state": "running",
+                "created": time.time()}
+            try:
+                code, b = self.req("POST", "/api/db/checkpoint")
+                self.assertEqual(code, 409, b)
+            finally:
+                server.TASKS.pop("fake-run", None)
+        finally:
+            shutil.rmtree(h, ignore_errors=True)
+
+    def test_wal_checkpoint_hard_limit_stops_walk(self):
+        st = server.STORE
+        orig_size, orig_cp = st.wal_size, st.wal_checkpoint
+        orig_soft, orig_hard = server.WAL_SOFT_LIMIT, server.WAL_HARD_LIMIT
+        try:
+            server.WAL_SOFT_LIMIT = 1000
+            server.WAL_HARD_LIMIT = 2000
+            st.wal_size = lambda: 5000
+            st.wal_checkpoint = lambda mode="PASSIVE": {
+                "busy": 1, "log": 10, "checkpointed": 0, "wal_bytes": 5000}
+            with self.assertRaises(RuntimeError) as cm:
+                server._wal_checkpoint_step({"id": "x"}, force=True)
+            self.assertIn("WAL не сбрасывается", str(cm.exception))
+        finally:
+            st.wal_size, st.wal_checkpoint = orig_size, orig_cp
+            server.WAL_SOFT_LIMIT, server.WAL_HARD_LIMIT = orig_soft, orig_hard
+
     def test_p2_03_query_groups_single_join_query(self):
         # P2-03: участники всех групп выбираются одним SQL-запросом
         # (а не N+1 по группе) для файлов и каталогов во всех режимах
@@ -3124,17 +3296,16 @@ class TestDedup(unittest.TestCase):
         st.upsert_file("/c2", "c2", 10, 1, 1000, 2.0)
         st.refresh_stats()
         self.assertEqual(st.index_stats(), {"files": 2, "dirs": 0})
-        # строка, вставленная в обход Store, невидима до refresh —
-        # доказательство, что index_stats не делает COUNT
+        # триггер обновляет инкрементальный счётчик и при внешней вставке
         conn = sqlite3.connect(self.db)
         conn.execute("INSERT INTO files (path, name, size, mtime, mtime_ns, "
                      "updated) VALUES ('/c3', 'c3', 10, 1, 1000, 2.0)")
         conn.commit()
         conn.close()
-        self.assertEqual(st.index_stats(), {"files": 2, "dirs": 0})
+        self.assertEqual(st.index_stats(), {"files": 3, "dirs": 0})
         st.refresh_stats()
         self.assertEqual(st.index_stats(), {"files": 3, "dirs": 0})
-        # после перезапуска счётчики восстанавливаются из index_meta
+        # после перезапуска счётчики восстанавливаются из source_counts
         st2 = server.Store(self.db)
         self.assertEqual(st2.index_stats(), {"files": 3, "dirs": 0})
 

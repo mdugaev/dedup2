@@ -108,10 +108,10 @@ const state = {
   jobs: {
     file: { taskId: null, scanResult: null, timer: null,
             active: false, paused: false, stopping: false, phase: "",
-            refreshOnly: false, stale: false },
+            refreshOnly: false, stale: false, verifyJob: null },
     dir:  { taskId: null, scanResult: null, timer: null,
             active: false, paused: false, stopping: false, phase: "",
-            refreshOnly: false, stale: false },
+            refreshOnly: false, stale: false, verifyJob: null },
   },
   picker: { target: null, path: null },
   move: {
@@ -120,12 +120,15 @@ const state = {
   },
   bench: { active: false, taskId: null, timer: null, stopping: false },
   benchPicker: { path: null },
-  history: { events: [], timer: null },
+  history: { events: [], limit: 500, timer: null },
+  dbBusy: false, dbInfo: null,
 };
 
 function anyActive() {
+  const vj = (state.jobs.file.verifyJob && state.jobs.file.verifyJob.active) ||
+             (state.jobs.dir.verifyJob && state.jobs.dir.verifyJob.active);
   return state.jobs.file.active || state.jobs.dir.active || state.move.active ||
-         state.bench.active;
+         state.bench.active || vj || state.dbBusy;
 }
 
 function hashField() {
@@ -190,11 +193,17 @@ async function loadState() {
   if ($("exports-dir")) $("exports-dir").textContent = st.exports_dir || "";
   renderFresh();
   syncStaleFromIndex();
+  loadDbInfo().catch(() => {});
   for (const kind of ["file", "dir"]) {
     renderDraft(kind, st.tasks[kind] ? null : st.drafts[kind]);
   }
   for (const kind of ["file", "dir"]) {
     if (st.tasks[kind]) await reconnect(kind, st.tasks[kind]);
+  }
+  for (const kind of ["file", "dir"]) {
+    if (st.tasks && st.tasks["verify_" + kind]) {
+      await reconnectVerify(kind, st.tasks["verify_" + kind]);
+    }
   }
   if (st.tasks && st.tasks.hash && st.tasks.hash.state === "running" &&
       !state.bench.active) {
@@ -222,7 +231,7 @@ function renderDbCheck(info) {
   } else {
     box.className = "warnbox";
     box.textContent = "Индекс повреждён" + (info.detail ? ": " + info.detail : "") +
-      ". Нажмите «Удалить индекс», затем «Обновить индекс» — индекс пересоберётся обходом.";
+       ". Нажмите «Очистить индекс в базе», затем «Обновить индекс в базе» — индекс пересоберётся обходом.";
   }
 }
 
@@ -264,23 +273,31 @@ function renderFresh() {
     if (ix.walk_incomplete) {
       box.hidden = false;
       box.className = "warnbox";
-      box.textContent = "Индекс неполон: предыдущий обход был прерван. " +
+      box.textContent = "Индекс в базе неполон: предыдущий обход был прерван. " +
         "Следующий «Найти дубликаты» достроит его автоматически " +
-        "(или нажмите «Обновить индекс»).";
+        "(или нажмите «Обновить индекс в базе»).";
       continue;
     }
     if (!ix.last_walk) {
       box.hidden = false;
       box.className = "hint";
-      box.textContent = "Индекс пуст: первый «Найти дубликаты» построит его автоматически (обход без хэшей).";
+      box.textContent = "Индекс в базе пуст: первый «Найти дубликаты» построит его автоматически (обход без хэшей).";
       continue;
     }
     box.hidden = false;
     box.className = "hint";
-    box.textContent = `Индекс по активным источникам: ${ix.files} файлов, ${ix.dirs} каталогов` +
+    if (ix.stats_known === false) {
+      box.textContent = "Индекс в базе: счётчики уточнятся при следующем обходе " +
+        "или после «Пересчитать счётчики» в Настройках" +
+        `; обход от ${fmtDate(ix.last_walk)}. ` +
+        "Новые файлы не учтены — «Обновить индекс в базе». " +
+        "Строки отключённых источников сохраняются в базе для повторного подключения.";
+      return;
+    }
+    box.textContent = `Индекс в базе по активным источникам: ${ix.files} файлов, ${ix.dirs} каталогов` +
       (ix.stats_pending ? " (счётчики обновляются…)" : "") +
       `; обход от ${fmtDate(ix.last_walk)}. ` +
-      "Новые файлы не учтены — «Обновить индекс» (хэши не пересчитывает). " +
+      "Новые файлы не учтены — «Обновить индекс в базе» (хэши не пересчитывает). " +
       "Строки отключённых источников сохраняются в базе для повторного подключения.";
   }
 }
@@ -299,6 +316,9 @@ function updateButtons() {
                                  cr.planned_count > 0) || busy;
   if ($("btn-testdata")) $("btn-testdata").disabled = busy;
   if ($("btn-bench")) $("btn-bench").disabled = busy;
+  for (const id of ["btn-db-check", "btn-db-wal", "btn-db-recount"]) {
+    if ($(id)) $(id).disabled = busy;
+  }
 }
 
 // Переподключение к задаче, которая жила без вкладки (перезагрузка страницы)
@@ -607,6 +627,13 @@ function setBar(kind, t) {
 function updateSlot(kind) {
   const job = state.jobs[kind];
   const btn = $(kind + "-slot");
+  const vj = job.verifyJob;
+  if (vj && vj.active) {
+    btn.disabled = !!vj.stopping;
+    btn.textContent = vj.stopping ? "Останавливаю…" : "Остановить";
+    btn.onclick = vj.stopping ? null : () => cancelTask(kind);
+    return;
+  }
   if (!job.active) return;
   btn.disabled = false;
   if (job.paused) {
@@ -655,6 +682,9 @@ function lockUI() {
   }
   $("move-upload").disabled = locked;
   if ($("btn-bench")) $("btn-bench").disabled = locked;
+  for (const id of ["btn-db-check", "btn-db-wal", "btn-db-recount"]) {
+    if ($(id)) $(id).disabled = locked;
+  }
   updateButtons();
 }
 
@@ -741,39 +771,153 @@ async function refreshIndex(kind) {
 async function checkRelevance(kind) {
   const job = state.jobs[kind];
   if (!job.scanResult) return;
-  if (anyActive()) { alert("Дождитесь завершения текущей задачи — индекс изменяется"); return; }
+  if (anyActive()) { alert("Дождитесь завершения текущей задачи — индекс в базе изменяется"); return; }
   const mb = hashField();
   if (mb === null) return;
   const groups = (job.scanResult.groups || [])
-    .concat(job.scanResult.incomplete_groups || [])  // C1: неполные — тоже сверяем
+    .concat(job.scanResult.incomplete_groups || [])
     .map((g) => ({
       name: g.name,
       size: g.size,
       date: g.date !== undefined ? g.date : null,
-      hash: g.hash || null,  // C2: исходный хэш — для переоценки членства
+      hash: g.hash || null,
       paths: kind === "file"
         ? (g.all_files || g.files).map((f) => f.path)
         : (g.members || []).map((m) => m.path),
     }));
+  const vj = { active: true, taskId: null, timer: null, stopping: false };
+  job.verifyJob = vj;
+  lockUI(); updateButtons();
+  showProgress(kind, true, "запуск сверки актуальности…");
+  setBar(kind, null);
+  updateSlot(kind);
   try {
-    const rep = await api("/api/index/verify", "POST",
-                          { tab: kind, groups: groups, hash_mb: mb,
-                            use_date: $("use-date").checked });
+    const t = await api("/api/index/verify", "POST",
+                        { tab: kind, groups: groups, hash_mb: mb,
+                          use_date: $("use-date").checked, async: true });
+    vj.taskId = t.id;
+    pollVerify(kind, vj);
+  } catch (e) {
+    job.verifyJob = null;
+    vj.active = false;
+    showProgress(kind, false); setBar(kind, null);
+    lockUI(); updateButtons(); updateSlot(kind);
+    renderRelevanceError(kind, "Не удалось начать проверку: " + e.message);
+  }
+}
+
+function finishVerifyUI(kind, vj) {
+  vj.active = false;
+  vj.timer = null;
+  const job = state.jobs[kind];
+  if (job.verifyJob === vj) job.verifyJob = null;
+  showProgress(kind, false);
+  setBar(kind, null);
+  lockUI(); updateButtons(); updateSlot(kind);
+}
+
+function renderRelevanceError(kind, msg) {
+  const box = $(kind + "-results");
+  const old = box.querySelector(".relev");
+  if (old) old.remove();
+  const div = document.createElement("div");
+  div.className = "error relev";
+  div.textContent = msg;
+  box.prepend(div);
+}
+
+function pollVerify(kind, vj) {
+  const job = state.jobs[kind];
+  pollTask(vj, {
+    interval: 700,
+    onNet: () => {
+      if (!vj.stopping) showProgress(kind, true,
+        "связь с сервером потеряна — повторяю запрос…");
+    },
+    onGone: (e) => {
+      finishVerifyUI(kind, vj);
+      renderRelevanceError(kind, "Проверка актуальности: " + e.message);
+    },
+    onTask: (t) => {
+      if (t.state === "running") {
+        const total = t.total || 0;
+        const done = t.hashed || 0;
+        const pct = total ? Math.round(done * 100 / total) : null;
+        const text = "сверка актуальности: " +
+          (total ? `${done} из ${total} (${pct}%)` : "проверка…") +
+          (t.message ? " · " + t.message : "");
+        if (!vj.stopping) showProgress(kind, true, text);
+        setBar(kind, t);
+        return false;
+      }
+      finishVerifyUI(kind, vj);
+      if (t.state === "done" && t.result) {
+        const rep = t.result;
+        if (rep.updated_result) {
+          job.scanResult = rep.updated_result;
+          job.stale = false;
+          renderResults(kind);
+        }
+        renderRelevance(kind, rep);
+        api("/api/state").then((st) => {
+          state.index = st.index || state.index;
+          renderFresh();
+          syncStaleFromIndex();
+        }).catch(() => {});
+        if (state.tab === "history") loadHistory();
+      } else if (t.state === "cancelled") {
+        renderRelevanceError(kind, "Проверка актуальности остановлена.");
+      } else {
+        renderRelevanceError(kind, "Ошибка проверки актуальности: " +
+          (t.error || "неизвестная"));
+      }
+      return true;
+    },
+  });
+}
+
+async function reconnectVerify(kind, info, attempt) {
+  let t;
+  try { t = await api("/api/task/" + info.id); }
+  catch (e) {
+    if (isTransientApiError(e)) {
+      const n = attempt || 0;
+      const job = state.jobs[kind];
+      job.verifyJob = { active: true, taskId: info.id, timer: null, stopping: false };
+      showProgress(kind, true, "связь с сервером потеряна — переподключаюсь…");
+      lockUI(); updateButtons(); updateSlot(kind);
+      setTimeout(() => reconnectVerify(kind, info, n + 1),
+                 Math.min(700 * Math.pow(1.5, Math.min(n, 5)), 5000));
+    }
+    return;
+  }
+  const applyDone = (rep) => {
+    const job = state.jobs[kind];
+    if (!rep) return;
     if (rep.updated_result) {
-      // проверка формирует новый канонический список подтверждённых
-      // дубликатов; сервер уже заменил им результат вкладки для экспорта
       job.scanResult = rep.updated_result;
       job.stale = false;
       renderResults(kind);
     }
     renderRelevance(kind, rep);
-    try {
-      const st = await api("/api/state");
-      state.index = st.index || state.index;
-      renderFresh();
-      syncStaleFromIndex();
-    } catch (e) { /* отчёт уже показан; обновимся позже */ }
-  } catch (e) { alert("Не удалось проверить: " + e.message); }
+    syncStaleFromIndex();
+  };
+  if (t.state === "done") {
+    applyDone(t.result);
+    return;
+  }
+  if (t.state === "error") {
+    renderRelevanceError(kind, "Ошибка проверки актуальности: " +
+      (t.error || "неизвестная"));
+    return;
+  }
+  if (t.state === "cancelled") return;
+  const vj = { active: true, taskId: t.id, timer: null, stopping: false };
+  state.jobs[kind].verifyJob = vj;
+  lockUI(); updateButtons();
+  showProgress(kind, true, "сверка актуальности…");
+  updateSlot(kind);
+  pollVerify(kind, vj);
 }
 
 function renderRelevance(kind, rep) {
@@ -882,9 +1026,11 @@ function renderRelevance(kind, rep) {
 
 async function dropIndex(kind) {
   if (anyActive()) { alert("Дождитесь завершения текущей задачи — индекс изменяется"); return; }
-  if (!confirm("Удалить индекс проиндексированных файлов и каталогов? " +
-               "Информация в базе будет удалена; файлы и папки на диске НЕ изменятся. " +
-               "Следующий поиск построит индекс заново.")) return;
+  if (!confirm("Очистить индекс в базе приложения?\n\n" +
+               "Будут удалены только записи индекса в базе: пути, размеры, " +
+               "метаданные и хэши. Файлы и папки на Synology НЕ удаляются и не " +
+               "изменяются. Источники поиска, исключения, история перемещений и " +
+               "снимки экспорта сохранятся. Следующий поиск построит индекс заново.")) return;
   try {
     await api("/api/index/delete", "POST");
     for (const k of ["file", "dir"]) {
@@ -1013,6 +1159,19 @@ function poll(kind) {
 
 async function cancelTask(kind) {
   const job = state.jobs[kind];
+  if (job.verifyJob && job.verifyJob.active) {
+    const vj = job.verifyJob;
+    vj.stopping = true;
+    updateSlot(kind);
+    showProgress(kind, true, "останавливаю проверку актуальности…");
+    try {
+      await api("/api/task/" + vj.taskId + "/cancel", "POST", {});
+    } catch (e) {
+      vj.stopping = false;
+      updateSlot(kind);
+    }
+    return;
+  }
   const id = job.taskId;
   if (!id) return;
   job.stopping = true;
@@ -1204,7 +1363,78 @@ function initLog() {
 // Настройки (v2): версия запущенного кода и обновление из UI
 // ---------------------------------------------------------------------------
 
+function fmtDbSize(n) {
+  if (!n) return "0 Б";
+  return fmtSize(n);
+}
+
+function renderDbInfo(d) {
+  if (!d) return;
+  const line = $("db-info-line");
+  if (line) {
+    const chk = d.db_check ? (" · проверка целостности: " + d.db_check.status) : "";
+    line.textContent = `Файл базы: ${fmtDbSize(d.db_bytes)} · WAL: ${fmtDbSize(d.wal_bytes)}` + chk;
+  }
+}
+
+async function loadDbInfo() {
+  try {
+    const d = await api("/api/db/info");
+    state.dbInfo = d;
+    renderDbInfo(d);
+  } catch (e) { /* не критично для работы */ }
+}
+
+async function runDbMaintenance(kind) {
+  if (state.dbBusy || anyActive()) {
+    alert("Дождитесь завершения текущей задачи или операции");
+    return;
+  }
+  const box = $("db-maint-status");
+  const btn = kind === "check" ? $("btn-db-check")
+            : kind === "wal" ? $("btn-db-wal") : $("btn-db-recount");
+  state.dbBusy = true;
+  lockUI(); updateButtons();
+  if (btn) btn.disabled = true;
+  if (kind === "check") {
+    box.textContent = "Проверяется целостность базы… На большой базе это может занять время.";
+  } else if (kind === "wal") {
+    box.textContent = "Сжимаю WAL (checkpoint TRUNCATE)…";
+  } else {
+    box.textContent = "Пересчитываю счётчики индекса в базе…";
+  }
+  try {
+    if (kind === "check") {
+      const r = await api("/api/db/check", "POST", {});
+      box.textContent = r.status === "ok"
+        ? "Проверка целостности: ok."
+        : "Проверка целостности: повреждения — " + (r.detail || "см. журнал");
+    } else if (kind === "wal") {
+      const r = await api("/api/db/checkpoint", "POST", {});
+      box.textContent = r.ok
+        ? `WAL сжат: ${fmtDbSize(r.wal_bytes_before)} → ${fmtDbSize(r.wal_bytes_after)}.`
+        : `WAL не сжат (busy=${r.busy}); закройте другие процессы/задачи и повторите.`;
+    } else {
+      const r = await api("/api/db/recount", "POST", {});
+      box.textContent = `Счётчики пересчитаны: ${r.stats.files} файлов, ${r.stats.dirs} каталогов.`;
+      if (state.index) { state.index.files = r.stats.files; state.index.dirs = r.stats.dirs; state.index.stats_known = true; renderFresh(); }
+    }
+    await loadDbInfo();
+  } catch (e) {
+    box.textContent = "Ошибка обслуживания: " + e.message;
+  } finally {
+    state.dbBusy = false;
+    lockUI(); updateButtons();
+    if (btn) btn.disabled = false;
+  }
+}
+
 function initSettings() {
+  if ($("btn-db-check")) {
+    $("btn-db-check").onclick = () => runDbMaintenance("check");
+    $("btn-db-wal").onclick = () => runDbMaintenance("wal");
+    $("btn-db-recount").onclick = () => runDbMaintenance("recount");
+  }
   $("btn-update").onclick = async () => {
     const btn = $("btn-update");
     if (btn.disabled) return;

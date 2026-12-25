@@ -383,6 +383,43 @@ class TestMove(unittest.TestCase):
         self.assertTrue(os.path.isfile(res["moved"][0]["dest"]))
         self.assertFalse(os.path.exists(a))
 
+    def test_workbook_stream_roundtrip_and_limits(self):
+        headers = move_engine.export_headers("file", False)
+        rows = [
+            ["1", "/src/a/f.bin", "Файл", "1 — g", "1,25 МБ", "e:r000001"],
+            ["", "/src/b/f.bin", "Файл", "1 — g", "1,25 МБ", "e:r000002"],
+        ]
+        path = os.path.join(self.case, "streamed.xlsx")
+        wb = xlsx_io.WorkbookStream(path, headers,
+                                    sheet_name="Файлы",
+                                    hidden_cols=[len(headers)])
+        for r in rows:
+            wb.add_row(r)
+        wb.finish()
+        with open(path, "rb") as f:
+            data = f.read()
+        marks = xlsx_io.extract_marks(data)
+        self.assertIsNone(marks["error"], marks)
+        self.assertEqual([r["path"] for r in marks["rows"]],
+                         ["/src/a/f.bin", "/src/b/f.bin"])
+        self.assertEqual([r["mark"] for r in marks["rows"]], ["1", ""])
+        sheets = xlsx_io.read_sheets(data)
+        self.assertEqual(len(sheets), 1)
+        self.assertEqual(sheets[0]["name"], "Файлы")
+        # лимиты строк соблюдаются потоково
+        orig = xlsx_io.MAX_ROWS
+        xlsx_io.MAX_ROWS = 1
+        p2 = os.path.join(self.case, "streamed_limit.xlsx")
+        wb2 = xlsx_io.WorkbookStream(p2, headers)
+        try:
+            with self.assertRaises(xlsx_io.XlsxError):
+                wb2.add_row(rows[0])
+                wb2.add_row(rows[1])
+        finally:
+            wb2.abort()
+            xlsx_io.MAX_ROWS = orig
+        self.assertFalse(os.path.exists(p2))
+
     def test_p2_05_export_limits_aligned_and_enforced(self):
         # единый лимит загрузки; writer проверяет лимиты чтения до выдачи
         self.assertEqual(server.MAX_UPLOAD_BYTES, xlsx_io.MAX_FILE_BYTES)

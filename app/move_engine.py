@@ -132,6 +132,49 @@ def save_snapshot(store, snapshot):
     return path
 
 
+class SnapshotStream:
+    """Потоковая запись снимка экспорта в gzip: строки добавляются по
+    одной, без сборки всего JSON в памяти."""
+
+    def __init__(self, store, export_id, meta):
+        self.path = snapshot_path(store, export_id)
+        self.tmp = self.path + ".tmp-" + secrets.token_hex(4)
+        self._f = gzip.open(self.tmp, "wt", encoding="utf-8", newline="")
+        self._first = True
+        self._closed = False
+        self._f.write("{")
+        for k, v in meta.items():
+            self._f.write(json.dumps(k, ensure_ascii=False) + ":" +
+                          json.dumps(v, ensure_ascii=False,
+                                     separators=(",", ":")) + ",")
+        self._f.write('"rows":[')
+
+    def add_row(self, row):
+        if not self._first:
+            self._f.write(",")
+        json.dump(row, self._f, ensure_ascii=False, separators=(",", ":"))
+        self._first = False
+
+    def finish(self):
+        self._f.write("]}")
+        self._f.close()
+        self._closed = True
+        os.replace(self.tmp, self.path)
+        return self.path
+
+    def abort(self):
+        if not self._closed:
+            try:
+                self._f.close()
+            except Exception:
+                pass
+            self._closed = True
+        try:
+            os.unlink(self.tmp)
+        except OSError:
+            pass
+
+
 def load_snapshot(store, export_id):
     path = snapshot_path(store, export_id)
     if not os.path.isfile(path):

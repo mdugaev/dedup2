@@ -6,6 +6,7 @@
 """
 
 import io
+import os
 import re
 import zipfile
 import xml.etree.ElementTree as ET
@@ -204,6 +205,171 @@ def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
         raise XlsxError("XLSX слишком большой для загрузки (максимум %d МБ)"
                         % (MAX_FILE_BYTES // (1024 * 1024)))
     return body
+
+
+class WorkbookStream:
+    """Потоковый XLSX writer во временный файл: строки пишутся по одной,
+    без хранения всех rows/XML/zip в памяти. Лимиты те же, что у чтения
+    (MAX_ROWS, MAX_UNCOMPRESSED, MAX_FILE_BYTES)."""
+
+    def __init__(self, path, headers, sheet_name="Лист", col_widths=None,
+                 mark_col=1, hidden_cols=None):
+        self.path = path
+        self.headers = list(headers)
+        self.mark_col = int(mark_col)
+        self.hidden = {int(x) for x in (hidden_cols or ())}
+        self.row_count = 0
+        self.uncompressed = 0
+        self._sheet = None
+        self._zf = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
+        sheet_name = re.sub(r"[\\/*?:\[\]]", "_", str(sheet_name or "Лист"))[:31] or "Лист"
+        ncols = len(self.headers)
+        col_widths = col_widths or ([18] + [14] * (ncols - 1))
+
+        workbook_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="%s" sheetId="1" r:id="rId1"/></sheets>'
+            '</workbook>' % _xml_escape_text(sheet_name)
+        ).encode("utf-8")
+        wb_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+            '</Relationships>'
+        ).encode("utf-8")
+        root_rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>'
+        ).encode("utf-8")
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            '</Types>'
+        ).encode("utf-8")
+        styles = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<fonts count="2">'
+            '<font><sz val="11"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><name val="Calibri"/></font>'
+            '</fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+            '<fill><patternFill patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="3">'
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" '
+            'applyFont="1" applyAlignment="1">'
+            '<alignment vertical="center" wrapText="1"/></xf>'
+            '</cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            '</styleSheet>'
+        ).encode("utf-8")
+        fixed = (("[Content_Types].xml", content_types),
+                 ("_rels/.rels", root_rels),
+                 ("xl/workbook.xml", workbook_xml),
+                 ("xl/_rels/workbook.xml.rels", wb_rels),
+                 ("xl/styles.xml", styles))
+        for name, data in fixed:
+            self._zf.writestr(name, data)
+            self.uncompressed += len(data)
+        self._sheet = self._zf.open("xl/worksheets/sheet1.xml", "w")
+        self._write(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetViews><sheetView workbookViewId="0">'
+            '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+            '<selection pane="bottomLeft" activeCell="A2" sqref="A2"/>'
+            '</sheetView></sheetViews>'
+            '<sheetFormatPr defaultRowHeight="15"/>')
+        cols = []
+        for i in range(ncols):
+            w = col_widths[i] if i < len(col_widths) else 14
+            hid = ' hidden="1"' if (i + 1) in self.hidden else ""
+            cols.append('<col min="%d" max="%d" width="%s" customWidth="1"%s/>'
+                        % (i + 1, i + 1, w, hid))
+        self._write('<cols>%s</cols><sheetData>' % "".join(cols))
+        cells = [self._cell("%s1" % _col_letter(i + 1), h, 2)
+                 for i, h in enumerate(self.headers)]
+        self._write('<row r="1" ht="30" customHeight="1">%s</row>' % "".join(cells))
+
+    def _write(self, text):
+        data = text.encode("utf-8")
+        self._sheet.write(data)
+        self.uncompressed += len(data)
+        if self.uncompressed > MAX_UNCOMPRESSED:
+            raise XlsxError("XLSX слишком большой после распаковки (максимум %d МБ)"
+                            % (MAX_UNCOMPRESSED // (1024 * 1024)))
+
+    @staticmethod
+    def _cell(ref, value, style=0):
+        text = "" if value is None else str(value)
+        if text == "":
+            return ""
+        st = ' s="%d"' % style if style else ""
+        return '<c r="%s"%s t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' % (
+            ref, st, _xml_escape_text(_xlsx_encode_text(text)))
+
+    def add_row(self, row):
+        self.row_count += 1
+        if self.row_count > MAX_ROWS:
+            raise XlsxError("слишком много строк для одного листа Excel "
+                            "(максимум %d строк данных)" % MAX_ROWS)
+        ri = self.row_count + 1
+        cells = []
+        for ci in range(len(self.headers)):
+            v = row[ci] if ci < len(row) else ""
+            if ci + 1 == self.mark_col:
+                if v not in (None, ""):
+                    cells.append(self._cell("%s%d" % (_col_letter(ci + 1), ri), v))
+            else:
+                c = self._cell("%s%d" % (_col_letter(ci + 1), ri), v)
+                if c:
+                    cells.append(c)
+        self._write('<row r="%d">%s</row>' % (ri, "".join(cells)))
+
+    def finish(self):
+        if self._sheet is not None:
+            try:
+                self._write('</sheetData><autoFilter ref="A1:%s%d"/></worksheet>'
+                            % (_col_letter(max(1, len(self.headers))),
+                               self.row_count + 1))
+            finally:
+                self._sheet.close()
+                self._sheet = None
+        self._zf.close()
+        if os.path.getsize(self.path) > MAX_FILE_BYTES:
+            raise XlsxError("XLSX слишком большой для загрузки (максимум %d МБ)"
+                            % (MAX_FILE_BYTES // (1024 * 1024)))
+        return self.path
+
+    def abort(self):
+        try:
+            if self._sheet is not None:
+                self._sheet.close()
+        except Exception:
+            pass
+        self._sheet = None
+        try:
+            self._zf.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------

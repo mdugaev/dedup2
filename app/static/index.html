@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>Поиск дубликатов</h1>
-  <div class="sub">файлы и каталоги · индекс проиндексированных файлов · выборочный sample3-v1 и полный SHA-256</div>
+  <div class="sub">файлы и каталоги · индекс в базе данных приложения · выборочный sample3-v1 и полный SHA-256</div>
 </header>
 
 <main>
@@ -66,10 +66,10 @@
           </label>
           <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
           <button class="btn" id="file-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
-          <button class="btn" id="file-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
+          <button class="btn" id="file-refresh" title="Обновить метаданные индекса в базе; файлы на Synology не изменяются; хэши не считаются">Обновить индекс в базе</button>
         </div>
         <div class="controls-danger">
-          <button class="btn danger" id="file-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
+          <button class="btn danger" id="file-drop" title="Очистить индекс в базе приложения; файлы и папки на Synology не изменяются">Очистить индекс в базе</button>
         </div>
       </div>
       <div class="controls check-row">
@@ -94,10 +94,10 @@
           </label>
           <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
           <button class="btn" id="dir-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
-          <button class="btn" id="dir-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
+          <button class="btn" id="dir-refresh" title="Обновить метаданные индекса в базе; файлы на Synology не изменяются; хэши не считаются">Обновить индекс в базе</button>
         </div>
         <div class="controls-danger">
-          <button class="btn danger" id="dir-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
+          <button class="btn danger" id="dir-drop" title="Очистить индекс в базе приложения; файлы и папки на Synology не изменяются">Очистить индекс в базе</button>
         </div>
       </div>
       <div class="controls check-row">
@@ -181,6 +181,16 @@
         Если перезапуск не случится — перезапустите контейнер в DSM; прежний
         код лежит в <code>/config/app/prev</code>, вернуть его можно
         копированием файлов через File Station.</div>
+
+      <h2 style="margin-top:22px">Обслуживание индекса в базе данных</h2>
+      <div class="hint">Здесь обслуживается только база приложения (индекс и счётчики). Файлы и папки на Synology не удаляются и не изменяются. Операции выполняются только при отсутствии активных задач.</div>
+      <div class="hint" id="db-info-line"></div>
+      <div class="controls">
+        <button class="btn" id="btn-db-check" title="Явная проверка целостности базы (PRAGMA quick_check); на большой базе может занять время">Проверить целостность базы</button>
+        <button class="btn" id="btn-db-wal" title="Слить WAL в основной файл и усечь его (wal_checkpoint TRUNCATE); обычно не требуется">Сжать WAL</button>
+        <button class="btn" id="btn-db-recount" title="Явно пересчитать счётчики файлов/каталогов по индексу (COUNT); обычно не требуется">Пересчитать счётчики</button>
+      </div>
+      <div class="hint" id="db-maint-status"></div>
 
       <h2 style="margin-top:22px">Тестовые данные</h2>
       <div class="hint">Создаёт в выбранной папке подпапки <code>acceptance-files/</code> и <code>acceptance-dirs/</code> с наборами для ручной приёмки. Выберите смонтированный тестовый источник (папка должна быть доступна для записи).</div>
