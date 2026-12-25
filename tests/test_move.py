@@ -930,6 +930,55 @@ class TestMove(unittest.TestCase):
         self.assertEqual(calls.count(o), 1, calls)
         self.assertTrue(os.path.isdir(o))
 
+    def test_7_3_reduced_hash_mb_warns(self):
+        # 7.3: проверка с N меньше, чем при исходном поиске с хэшем —
+        # предупреждение (не блокировка), видимое в отчёте и плане
+        a = os.path.join(self.src, "a", "clip.bin")
+        b = os.path.join(self.src, "b", "clip.bin")
+        mk(a, big(60))
+        mk(b, big(60))
+        self.add_source()
+        self.scan("file", use_hash=True, hash_mb=2)
+        _raw, rows = self.export("file")
+        marked = self.make_marked(rows, {b: "1"})
+
+        def check_with(mb):
+            code, up = self.upload_bytes(marked)
+            self.assertEqual(code, 200, up)
+            code, t = self.req("POST", "/api/move/check",
+                               {"upload_id": up["upload_id"], "hash_mb": mb})
+            self.assertEqual(code, 200, t)
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+            return task["result"]
+
+        rep = check_with(1)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"], rep)
+        self.assertEqual(rep["search_hash_mb"], 2)
+        w = [x for x in rep["warnings"] if x["code"] == "hash_mb_reduced"]
+        self.assertEqual(len(w), 1, rep["warnings"])
+        self.assertIn("N=2", w[0]["message"])
+        self.assertIn("N=1", w[0]["message"])
+        with server._MOVE_LOCK:
+            plan = server.MOVE_STATE["checked"]["plan"]
+        self.assertTrue(any("N проверки (1 МБ) меньше N поиска (2 МБ)" in x
+                            for x in plan["targets"][0]["warnings"]),
+                        plan["targets"][0]["warnings"])
+        # то же N — предупреждения нет
+        rep2 = check_with(2)
+        self.assertFalse(rep2["blocking"], rep2)
+        self.assertFalse(any(x["code"] == "hash_mb_reduced"
+                             for x in rep2["warnings"]), rep2["warnings"])
+        # поиск был без хэша — N поиска не с чем сравнивать, предупреждения нет
+        self.scan("file", use_hash=False, hash_mb=2)
+        _raw, rows2 = self.export("file")
+        marked = self.make_marked(rows2, {b: "1"})
+        rep3 = check_with(1)
+        self.assertFalse(rep3["blocking"], rep3)
+        self.assertFalse(any(x["code"] == "hash_mb_reduced"
+                             for x in rep3["warnings"]), rep3["warnings"])
+
     def test_fast_mode_full_hash_mismatch_is_blocking(self):
         # одинаковые первые N МБ, разные хвосты: префиксный хэш совпал,
         # но полный SHA-256 различает файлы — блокирующая ошибка

@@ -634,6 +634,22 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     if report["stale"]:
         _warn(warnings, "stale",
               "результат сканирования был устаревшим (индекс обновлён после поиска)")
+    # 7.3: предупреждаем, если проверка идёт с меньшим N МБ, чем исходный
+    # поиск с хэшем (полный SHA-256 всё равно проверяется, кроме all-marked
+    # групп, где действует предупреждение all_marked)
+    snap_params = snap.get("params") if isinstance(snap.get("params"), dict) else {}
+    if snap_params.get("use_hash") is not False:
+        try:
+            search_mb = int(snap_params.get("hash_mb"))
+        except (TypeError, ValueError, OverflowError):
+            search_mb = None
+        if search_mb is not None and int(hash_mb) < search_mb:
+            report["search_hash_mb"] = search_mb
+            _warn(warnings, "hash_mb_reduced",
+                  "строгость проверки снижена: поиск выполнялся с N=%d МБ, "
+                  "текущая проверка — с N=%d МБ; для полной строгости верните "
+                  "N=%d МБ и проверьте файл заново"
+                  % (search_mb, int(hash_mb), search_mb))
     rows_snap = {}
     snap_kinds = set()
     for row in snap["rows"]:
@@ -1054,6 +1070,9 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         if any(w["code"] == "changed_file" and w.get("path") == tinfo["path"]
                for w in warnings):
             tw.append("файл изменён с момента экспорта")
+        if any(w["code"] == "hash_mb_reduced" for w in warnings):
+            tw.append("N проверки (%d МБ) меньше N поиска (%d МБ)"
+                      % (int(hash_mb), int(report.get("search_hash_mb") or 0)))
         plan["targets"].append({
             "row_id": row["row_id"], "path": tinfo["path"],
             "kind": kind, "source": tinfo["source"],
