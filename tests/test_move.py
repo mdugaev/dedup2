@@ -175,7 +175,7 @@ class TestMove(unittest.TestCase):
             if r["row_id"] in omit:
                 continue
             m = marks.get(r["path"], marks.get(r["row_id"], ""))
-            out.append([m, r["path"], "", "", "", "", r["row_id"], ""])
+            out.append([m, r["path"], "", "", "", "", "", r["row_id"]])
         return xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, out)
 
     def upload_bytes(self, data, filename="marked.xlsx"):
@@ -218,8 +218,8 @@ class TestMove(unittest.TestCase):
         headers = move_engine.EXPORT_HEADERS
         vals = [
             ["", "/src/имя, с запятой \"и\" кавычками\tтаб\nновая строка.txt",
-             "Файл", "1 — группа", "1,25 МБ", "", "e:r000001", "=формула не исполняется"],
-            ["1", "/src/\x01control", "Каталог", "2", "", "3", "e:r000002", ""],
+             "Файл", "1 — группа", "1,25 МБ", "", "=формула не исполняется", "e:r000001"],
+            ["1", "/src/\x01control", "Каталог", "2", "", "", "", "e:r000002"],
         ]
         data = xlsx_io.write_workbook(headers, vals)
         sheets = xlsx_io.read_sheets(data)
@@ -233,6 +233,35 @@ class TestMove(unittest.TestCase):
         self.assertIn("error", xlsx_io.extract_marks(b"not a zip"))
         # 1.0 как число Excel нормализуется в 1; строковые "да" остаются как есть
         # (проверка меток покрыта отдельным тестом)
+
+    def test_export_xlsx_layout_wrap_hidden_id_no_dropdown(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(44))
+        mk(b, big(44))
+        self.add_source()
+        self.scan()
+        raw, rows = self.export("file")
+        self.assertTrue(rows)
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            styles = zf.read("xl/styles.xml").decode("utf-8")
+        # шапка: высота в две строки и wrap text
+        self.assertIn('<row r="1" ht="30" customHeight="1">', sheet)
+        self.assertIn('wrapText="1"', styles)
+        self.assertIn('<alignment vertical="center" wrapText="1"/>', styles)
+        # заголовок «Удалить» разбит на две строки
+        sheets = xlsx_io.read_sheets(raw)
+        header_cells = sheets[0]["rows"][0]["cells"]
+        self.assertEqual(header_cells[1],
+                         "Удалить\n(1 — да; 0 или пусто — нет)")
+        self.assertEqual(header_cells[8], "ID строки")
+        # ID строки скрыт от пользователя, но присутствует в файле
+        self.assertIn('<col min="8" max="8" width="26" customWidth="1" hidden="1"/>',
+                      sheet)
+        self.assertTrue(rows[0]["row_id"])
+        # принудительного выпадающего списка 0/1 больше нет
+        self.assertNotIn("dataValidations", sheet)
 
     def test_upload_rejects_non_xlsx(self):
         code, body = self.upload_bytes(b"hello", "bad.txt")
@@ -613,12 +642,12 @@ class TestMove(unittest.TestCase):
         self.assertTrue(rep["blocking"])
         # неизвестный ID строки
         bad = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
-            ["1", a, "", "", "", "", "20260101-010101-abcdef:r999999", ""]])
+            ["1", a, "", "", "", "", "", "20260101-010101-abcdef:r999999"]])
         rep = self.check_xlsx(bad)
         self.assertTrue(rep["blocking"])
         # путь изменён в Excel
         bad = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
-            ["1", "/other/path", "", "", "", "", rows[0]["row_id"], ""]])
+            ["1", "/other/path", "", "", "", "", "", rows[0]["row_id"]]])
         rep = self.check_xlsx(bad)
         self.assertTrue(any(e["code"] == "path_changed" for e in rep["errors"]))
 
@@ -755,11 +784,11 @@ class TestMove(unittest.TestCase):
             "exported_at": "2026-01-01T01:01:01", "kind": "dir",
             "params": {}, "stale": False, "rows": rows})
         marked = xlsx_io.write_workbook(move_engine.EXPORT_HEADERS, [
-            ["1", g1, "", "", "", "", eid + ":r000001", ""],
-            ["1", g3, "", "", "", "", eid + ":r000005", ""],
-            ["0", os.path.join(g1, "Sub"), "", "", "", "", eid + ":r000003", ""],
-            ["0", os.path.join(self.src, "g2", "Album", "Sub"), "", "", "", "", eid + ":r000004", ""],
-            ["0", os.path.join(self.src, "g2", "Album"), "", "", "", "", eid + ":r000002", ""],
+            ["1", g1, "", "", "", "", "", eid + ":r000001"],
+            ["1", g3, "", "", "", "", "", eid + ":r000005"],
+            ["0", os.path.join(g1, "Sub"), "", "", "", "", "", eid + ":r000003"],
+            ["0", os.path.join(self.src, "g2", "Album", "Sub"), "", "", "", "", "", eid + ":r000004"],
+            ["0", os.path.join(self.src, "g2", "Album"), "", "", "", "", "", eid + ":r000002"],
         ])
         rep = self.check_xlsx(marked)
         self.assertTrue(rep["blocking"], rep)

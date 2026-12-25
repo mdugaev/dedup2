@@ -42,7 +42,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
@@ -3165,7 +3165,7 @@ class Handler(BaseHTTPRequestHandler):
                     glabel,
                     move_engine.human_size(size) if size is not None else "",
                     str(cnt) if cnt not in (None, "") else "",
-                    rid, stale_note,
+                    stale_note, rid,
                 ])
             for e in g.get("errors", []) or []:
                 row_idx += 1
@@ -3183,7 +3183,7 @@ class Handler(BaseHTTPRequestHandler):
                 snap_rows.append(srow)
                 rows.append([
                     "", path, "Файл" if kind == "file" else "Каталог",
-                    glabel, "", "", rid, note,
+                    glabel, "", "", note, rid,
                 ])
         snapshot = {
             "version": 1, "export_id": export_id, "created_at": time.time(),
@@ -3200,7 +3200,8 @@ class Handler(BaseHTTPRequestHandler):
             body = xlsx_io.write_workbook(
                 move_engine.EXPORT_HEADERS, rows,
                 sheet_name="Файлы" if kind == "file" else "Каталоги",
-                col_widths=[36, 52, 10, 30, 12, 9, 26, 44])
+                col_widths=[36, 52, 10, 30, 12, 9, 44, 26],
+                hidden_cols=[8])  # ID строки — служебная скрытая колонка
         except xlsx_io.XlsxError as e:
             return self._err(400, str(e))
         fname = "dedup-scan-%s-%s.xlsx" % (kind, ts)

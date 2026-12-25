@@ -64,15 +64,20 @@ def _col_letter(idx):
 
 
 def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
-                   mark_col=1):
+                   mark_col=1, hidden_cols=None):
     """Собрать XLSX. headers — список строк; rows — список списков значений.
     Пустые значения (None/"") пишутся как отсутствующая ячейка.
-    Все значения пишутся строками (inlineStr) — формулы не исполняются."""
+    Все значения пишутся строками (inlineStr) — формулы не исполняются.
+    hidden_cols — номера колонок (1-based), скрываемых от пользователя
+    (например, служебный ID строки); они остаются в файле для импорта.
+    Шапка оформлена с переносом текста и высотой в две строки, выпадающих
+    списков в колонке отметки нет."""
     if len(rows) + 1 > 1048576:
         raise XlsxError("слишком много строк для одного листа Excel (максимум 1 048 575 строк данных)")
     sheet_name = re.sub(r"[\\/*?:\[\]]", "_", str(sheet_name or "Лист"))[:31] or "Лист"
     ncols = len(headers)
     col_widths = col_widths or ([18] + [14] * (ncols - 1))
+    hidden = {int(x) for x in (hidden_cols or ())}
 
     def cell(ref, value, style=0):
         text = "" if value is None else str(value)
@@ -95,12 +100,14 @@ def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
     cols = []
     for i in range(ncols):
         w = col_widths[i] if i < len(col_widths) else 14
-        cols.append('<col min="%d" max="%d" width="%s" customWidth="1"/>' % (i + 1, i + 1, w))
+        hid = ' hidden="1"' if (i + 1) in hidden else ""
+        cols.append('<col min="%d" max="%d" width="%s" customWidth="1"%s/>'
+                    % (i + 1, i + 1, w, hid))
     out.append('<cols>%s</cols>' % "".join(cols))
     out.append('<sheetData>')
-    # шапка
-    cells = [cell("%s1" % _col_letter(i + 1), h, 1) for i, h in enumerate(headers)]
-    out.append('<row r="1">%s</row>' % "".join(cells))
+    # шапка: стиль 2 — жирный шрифт + перенос текста; высота две строки
+    cells = [cell("%s1" % _col_letter(i + 1), h, 2) for i, h in enumerate(headers)]
+    out.append('<row r="1" ht="30" customHeight="1">%s</row>' % "".join(cells))
     for ri, row in enumerate(rows, start=2):
         cells = []
         for ci in range(ncols):
@@ -116,11 +123,6 @@ def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
         out.append('<row r="%d">%s</row>' % (ri, "".join(cells)))
     out.append('</sheetData>')
     out.append('<autoFilter ref="A1:%s%d"/>' % (_col_letter(max(1, ncols)), max_r))
-    if len(rows) > 0:
-        sq = "A2:A%d" % max_r
-        out.append('<dataValidations count="1"><dataValidation type="list" '
-                   'allowBlank="1" showDropDown="0" sqref="%s">'
-                   '<formula1>"1,0"</formula1></dataValidation></dataValidations>' % sq)
     out.append('</worksheet>')
     sheet_xml = "".join(out).encode("utf-8")
 
@@ -135,9 +137,12 @@ def write_workbook(headers, rows, sheet_name="Лист", col_widths=None,
         '<fill><patternFill patternType="gray125"/></fill></fills>'
         '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
         '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-        '<cellXfs count="2">'
+        '<cellXfs count="3">'
         '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
         '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" '
+        'applyFont="1" applyAlignment="1">'
+        '<alignment vertical="center" wrapText="1"/></xf>'
         '</cellXfs>'
         '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
         '</styleSheet>'
