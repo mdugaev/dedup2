@@ -104,6 +104,15 @@ main { max-width: 1150px; margin: 18px auto 40px; padding: 0 16px; }
 .checkline input[type="number"]:disabled { background: #f2f4f7; color: #98a0b3; }
 
 .controls { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 10px; }
+.controls-split { justify-content: space-between; }
+.controls-main { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.controls-danger { display: flex; align-items: center; margin-left: auto; }
+.check-row { align-items: center; }
+.check-hash-hint { flex: 1 1 420px; line-height: 1.35; }
+.relev-head { font-weight: 600; margin-bottom: 6px; }
+.relev .summary { margin: 8px 0; }
+.relev details { margin-top: 8px; }
+.relev .reportlist li.hint { margin-left: 16px; }
 .controls label { font-size: 14px; color: #3c4560; display: flex; align-items: center; gap: 8px; }
 .controls input[type="number"] {
   width: 100px; padding: 7px 9px; border: 1px solid #cfd6e4; border-radius: 7px; font-size: 14px;

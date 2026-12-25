@@ -59,15 +59,22 @@
 
     <!-- Вкладка: файлы -->
     <section class="card tabpanel" id="tab-file">
-      <div class="controls">
-        <label>Мин. размер, МБ (строго больше)
-          <input type="number" id="file-min" value="1" min="0" step="0.1">
-        </label>
-        <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
-        <button class="btn" id="file-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
-        <button class="btn" id="file-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
-        <button class="btn" id="file-check" title="Точечная сверка найденных групп с диском">Проверить актуальность найденных</button>
-        <button class="btn danger" id="file-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
+      <div class="controls controls-split">
+        <div class="controls-main">
+          <label>Мин. размер, МБ (строго больше)
+            <input type="number" id="file-min" value="1" min="0" step="0.1">
+          </label>
+          <button class="btn primary" id="file-scan">Найти дубликаты файлов</button>
+          <button class="btn" id="file-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
+          <button class="btn" id="file-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
+        </div>
+        <div class="controls-danger">
+          <button class="btn danger" id="file-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
+        </div>
+      </div>
+      <div class="controls check-row">
+        <button class="btn" id="file-check" title="Точечная сверка найденных групп с диском и хэшем sample3-v1; обновляет список дубликатов">Проверить актуальность найденных</button>
+        <span class="hint check-hash-hint">Проверка использует выборочный хэш <b>sample3-v1</b> при <b>N = <span id="file-check-mb">1</span> МБ</b> (то же N, что в настройках выше; галочка «Рассчитывать контрольную сумму» на это не влияет). Проверяются только файлы из найденных групп; после проверки список дубликатов обновляется, и «Экспорт сканирования» выгружает уже его.</span>
       </div>
       <div class="hint" id="file-fresh" hidden></div>
       <div class="progress" id="file-progress" hidden>
@@ -80,15 +87,22 @@
 
     <!-- Вкладка: каталоги -->
     <section class="card tabpanel" id="tab-dir" hidden>
-      <div class="controls">
-        <label>Мин. размер, МБ (строго больше)
-          <input type="number" id="dir-min" value="1" min="0" step="0.1">
-        </label>
-        <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
-        <button class="btn" id="dir-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
-        <button class="btn" id="dir-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
-        <button class="btn" id="dir-check" title="Точечная сверка найденных групп с диском">Проверить актуальность найденных</button>
-        <button class="btn danger" id="dir-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
+      <div class="controls controls-split">
+        <div class="controls-main">
+          <label>Мин. размер, МБ (строго больше)
+            <input type="number" id="dir-min" value="1" min="0" step="0.1">
+          </label>
+          <button class="btn primary" id="dir-scan">Найти дубликаты каталогов</button>
+          <button class="btn" id="dir-export" title="Выгрузить результат этой вкладки в XLSX для разметки">Экспорт сканирования</button>
+          <button class="btn" id="dir-refresh" title="Метаданные-обход индекса; хэши не считаются">Обновить индекс</button>
+        </div>
+        <div class="controls-danger">
+          <button class="btn danger" id="dir-drop" title="Удалить индекс; файлы на диске не меняются">Удалить индекс</button>
+        </div>
+      </div>
+      <div class="controls check-row">
+        <button class="btn" id="dir-check" title="Точечная сверка найденных групп с диском и хэшем sample3-v1; обновляет список дубликатов">Проверить актуальность найденных</button>
+        <span class="hint check-hash-hint">Проверка использует выборочный хэш <b>sample3-v1</b> (для каталогов — рекурсивный по структуре) при <b>N = <span id="dir-check-mb">1</span> МБ</b> (то же N, что в настройках выше; галочка «Рассчитывать контрольную сумму» на это не влияет). Проверяются только каталоги из найденных групп; после проверки список дубликатов обновляется, и «Экспорт сканирования» выгружает уже его.</span>
       </div>
       <label class="checkline">
         <input type="checkbox" id="dir-ignore-names">

@@ -2521,14 +2521,83 @@ def _current_hash(p, tab, mb, st, cancel, excluded):
         return None
 
 
+def _scan_summary(res):
+    """Краткая сводка результата для отчёта об обновлении после сверки."""
+    if not isinstance(res, dict):
+        return None
+    return {
+        "group_count": res.get("group_count", 0),
+        "files_total": res.get("files_total"),
+        "dirs_total": res.get("dirs_total"),
+        "wasted_bytes": res.get("wasted_bytes"),
+        "freed_bytes": res.get("freed_bytes"),
+    }
+
+
+def build_verified_result(tab, rep, mb):
+    """Собрать новый канонический результат поиска по итогам сверки:
+    только подтверждённые хэшем бакеты >=2 (каждый бакет — отдельная
+    группа), без выбывших/ошибочных/одиночных путей. Формат совпадает
+    с результатом поиска, поэтому обновлённый список сразу используется
+    для отображения и экспорта."""
+    hashed = []
+    errors = {}
+    for g in rep.get("groups") or []:
+        for s in g.get("statuses") or []:
+            if s.get("error"):
+                errors[s.get("path")] = s.get("error")
+        for b in g.get("buckets") or []:
+            paths = b.get("paths") or []
+            if len(paths) < 2:
+                continue
+            bucket = []
+            for p in paths:
+                if tab == "file":
+                    row = STORE.get_file(p)
+                    if not row:
+                        continue
+                    bucket.append((p, row["size"], row["mtime"],
+                                   row.get("hash"), row.get("hash_mb"),
+                                   row.get("ino"), row.get("dev")))
+                else:
+                    row = STORE.get_dir(p)
+                    if not row:
+                        continue
+                    bucket.append((p, row["size"], row["count"], row["mtime"]))
+            if len(bucket) >= 2:
+                size = g.get("size")
+                if size is None:
+                    size = bucket[0][1]
+                if size is None:
+                    continue
+                gkey_use = (g.get("name"), int(size), g.get("date"))
+                hashed.append((gkey_use, b.get("hash"), bucket, []))
+    indexed = STORE.index_stats()
+    res = build_result(tab, [], hashed, mb, [], indexed, errors=errors)
+    res["index_generation"] = STORE.index_generation()
+    res["verified"] = True
+    res["verified_at"] = time.time()
+    res["verified_hash_mb"] = mb
+    res["verified_hash_scheme"] = HASH_SCHEME
+    res["incomplete_groups"] = []
+    return res
+
+
 def verify_index(tab, groups, mb, use_date=False):
-    """Сверка с диском + P1-03: изменения индекса увеличивают его версию."""
+    """Сверка с диском + P1-03: изменения индекса увеличивают его версию;
+    к отчёту добавляется updated_result — новый список только
+    подтверждённых хэшем дубликатов."""
+    gen0 = STORE.index_generation()
     seq0 = STORE.index_mutation_seq()
     try:
-        return _verify_index(tab, groups, mb, use_date=use_date)
+        rep = _verify_index(tab, groups, mb, use_date=use_date)
     finally:
         if STORE.index_mutation_seq() != seq0:
             STORE.bump_index_generation()
+    rep["index_changed"] = STORE.index_generation() != gen0
+    rep["index_generation"] = STORE.index_generation()
+    rep["updated_result"] = build_verified_result(tab, rep, mb)
+    return rep
 
 
 def _verify_index(tab, groups, mb, use_date=False):
@@ -2720,8 +2789,17 @@ def _verify_index(tab, groups, mb, use_date=False):
             left = list(paths)
         else:
             left = [p for p in paths if p not in confirm]
-        out.append({"name": g.get("name"), "statuses": statuses,
-                    "still_duplicate": still, "left": left})
+        # новые подтверждённые группы (бакеты >=2) и пути, выбывшие из
+        # списка дубликатов — для обновления результата и отчёта
+        confirmed_buckets = [
+            {"hash": h, "paths": list(ps)}
+            for h, ps in ordered if len(ps) >= 2]
+        kept_set = {p for b in confirmed_buckets for p in b["paths"]}
+        dropped = [p for p in paths if p not in kept_set]
+        out.append({"name": g.get("name"), "size": g.get("size"),
+                    "date": g.get("date"), "statuses": statuses,
+                    "still_duplicate": still, "left": left,
+                    "buckets": confirmed_buckets, "dropped": dropped})
     STORE.refresh_stats()  # удаления и локальные обходы меняли состав индекса
     return {"tab": tab, "groups": out, "checked_at": now,
             "hash_mb": mb, "use_date": bool(use_date)}
@@ -3708,8 +3786,27 @@ class Handler(BaseHTTPRequestHandler):
         # C2: use_date от клиента — переоценка членства учитывает дату группы
         use_date = bool(body.get("use_date"))
         rep = verify_index(tab, groups, mb, use_date=use_date)
+        new_scan = rep.get("updated_result")
         with _LAST_LOCK:
-            LAST_RESULTS[tab]["verify"] = rep  # для экспорта (M7)
+            old = LAST_RESULTS.get(tab) or {}
+            old_scan = old.get("scan")
+            rep["summary_before"] = _scan_summary(old_scan)
+            if new_scan is not None and old_scan is not None:
+                # после сверки результат вкладки становится обновлённым
+                # списком подтверждённых дубликатов — его же использует экспорт
+                params = dict(old.get("params") or {})
+                params["use_hash"] = True
+                params["hash_mb"] = mb
+                rep["summary_after"] = _scan_summary(new_scan)
+                LAST_RESULTS[tab] = {
+                    "scan": new_scan, "verify": rep, "params": params,
+                    "stale": False,
+                    "generation": STORE.index_generation(),
+                }
+            else:
+                old["verify"] = rep  # для экспорта (M7)
+                if isinstance(old, dict):
+                    LAST_RESULTS[tab] = old
         return self._json(200, rep)
 
     def _browse(self, raw):

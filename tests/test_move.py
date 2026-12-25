@@ -979,6 +979,121 @@ class TestMove(unittest.TestCase):
         self.assertFalse(any(x["code"] == "hash_mb_reduced"
                              for x in rep3["warnings"]), rep3["warnings"])
 
+    def test_verify_rebuilds_corrected_result_and_export(self):
+        # «Проверить актуальность найденных» после быстрого поиска:
+        # ложные пары исчезают, быстрая группа распадается на валидные
+        # хэш-подгруппы, результат и экспорт используют обновлённый список
+        base = os.path.join(self.src, "mix")
+        x = big(70)
+        y = big(71)
+        z = big(72)
+        paths = {
+            "x1": os.path.join(base, "x1", "mix.bin"),
+            "x2": os.path.join(base, "x2", "mix.bin"),
+            "y1": os.path.join(base, "y1", "mix.bin"),
+            "y2": os.path.join(base, "y2", "mix.bin"),
+            "z1": os.path.join(base, "z1", "mix.bin"),
+        }
+        for key, data in (("x1", x), ("x2", x), ("y1", y),
+                          ("y2", y), ("z1", z)):
+            mk(paths[key], data)
+        c1 = os.path.join(self.src, "clip", "c1", "clip.bin")
+        c2 = os.path.join(self.src, "clip", "c2", "clip.bin")
+        mk(c1, big(73))
+        mk(c2, big(74))
+        self.add_source()
+        res = self.scan("file", use_hash=False, hash_mb=2)
+        self.assertEqual(res["group_count"], 2)
+        self.assertEqual(res["files_total"], 7)
+        _raw, rows_before = self.export("file")
+        self.assertEqual(len(rows_before), 7)
+        groups = []
+        for g in res["groups"]:
+            groups.append({
+                "name": g["name"], "size": g["size"],
+                "date": g.get("date"), "hash": g.get("hash"),
+                "paths": [f["path"] for f in (g.get("all_files") or g["files"])],
+            })
+        code, rep = self.req("POST", "/api/index/verify",
+                             {"tab": "file", "groups": groups,
+                              "hash_mb": 2, "use_date": False})
+        self.assertEqual(code, 200, rep)
+        upd = rep["updated_result"]
+        self.assertEqual(upd["group_count"], 2)
+        self.assertEqual(upd["files_total"], 4)
+        self.assertTrue(upd["hash_mode"])
+        self.assertTrue(upd["verified"])
+        self.assertEqual(upd["verified_hash_mb"], 2)
+        self.assertEqual(upd["prefix_mb"], 2)
+        self.assertEqual(upd["wasted_bytes"], 2 * len(x))
+        got = sorted(sorted(f["path"] for f in g["all_files"])
+                     for g in upd["groups"])
+        self.assertEqual(got, sorted([sorted([paths["x1"], paths["x2"]]),
+                                      sorted([paths["y1"], paths["y2"]])]))
+        # отчёт: было/стало, бакеты и выбывшие пути
+        self.assertEqual(rep["summary_before"]["group_count"], 2)
+        self.assertEqual(rep["summary_before"]["files_total"], 7)
+        self.assertEqual(rep["summary_after"]["group_count"], 2)
+        self.assertEqual(rep["summary_after"]["files_total"], 4)
+        mix_g = [g for g in rep["groups"] if g["name"] == "mix.bin"][0]
+        clip_g = [g for g in rep["groups"] if g["name"] == "clip.bin"][0]
+        self.assertEqual(len(mix_g["buckets"]), 2)
+        self.assertEqual(sorted(mix_g["dropped"]), [paths["z1"]])
+        self.assertEqual(clip_g["buckets"], [])
+        self.assertEqual(sorted(clip_g["dropped"]), sorted([c1, c2]))
+        # сервер заменил результат вкладки — экспорт теперь обновлённый
+        with server._LAST_LOCK:
+            slot = server.LAST_RESULTS["file"]
+            self.assertEqual(slot["scan"]["files_total"], 4)
+            self.assertTrue(slot["params"]["use_hash"])
+            self.assertEqual(slot["params"]["hash_mb"], 2)
+            self.assertFalse(slot["stale"])
+        _raw2, rows_after = self.export("file")
+        self.assertEqual(len(rows_after), 4)
+        paths_after = sorted(r["path"] for r in rows_after)
+        self.assertEqual(paths_after,
+                         sorted([paths["x1"], paths["x2"],
+                                 paths["y1"], paths["y2"]]))
+        self.assertNotIn(paths["z1"], paths_after)
+        self.assertNotIn(c1, paths_after)
+        eid = rows_after[0]["row_id"].split(":")[0]
+        snap = move_engine.load_snapshot(server.STORE, eid)
+        self.assertEqual(len(snap["rows"]), 4)
+        self.assertTrue(snap["params"]["use_hash"])
+        self.assertEqual(snap["params"]["hash_mb"], 2)
+        self.assertFalse(snap["stale"])
+
+    def test_verify_rebuilds_corrected_dir_result_and_export(self):
+        a = os.path.join(self.src, "a", "data")
+        b = os.path.join(self.src, "b", "data")
+        c = os.path.join(self.src, "c", "data")
+        mk(os.path.join(a, "inner.bin"), big(80))
+        mk(os.path.join(b, "inner.bin"), big(80))
+        mk(os.path.join(c, "inner.bin"), big(81))
+        self.add_source()
+        res = self.scan("dir", min_size_mb=0, use_hash=False, hash_mb=2)
+        self.assertEqual(res["group_count"], 1, res)
+        self.assertEqual(res["dirs_total"], 3)
+        groups = [{
+            "name": g["name"], "size": g["size"], "date": g.get("date"),
+            "hash": g.get("hash"),
+            "paths": [m["path"] for m in g["members"]],
+        } for g in res["groups"]]
+        code, rep = self.req("POST", "/api/index/verify",
+                             {"tab": "dir", "groups": groups,
+                              "hash_mb": 2, "use_date": False})
+        self.assertEqual(code, 200, rep)
+        upd = rep["updated_result"]
+        self.assertEqual(upd["group_count"], 1, upd)
+        self.assertEqual(upd["dirs_total"], 2, upd)
+        members = sorted(m["path"] for m in upd["groups"][0]["members"])
+        self.assertEqual(members, sorted([a, b]))
+        self.assertEqual(rep["summary_before"]["dirs_total"], 3)
+        self.assertEqual(rep["summary_after"]["dirs_total"], 2)
+        self.assertEqual(rep["groups"][0]["dropped"], [c])
+        _raw, rows = self.export("dir")
+        self.assertEqual(sorted(r["path"] for r in rows), sorted([a, b]))
+
     def test_fast_mode_full_hash_mismatch_is_blocking(self):
         # одинаковые первые N МБ, разные хвосты: префиксный хэш совпал,
         # но полный SHA-256 различает файлы — блокирующая ошибка

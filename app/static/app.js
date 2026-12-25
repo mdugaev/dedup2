@@ -127,6 +127,23 @@ function hashField() {
   return mb;
 }
 
+function effectiveCheckHashMb() {
+  // «Проверить актуальность найденных» использует N из поля настроек
+  // независимо от галочки хэша; при пустом/некорректном поле — 1 МБ
+  const mb = parseInt($("hash-mb").value, 10);
+  const valid = Number.isFinite(mb) && mb >= 1;
+  return { mb: valid ? mb : 1, valid: valid };
+}
+
+function updateCheckHashHint() {
+  const eff = effectiveCheckHashMb();
+  const text = eff.valid ? String(eff.mb) : eff.mb + " (по умолчанию)";
+  for (const kind of ["file", "dir"]) {
+    const el = $(kind + "-check-mb");
+    if (el) el.textContent = text;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Состояние сервера: источники, настройки, черновики, индекс
 // ---------------------------------------------------------------------------
@@ -209,6 +226,7 @@ function applySettings(settings) {
   $("use-date").checked = !!shared.use_date;
   $("use-hash").checked = !!shared.use_hash;
   if (shared.hash_mb !== undefined) $("hash-mb").value = shared.hash_mb;
+  updateCheckHashHint();
   // «Игнорировать имена папок» — настройка только вкладки каталогов
   $("dir-ignore-names").checked = !!(settings.dir || {}).ignore_names;
 }
@@ -731,7 +749,20 @@ async function checkRelevance(kind) {
     const rep = await api("/api/index/verify", "POST",
                           { tab: kind, groups: groups, hash_mb: mb,
                             use_date: $("use-date").checked });
+    if (rep.updated_result) {
+      // проверка формирует новый канонический список подтверждённых
+      // дубликатов; сервер уже заменил им результат вкладки для экспорта
+      job.scanResult = rep.updated_result;
+      job.stale = false;
+      renderResults(kind);
+    }
     renderRelevance(kind, rep);
+    try {
+      const st = await api("/api/state");
+      state.index = st.index || state.index;
+      renderFresh();
+      syncStaleFromIndex();
+    } catch (e) { /* отчёт уже показан; обновимся позже */ }
   } catch (e) { alert("Не удалось проверить: " + e.message); }
 }
 
@@ -743,36 +774,99 @@ function renderRelevance(kind, rep) {
   div.className = "warnbox relev";
   const counts = { ok: 0, changed: 0, deleted: 0, new: 0 };
   let n_err = 0;  // L2: ошибки приходят полем error, а не статусом
-  const lines = [];
-  for (const g of rep.groups) {
-    for (const s of g.statuses) {
+  const non_ok = [];
+  for (const g of rep.groups || []) {
+    for (const s of g.statuses || []) {
       counts[s.status] = (counts[s.status] || 0) + 1;
       if (s.error) n_err++;
-      if (s.status !== "ok") {
-        lines.push(`${s.path}: ${s.status}${s.rehashed ? " (хэш пересчитан)" : ""}` +
-                   (s.error ? " — " + s.error : ""));
-      }
+      if (s.status !== "ok") non_ok.push(s);
     }
-    // C2: вердикт по группе — переоценка членства после сверки
-    lines.push(`«${g.name}»: ${g.still_duplicate === true ? "всё ещё дубликаты" :
-                               g.still_duplicate === false ? "больше не дубликаты" :
-                               "неизвестно (менее двух подтверждённых)"}`);
   }
+  const total_checked = Object.values(counts).reduce((a, b) => a + b, 0);
   const head = document.createElement("div");
-  head.textContent = `Сверка с диском: совпадает ${counts.ok}, изменилось ${counts.changed}, ` +
-    `удалено ${counts.deleted}, новых ${counts.new}, ` +
-    `нет доступа ${counts.inaccessible || 0}, тип изменён ${counts.changed_type || 0}, ` +
-    `ошибок ${n_err}. Индекс обновлён по изменившимся записям.`;
+  head.className = "relev-head";
+  head.textContent = "Сверка с диском и хэшем завершена";
   div.appendChild(head);
-  if (lines.length) {
-    const ul = document.createElement("ul");
-    for (const l of lines.slice(0, 200)) {
-      const li = document.createElement("li");
-      li.textContent = l;
-      ul.appendChild(li);
+
+  const what = document.createElement("div");
+  what.className = "hint";
+  what.textContent = `Использован выборочный хэш sample3-v1, N = ${rep.hash_mb} МБ. ` +
+    `Проверено записей: ${total_checked}; состояние на диске совпадает с индексом (ok): ${counts.ok}; ` +
+    `изменилось: ${counts.changed || 0}; удалено: ${counts.deleted || 0}; новых: ${counts.new || 0}; ` +
+    `нет доступа: ${counts.inaccessible || 0}; тип изменён: ${counts.changed_type || 0}; ` +
+    `ошибок: ${n_err}.`;
+  div.appendChild(what);
+
+  const record_changes = (counts.changed || 0) + (counts.deleted || 0) +
+    (counts.new || 0) + (counts.changed_type || 0);
+  const idxLine = document.createElement("div");
+  idxLine.className = "hint";
+  idxLine.textContent = rep.index_changed
+    ? `Индекс обновлён: записей изменено/удалено/добавлено: ${record_changes}; хэши актуализированы.`
+    : "Изменений записей индекса нет; хэши проверены (использован кэш или пересчёт без изменения состава).";
+  div.appendChild(idxLine);
+
+  const after = rep.updated_result;
+  if (after) {
+    const before = rep.summary_before;
+    const upd = document.createElement("div");
+    upd.className = "summary";
+    let beforeText = "—";
+    if (before) {
+      const n = kind === "file"
+        ? `${before.group_count} групп / ${before.files_total != null ? before.files_total : "—"} файлов` +
+          (before.wasted_bytes != null ? ` / ${fmtSize(before.wasted_bytes)}` : "")
+        : `${before.group_count} групп / ${before.dirs_total != null ? before.dirs_total : "—"} каталогов`;
+      beforeText = n;
     }
-    div.appendChild(ul);
+    const afterText = kind === "file"
+      ? `${after.group_count} групп / ${after.files_total != null ? after.files_total : 0} файлов / ${fmtSize(after.wasted_bytes || 0)}`
+      : `${after.group_count} групп / ${after.dirs_total != null ? after.dirs_total : 0} каталогов`;
+    upd.textContent = `Список дубликатов обновлён: было ${beforeText} → стало ${afterText}. ` +
+      "Экспорт сканирования теперь выгружает именно этот обновлённый список.";
+    div.appendChild(upd);
   }
+
+  const details = document.createElement("details");
+  details.open = true;
+  const sm = document.createElement("summary");
+  sm.textContent = "Подробности по группам и исключённые пути";
+  details.appendChild(sm);
+  const ul = document.createElement("ul");
+  ul.className = "reportlist";
+  for (const g of rep.groups || []) {
+    const oldCount = (g.statuses || []).length;
+    const buckets = g.buckets || [];
+    const confirmed = buckets.reduce((a, b) => a + ((b.paths || []).length), 0);
+    const dropped = g.dropped || [];
+    const li = document.createElement("li");
+    li.textContent = `«${g.name}»: было ${oldCount} → подтверждено ${confirmed}` +
+      (buckets.length ? ` в ${buckets.length} групп(ах)` : " (подтверждённых дубликатов нет)") +
+      (dropped.length ? `; исключено ${dropped.length}` : "");
+    ul.appendChild(li);
+    if (dropped.length) {
+      const li2 = document.createElement("li");
+      li2.className = "hint";
+      li2.textContent = "  исключены: " + dropped.slice(0, 50).join(", ") +
+        (dropped.length > 50 ? ` … ещё ${dropped.length - 50}` : "");
+      ul.appendChild(li2);
+    }
+  }
+  for (const s of non_ok) {
+    const li = document.createElement("li");
+    li.textContent = `${s.path}: ${s.status}` +
+      (s.rehashed ? " (хэш пересчитан)" : "") +
+      (s.error ? " — " + s.error : "");
+    ul.appendChild(li);
+  }
+  details.appendChild(ul);
+  div.appendChild(details);
+
+  const note = document.createElement("div");
+  note.className = "hint";
+  note.textContent = "Файлы и каталоги на диске не удалялись и не перемещались — " +
+    "они только исключены или переразбиты в обновлённом списке дубликатов по результатам проверки.";
+  div.appendChild(note);
   box.prepend(div);
 }
 
@@ -963,10 +1057,12 @@ function renderResults(kind) {
                     // M3: hardlink-имена одного inode место не занимают —
                     // физически освободится может меньше logical объёма
                     ` · освободится (оценка): <b>${fmtSize(res.freed_bytes || 0)}</b>` +
-                    (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : "");
+                    (res.verified ? ` · проверено sample3-v1, N = ${res.verified_hash_mb || res.prefix_mb} МБ`
+                                  : (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : ""));
   } else {
     sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · каталогов: <b>${res.dirs_total}</b>` +
-                    (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : "");
+                    (res.verified ? ` · проверено sample3-v1, N = ${res.verified_hash_mb || res.prefix_mb} МБ`
+                                  : (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : ""));
   }
   box.appendChild(sum);
 
@@ -1949,7 +2045,11 @@ function init() {
     renderHistory();
   };
   $("btn-testdata").onclick = () => openPicker("testdata");
+  $("hash-mb").addEventListener("input", updateCheckHashHint);
+  $("use-hash").addEventListener("change", updateCheckHashHint);
+  updateCheckHashHint();
   $("hash-mb").addEventListener("change", () => {
+    updateCheckHashHint();
     if (state.move.checkResult) {
       state.move.checkResult = null;
       renderErrorTo("move-report", "Настройка N МБ изменилась — выполните проверку файла заново.");
