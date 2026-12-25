@@ -3289,6 +3289,47 @@ class TestDedup(unittest.TestCase):
 
     # ---- v2: обновление кода из UI ----
 
+    def test_update_restart_does_not_block_on_store_close(self):
+        # регрессия: checkpoint/close БД после большого обхода может
+        # зависнуть; execv нового кода не должен его ждать
+        real_execv = server.os.execv
+        real_delay = server.RESTART_DELAY
+        real_close = server.STORE.close
+        gate = threading.Event()
+        calls = []
+        server.RESTART_DELAY = 0.05
+        server.os.execv = lambda exe, args: calls.append(args)
+        server.STORE.close = lambda: gate.wait(30)
+
+        try:
+            server.restart_into("/tmp/new-server.py")
+            end = time.time() + 2
+            while time.time() < end and not calls:
+                time.sleep(0.02)
+            self.assertEqual(len(calls), 1,
+                             "execv не вызван, пока STORE.close заблокирован")
+            self.assertEqual(calls[0], [sys.executable, "/tmp/new-server.py"])
+        finally:
+            gate.set()
+            server.os.execv = real_execv
+            server.RESTART_DELAY = real_delay
+            server.STORE.close = real_close
+
+    def test_close_store_best_effort_timeout(self):
+        real_close = server.STORE.close
+        gate = threading.Event()
+        server.STORE.close = lambda: gate.wait(30)
+        try:
+            started = time.time()
+            ok = server._close_store_best_effort(0.15)
+            elapsed = time.time() - started
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 2.0,
+                            "best-effort close должен вернуться по таймауту")
+        finally:
+            gate.set()
+            server.STORE.close = real_close
+
     def test_update_refused_while_task_running(self):
         # своп кода под пишущим обходом недопустим — 409
         server.TASKS["fake-running"] = {

@@ -24,12 +24,22 @@ function fmtDate(ts) {
   return new Date(ts * 1000).toLocaleString("ru-RU");
 }
 
-async function api(path, method, body) {
+async function api(path, method, body, timeoutMs) {
   const opts = { method: method || "GET", headers: { "Content-Type": "application/json" } };
   if (body !== undefined) opts.body = JSON.stringify(body);
   let r;
   try {
-    r = await fetch(path, opts);
+    if (timeoutMs) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        r = await fetch(path, Object.assign({}, opts, { signal: ctrl.signal }));
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      r = await fetch(path, opts);
+    }
   } catch (e) {
     const err = new Error("нет связи с сервером (" + (e.message || "сеть") + ")");
     err.network = true;
@@ -1212,8 +1222,9 @@ function initSettings() {
         window.location.reload();
         return;
       }
-      box.textContent = "приложение не перезапустилось — перезапустите " +
-        "контейнер в DSM; прежний код в /config/app/prev";
+      box.textContent = "перезапуск не подтверждён — новый код уже в " +
+        "/config/app/current; перезапустите контейнер в DSM " +
+        "(прежний код в /config/app/prev)";
     } catch (e) {
       box.textContent = "ошибка: " + e.message;
     } finally {
@@ -1226,18 +1237,20 @@ function initSettings() {
 
 // Ждём подтверждения, что отвечает уже НОВЫЙ процесс (boot_id сменился),
 // а не старый процесс, у которого на диске уже подменён server.py.
-// Во время перезапуска /api/state недоступен — это норма.
+// Используем /api/health: он не обращается к БД и отвечает даже если
+// старый процесс завис в закрытии SQLite; таймаут запроса не даёт UI
+// навсегда остаться в «перезапускаюсь…».
 async function waitNewCode(oldBootId, oldMtime) {
   for (let i = 0; i < 40; i++) {
     try {
-      const st = await api("/api/state");
       if (oldBootId) {
-        if (st.boot_id && st.boot_id !== oldBootId) return true;
-      } else if (st.code_mtime !== oldMtime) {
-        // совместимость со старым сервером без boot_id
-        return true;
+        const h = await api("/api/health", "GET", undefined, 1500);
+        if (h && h.boot_id && h.boot_id !== oldBootId) return true;
+      } else {
+        const st = await api("/api/state", "GET", undefined, 1500);
+        if (st.code_mtime !== oldMtime) return true;
       }
-    } catch (e) { /* процесс перезапускается */ }
+    } catch (e) { /* процесс перезапускается / старый ещё не отвечает */ }
     await new Promise((r) => setTimeout(r, 700));
   }
   return false;

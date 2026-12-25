@@ -140,6 +140,7 @@ HB_INTERVAL = 60        # хартбит журнала: строка не ре�
 WALK_FILE_BATCH = 1000  # пакетная запись файлов обхода в индекс
 WALK_CHECK_EVERY = 256  # как часто внутри каталога обновлять прогресс/отмену
 RESTART_DELAY = 1.0     # пауза перед execv — дать ответу дойти до клиента
+SHUTDOWN_CLOSE_TIMEOUT = 3.0  # максимум ждём закрытия БД при остановке
 UPDATE_CHECK_TIMEOUT = 120  # секунд на проверку нового кода (compile+import)
 _UPDATE_LOCK = threading.Lock()  # одно обновление одновременно
 
@@ -255,16 +256,16 @@ def _release_update_lock():
 
 
 def restart_into(path, on_fail=None):
-    """Перезапуск на месте: checkpoint WAL и execv нового server.py.
-    Для контейнера процесс не умирал — DSM-кнопка Restart не нужна.
-    Если execv не удался (или вернулся в тестовом окружении), блокировка
-    обновления снимается, чтобы кнопку можно было нажать снова."""
+    """Перезапуск на месте: execv нового server.py.
+    Закрытие SQLite намеренно НЕ выполняется синхронно: checkpoint WAL
+    после огромного обхода способен блокироваться на минуты (и держать
+    замок БД, из-за чего старый процесс перестаёт отвечать на /api/state).
+    WAL crash-safe: дескрипторы закроются при execv, новый процесс
+    восстановит журнал при открытии базы. Если execv не удался (или
+    вернулся в тестовом окружении), блокировка обновления снимается,
+    чтобы кнопку можно было нажать снова."""
     def _go():
         try:
-            try:
-                STORE.close()
-            except Exception:
-                pass
             log("update: execv %s" % path)
             os.execv(sys.executable, [sys.executable, path])
         except BaseException as e:
@@ -278,6 +279,28 @@ def restart_into(path, on_fail=None):
         if on_fail:
             on_fail()
         raise
+
+
+def _close_store_best_effort(timeout=None):
+    """Попытаться закрыть БД не дольше timeout секунд. Возвращает True,
+    если закрытие успело завершиться; при зависании (большой WAL на
+    медленном диске/занятый замок) не блокируем остановку процесса — WAL
+    восстановится при следующем старте."""
+    if timeout is None:
+        timeout = SHUTDOWN_CLOSE_TIMEOUT
+    th = threading.Thread(target=STORE.close, daemon=True, name="store-close")
+    try:
+        th.start()
+        th.join(timeout)
+    except Exception as e:
+        log("ВНИМАНИЕ: не удалось запустить закрытие БД: %s" % e)
+        return False
+    if th.is_alive():
+        log("ВНИМАНИЕ: закрытие БД не завершилось за %.1f с — "
+            "останавливаюсь без checkpoint (WAL восстановится при старте)"
+            % timeout)
+        return False
+    return True
 
 
 class Cancelled(Exception):
@@ -4489,12 +4512,14 @@ def main():
            os.getuid(), os.getgid()))
 
     def _shutdown(signum, frame):
-        # аккуратное завершение: checkpoint + удаление WAL, иначе каждый
-        # docker stop оставлял бы ненулевой -wal и проверка целостности
-        # срабатывала бы на каждом рестарте; os._exit — поток с обходом
-        # может держать лок, а нам нужно завершиться до SIGKILL от docker
+        # аккуратное завершение с ограничением по времени: checkpoint WAL
+        # может зависнуть на большом индексе; тогда выходим без него —
+        # SQLite восстановит WAL при следующем старте (проверка целостности
+        # запустится сама). os._exit — поток с обходом может держать лок,
+        # а нам нужно завершиться до SIGKILL от docker.
+        log("остановка: закрываю БД…")
         try:
-            STORE.close()
+            _close_store_best_effort(SHUTDOWN_CLOSE_TIMEOUT)
         except Exception:
             pass
         os._exit(0)
