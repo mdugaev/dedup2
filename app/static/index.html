@@ -173,6 +173,18 @@
         <a class="btn" id="testdata-checklist" href="/api/testdata/checklist" target="_blank" rel="noopener">Чек-лист приёмки</a>
       </div>
       <div class="hint" id="testdata-status"></div>
+
+      <h2 style="margin-top:22px">Диагностика скорости SHA-256</h2>
+      <div class="hint">Выберите файл на Synology: приложение полностью прочитает его, посчитает полный SHA-256 и покажет размер, время и скорость чтения. Файл не изменяется; чтение идёт блоками по 4 МБ, как при полной проверке перед перемещением.</div>
+      <div class="controls">
+        <button class="btn" id="btn-bench">Выбрать файл и измерить</button>
+      </div>
+      <div class="progress" id="bench-progress" hidden>
+        <div class="bar"><div class="bar-fill" id="bench-bar"></div></div>
+        <div class="ptext"><span id="bench-ptext"></span>
+          <button class="btn small" id="bench-slot">Остановить</button></div>
+      </div>
+      <div class="hint" id="bench-result"></div>
     </section>
   </div>
 
@@ -201,6 +213,26 @@
       <span class="spacer"></span>
       <button class="btn" id="picker-cancel">Отмена</button>
       <button class="btn primary" id="picker-select">Выбрать эту папку</button>
+    </div>
+  </div>
+</div>
+
+<!-- Пикер файла для диагностики SHA-256 -->
+<div class="modal" id="bench-picker" hidden>
+  <div class="modal-box">
+    <h3>Диагностика SHA-256: выберите файл</h3>
+    <div class="picker-path">
+      <input type="text" id="bench-picker-input" placeholder="/volume1/... или путь в контейнере">
+      <button class="btn small" id="bench-picker-open">Открыть</button>
+    </div>
+    <div class="hint">Нажмите на файл, чтобы запустить замер. Можно ввести полный путь к файлу в поле выше и нажать «Открыть».</div>
+    <ul class="pathlist picker-dirs" id="bench-picker-list"></ul>
+    <div class="hint" id="bench-picker-trunc" hidden></div>
+    <div class="error" id="bench-picker-error" hidden></div>
+    <div class="modal-actions">
+      <button class="btn" id="bench-picker-up">↑ Вверх</button>
+      <span class="spacer"></span>
+      <button class="btn" id="bench-picker-close">Отмена</button>
     </div>
   </div>
 </div>

@@ -227,6 +227,15 @@ main { max-width: 1150px; margin: 18px auto 40px; padding: 0 16px; }
 .htable th, .htable td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e9edf4; vertical-align: top; }
 .htable th { background: #f8fafc; white-space: nowrap; }
 .htable td { word-break: break-word; }
+.benchfile {
+  display: flex; align-items: center; gap: 10px;
+  padding: 5px 8px; border-radius: 6px; background: #f6f8fb;
+  margin-bottom: 4px; cursor: pointer;
+}
+.benchfile:hover { background: #eaf0fb; }
+.benchfile .bname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.benchfile .bsize { color: #68718a; font-size: 12px; white-space: nowrap; }
+.bench-hash { font-family: ui-monospace, Menlo, monospace; font-size: 12px; word-break: break-all; }
 .hstatus-moved { color: #1a7f37; font-weight: 600; }
 .hstatus-error, .hstatus-batch_error { color: #b02a2a; font-weight: 600; }
 a.btn { text-decoration: none; display: inline-block; }

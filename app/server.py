@@ -42,9 +42,10 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.8"
+VERSION = "2.1.9"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
+BENCH_CHUNK = 4 * ONE_MB    # блок чтения диагностики полного SHA-256
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
 TASKS_LIMIT = 50            # сколько задач храним в памяти
@@ -2546,6 +2547,67 @@ def _move_exec_task(t):
     return result
 
 
+def _bench_hash_task(t):
+    """Диагностика скорости полного SHA-256: читает выбранный файл
+    последовательно блоками BENCH_CHUNK, ничего не изменяя на диске."""
+    path = t["path"]
+    try:
+        st0 = os.lstat(path)
+    except OSError as e:
+        raise RuntimeError("нет доступа к файлу: %s" % e)
+    if not stat.S_ISREG(st0.st_mode):
+        raise RuntimeError("выбранный путь не является обычным файлом")
+    total = st0.st_size
+    t["size_bytes"] = total
+    t["total_bytes"] = total
+    t["done_bytes"] = 0
+    t["elapsed_sec"] = 0.0
+    t["speed_mbps"] = 0.0
+    t["phase"] = "bench"
+    t["message"] = os.path.basename(path)
+    started = time.monotonic()
+    h = hashlib.sha256()
+    read = 0
+    try:
+        with open(path, "rb") as f:
+            while True:
+                if t["cancel"].is_set():
+                    raise Cancelled()
+                chunk = f.read(BENCH_CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+                read += len(chunk)
+                elapsed = max(time.monotonic() - started, 1e-6)
+                t["done_bytes"] = read
+                t["elapsed_sec"] = elapsed
+                t["speed_mbps"] = read / elapsed / ONE_MB
+    except Cancelled:
+        raise
+    except OSError as e:
+        raise RuntimeError("ошибка чтения файла: %s" % e)
+    elapsed = max(time.monotonic() - started, 1e-9)
+    changed = False
+    try:
+        st1 = os.lstat(path)
+        changed = (st1.st_size != st0.st_size or
+                   st1.st_mtime_ns != st0.st_mtime_ns or
+                   st1.st_ino != st0.st_ino)
+    except OSError:
+        changed = True
+    speed = read / elapsed / ONE_MB if elapsed > 0 else 0.0
+    result = {
+        "path": path, "file_size": total, "size_bytes": read,
+        "elapsed_sec": elapsed, "speed_mbps": speed,
+        "sha256": h.hexdigest(), "changed": changed,
+        "chunk_bytes": BENCH_CHUNK,
+    }
+    log("диагностика SHA-256: %s, %d байт, %.3f с, %.2f МиБ/с%s"
+        % (path, read, elapsed, speed,
+           " (файл изменился во время чтения)" if changed else ""))
+    return result
+
+
 def _draft_scope_ok(payload):
     """H6: область черновика (источники+исключения на момент паузы)
     совпадает с текущей? Нет — продолжение возможно только с обходом."""
@@ -2856,6 +2918,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/browse":
             return self._browse(qs.get("path", [None])[0])
+
+        if p == "/api/bench/browse":
+            if method != "GET":
+                return self._err(405, "метод не поддерживается")
+            return self._bench_browse(qs.get("path", [None])[0])
+
+        if p == "/api/bench/hash":
+            if method != "POST":
+                return self._err(405, "метод не поддерживается")
+            return self._bench_hash_start()
 
         if p == "/api/export":
             if method == "GET":
@@ -3268,6 +3340,88 @@ class Handler(BaseHTTPRequestHandler):
         full = [os.path.join(p, n) for n in dirs]
         parent = None if p == "/" else (os.path.dirname(p.rstrip("/")) or "/")
         return self._json(200, {"path": p, "parent": parent, "dirs": full, "truncated": truncated})
+
+    def _bench_browse(self, raw):
+        """Пикер файла для диагностики SHA-256: каталоги и обычные файлы
+        (симлинки не показываются/не выбираются)."""
+        try:
+            p = normalize_path(raw or "/")
+        except ValueError as e:
+            return self._err(400, str(e))
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return self._err(404, "путь не существует: %s" % p)
+        parent = None if p == "/" else (os.path.dirname(p.rstrip("/")) or "/")
+        if stat.S_ISLNK(st.st_mode):
+            return self._err(400, "симлинк нельзя выбрать для замера")
+        if stat.S_ISREG(st.st_mode):
+            return self._json(200, {
+                "path": p, "parent": parent, "is_file": True,
+                "file": {"path": p, "name": os.path.basename(p),
+                         "size": st.st_size}})
+        if not stat.S_ISDIR(st.st_mode):
+            return self._err(400, "это не обычный файл и не каталог")
+        dirs = []
+        files = []
+        try:
+            with os.scandir(p) as it:
+                for ent in it:
+                    try:
+                        if ent.is_symlink():
+                            continue
+                        if ent.is_dir(follow_symlinks=False):
+                            dirs.append(ent.name)
+                        elif ent.is_file(follow_symlinks=False):
+                            fst = ent.stat(follow_symlinks=False)
+                            files.append({"name": ent.name,
+                                          "size": fst.st_size,
+                                          "path": os.path.join(p, ent.name)})
+                    except OSError:
+                        continue
+        except OSError as e:
+            return self._err(403, "нет доступа: %s" % e)
+        dirs.sort(key=str.lower)
+        files.sort(key=lambda x: x["name"].lower())
+        truncated = (len(dirs) + len(files)) > BROWSE_LIMIT
+        dir_paths = [os.path.join(p, n) for n in dirs[:BROWSE_LIMIT]]
+        remain = max(0, BROWSE_LIMIT - len(dir_paths))
+        return self._json(200, {
+            "path": p, "parent": parent, "is_file": False,
+            "dirs": dir_paths, "files": files[:remain],
+            "truncated": truncated})
+
+    def _bench_hash_start(self):
+        if _UPDATE_LOCK.locked():
+            return self._err(409, "идёт обновление кода — дождитесь завершения")
+        body = self._read_json()
+        if body is None:
+            return self._err(400, "некорректный JSON")
+        try:
+            path = normalize_path(body.get("path"))
+        except ValueError as e:
+            return self._err(400, str(e))
+        if path.startswith(("/proc/", "/sys/", "/dev/")):
+            return self._err(400, "служебные файловые системы не поддерживаются")
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return self._err(404, "файл не существует: %s" % path)
+        if stat.S_ISLNK(st.st_mode):
+            return self._err(400, "симлинк нельзя выбрать для замера")
+        if not stat.S_ISREG(st.st_mode):
+            return self._err(400, "выбранный путь не является обычным файлом")
+        with _TASKS_LOCK:
+            if any(t["state"] == "running" for t in TASKS.values()):
+                return self._err(409, "индекс занят: выполняется задача — дождитесь завершения")
+            task = _create_task_locked("bench_hash")
+            task["path"] = path
+            task["size_bytes"] = st.st_size
+            task["fn"] = _bench_hash_task
+        log("запуск диагностики SHA-256: %s (%d байт)" % (path, st.st_size))
+        start_thread(_bench_hash_task, task)
+        return self._json(200, {"id": task["id"], "path": path,
+                                "size_bytes": st.st_size})
 
     # ---- экспорт результатов (XLSX для разметки) ----
 

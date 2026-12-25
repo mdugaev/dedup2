@@ -58,11 +58,14 @@ const state = {
     uploadId: null, filename: null, active: false, taskId: null, timer: null,
     stopping: false, checkResult: null, lastMoveResult: null,
   },
+  bench: { active: false, taskId: null, timer: null, stopping: false },
+  benchPicker: { path: null },
   history: { events: [], timer: null },
 };
 
 function anyActive() {
-  return state.jobs.file.active || state.jobs.dir.active || state.move.active;
+  return state.jobs.file.active || state.jobs.dir.active || state.move.active ||
+         state.bench.active;
 }
 
 function hashField() {
@@ -98,6 +101,15 @@ async function loadState() {
   }
   for (const kind of ["file", "dir"]) {
     if (st.tasks[kind]) await reconnect(kind, st.tasks[kind]);
+  }
+  if (st.tasks && st.tasks.hash && st.tasks.hash.state === "running" &&
+      !state.bench.active) {
+    state.bench.active = true;
+    state.bench.taskId = st.tasks.hash.id;
+    state.bench.stopping = false;
+    setBenchProgress(true, "чтение файла…", null);
+    setBenchSlot("Остановить", false, cancelBench);
+    pollBench();
   }
   lockUI();
   updateButtons();
@@ -191,6 +203,7 @@ function updateButtons() {
   $("move-execute").disabled = !(cr && cr.can_move && !cr.blocking &&
                                  cr.planned_count > 0) || busy;
   if ($("btn-testdata")) $("btn-testdata").disabled = busy;
+  if ($("btn-bench")) $("btn-bench").disabled = busy;
 }
 
 // Переподключение к задаче, которая жила без вкладки (перезагрузка страницы)
@@ -538,6 +551,7 @@ function lockUI() {
     $(kind + "-drop").disabled = locked;
   }
   $("move-upload").disabled = locked;
+  if ($("btn-bench")) $("btn-bench").disabled = locked;
   updateButtons();
 }
 
@@ -1054,6 +1068,234 @@ async function waitNewCode(oldBootId, oldMtime) {
 }
 
 // ---------------------------------------------------------------------------
+// Диагностика скорости полного SHA-256 (Настройки)
+// ---------------------------------------------------------------------------
+
+function setBenchSlot(text, disabled, onclick) {
+  const b = $("bench-slot");
+  b.textContent = text;
+  b.disabled = !!disabled;
+  b.onclick = onclick || null;
+}
+
+function setBenchProgress(on, text, pct) {
+  $("bench-progress").hidden = !on;
+  if (text !== undefined) $("bench-ptext").textContent = text || "";
+  const fill = $("bench-bar");
+  if (pct === null || pct === undefined) {
+    fill.classList.add("indet");
+    fill.style.width = "";
+  } else {
+    fill.classList.remove("indet");
+    fill.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  }
+}
+
+function closeBenchPicker() {
+  $("bench-picker").hidden = true;
+}
+
+function openBenchPicker() {
+  if (anyActive()) { alert("Дождитесь завершения текущей задачи"); return; }
+  $("bench-picker-error").hidden = true;
+  $("bench-picker-trunc").hidden = true;
+  $("bench-picker").hidden = false;
+  browseBench("/");
+}
+
+async function browseBench(path) {
+  $("bench-picker-error").hidden = true;
+  $("bench-picker-trunc").hidden = true;
+  let data;
+  try {
+    data = await api("/api/bench/browse?path=" + encodeURIComponent(path || "/"));
+  } catch (e) {
+    $("bench-picker-error").textContent = e.message;
+    $("bench-picker-error").hidden = false;
+    $("bench-picker-list").innerHTML = "";
+    $("bench-picker-input").value = path || "/";
+    return;
+  }
+  if (data.is_file) {
+    closeBenchPicker();
+    startBenchHash(data.path);
+    return;
+  }
+  state.benchPicker.path = data.path;
+  $("bench-picker-input").value = data.path;
+  const ul = $("bench-picker-list");
+  ul.innerHTML = "";
+  for (const d of (data.dirs || [])) {
+    const li = document.createElement("li");
+    li.className = "benchfile";
+    const a = document.createElement("a");
+    a.href = "#";
+    a.textContent = "📁 " + d.split("/").pop() + "/";
+    a.title = d;
+    a.onclick = (ev) => { ev.preventDefault(); browseBench(d); };
+    li.appendChild(a);
+    li.onclick = (ev) => { if (ev.target === li) { ev.preventDefault(); browseBench(d); } };
+    ul.appendChild(li);
+  }
+  for (const f of (data.files || [])) {
+    const li = document.createElement("li");
+    li.className = "benchfile";
+    const name = document.createElement("span");
+    name.className = "bname";
+    name.textContent = "📄 " + f.name;
+    name.title = f.path;
+    const size = document.createElement("span");
+    size.className = "bsize";
+    size.textContent = fmtSize(f.size);
+    li.appendChild(name);
+    li.appendChild(size);
+    li.title = f.path;
+    li.onclick = () => { closeBenchPicker(); startBenchHash(f.path); };
+    ul.appendChild(li);
+  }
+  if (!(data.dirs || []).length && !(data.files || []).length) {
+    const li = document.createElement("li");
+    li.className = "hint";
+    li.textContent = "В этой папке нет вложенных каталогов и файлов";
+    ul.appendChild(li);
+  }
+  if (data.truncated) {
+    $("bench-picker-trunc").textContent =
+      "Показана только часть списка — уточните путь через поле выше (можно ввести полный путь к файлу)";
+    $("bench-picker-trunc").hidden = false;
+  }
+  $("bench-picker-up").disabled = !data.parent;
+  $("bench-picker-up").dataset.parent = data.parent || "";
+}
+
+function renderBenchResult(res) {
+  const box = $("bench-result");
+  box.innerHTML = "";
+  const lines = [
+    ["Файл:", res.path],
+    ["Размер:", fmtSize(res.file_size) + " (" + res.file_size + " байт)"],
+    ["Время чтения и SHA-256:", res.elapsed_sec.toFixed(3) + " с"],
+    ["Средняя скорость:", res.speed_mbps.toFixed(2) + " МиБ/с (" +
+      (res.speed_mbps * 1.048576).toFixed(2) + " МБ/с)"],
+    ["Блок чтения:", fmtSize(res.chunk_bytes)],
+  ];
+  for (const [k, v] of lines) {
+    const row = document.createElement("div");
+    const b = document.createElement("b");
+    b.textContent = k + " ";
+    row.appendChild(b);
+    row.appendChild(document.createTextNode(v));
+    box.appendChild(row);
+  }
+  const hrow = document.createElement("div");
+  const hb = document.createElement("b");
+  hb.textContent = "Полный SHA-256: ";
+  hrow.appendChild(hb);
+  const hcode = document.createElement("span");
+  hcode.className = "bench-hash";
+  hcode.textContent = res.sha256;
+  hrow.appendChild(hcode);
+  box.appendChild(hrow);
+  if (res.changed) {
+    const w = document.createElement("div");
+    w.className = "warnbox";
+    w.textContent = "Файл изменился во время чтения — замер может быть недостоверен.";
+    box.appendChild(w);
+  }
+}
+
+function pollBench() {
+  const job = state.bench;
+  if (job.timer) clearInterval(job.timer);
+  job.timer = setInterval(async () => {
+    let t;
+    try {
+      t = await api("/api/task/" + job.taskId);
+    } catch (e) {
+      clearInterval(job.timer); job.timer = null;
+      job.active = false; job.stopping = false;
+      setBenchProgress(false);
+      lockUI(); updateButtons();
+      $("bench-result").textContent = "Потеряна связь с задачей замера: " + e.message;
+      return;
+    }
+    if (t.state === "running") {
+      const total = t.total_bytes || 0;
+      const done = t.done_bytes || 0;
+      const pct = total > 0 ? Math.round(done * 100 / total) : null;
+      const speed = (t.speed_mbps !== undefined && t.speed_mbps !== null)
+        ? " · " + Number(t.speed_mbps).toFixed(1) + " МиБ/с" : "";
+      const text = total > 0
+        ? `чтение: ${fmtSize(done)} из ${fmtSize(total)} (${pct}%)${speed}` +
+          (t.message ? " · " + t.message : "")
+        : "чтение файла…";
+      if (!job.stopping) setBenchProgress(true, text, pct);
+      return;
+    }
+    clearInterval(job.timer); job.timer = null;
+    job.active = false; job.stopping = false;
+    setBenchProgress(false);
+    setBenchSlot("Остановить", false, cancelBench);
+    lockUI(); updateButtons();
+    if (t.state === "done" && t.result) {
+      renderBenchResult(t.result);
+    } else if (t.state === "cancelled") {
+      $("bench-result").textContent = "Замер остановлен.";
+    } else {
+      $("bench-result").textContent = "Ошибка замера: " + (t.error || "неизвестная");
+    }
+  }, 500);
+}
+
+async function cancelBench() {
+  const job = state.bench;
+  if (!job.active || !job.taskId) return;
+  job.stopping = true;
+  setBenchSlot("Останавливаю…", true, null);
+  try {
+    await api("/api/task/" + job.taskId + "/cancel", "POST", {});
+  } catch (e) {
+    job.stopping = false;
+    setBenchSlot("Остановить", false, cancelBench);
+  }
+}
+
+async function startBenchHash(path) {
+  if (anyActive()) { alert("Дождитесь завершения текущей задачи"); return; }
+  const job = state.bench;
+  job.active = true;
+  job.stopping = false;
+  job.taskId = null;
+  $("bench-result").textContent = "";
+  lockUI(); updateButtons();
+  setBenchProgress(true, "запуск чтения…", null);
+  setBenchSlot("Остановить", false, cancelBench);
+  try {
+    const t = await api("/api/bench/hash", "POST", { path: path });
+    job.taskId = t.id;
+    pollBench();
+  } catch (e) {
+    job.active = false;
+    setBenchProgress(false);
+    lockUI(); updateButtons();
+    $("bench-result").textContent = "Ошибка запуска замера: " + e.message;
+  }
+}
+
+function initBench() {
+  $("btn-bench").onclick = () => openBenchPicker();
+  $("bench-picker-close").onclick = closeBenchPicker;
+  $("bench-picker-open").onclick = () => browseBench($("bench-picker-input").value);
+  $("bench-picker-input").onkeydown = (ev) => {
+    if (ev.key === "Enter") browseBench($("bench-picker-input").value);
+  };
+  $("bench-picker-up").onclick = () => {
+    const parent = $("bench-picker-up").dataset.parent;
+    if (parent) browseBench(parent);
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Вкладка «Удаление»: загрузка XLSX, проверка, перемещение в корзину
 // ---------------------------------------------------------------------------
 
@@ -1537,6 +1779,7 @@ function init() {
   initPicker();
   initLog();
   initSettings();
+  initBench();
   $("move-upload").onclick = () => $("move-file").click();
   $("move-file").onchange = () => {
     const f = $("move-file").files && $("move-file").files[0];

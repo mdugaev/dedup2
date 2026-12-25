@@ -1055,6 +1055,59 @@ class TestMove(unittest.TestCase):
 
     # ---- генератор и API тестовых данных ----
 
+    def test_bench_browse_hash_and_cancel(self):
+        data = (b"bench-block-" * 200000)  # > 2 МБ
+        fpath = os.path.join(self.case, "bench.bin")
+        mk(fpath, data)
+        sub = os.path.join(self.case, "subdir")
+        os.makedirs(sub)
+        mk(os.path.join(sub, "small.txt"), b"x")
+        link = os.path.join(self.case, "link.bin")
+        os.symlink(fpath, link)
+        # пикер: каталоги и обычные файлы, без симлинков
+        code, b = self.req("GET", "/api/bench/browse?path=" +
+                           urllib.parse.quote(self.case, safe=""))
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["path"], self.case)
+        self.assertFalse(b["is_file"])
+        self.assertIn(sub, b["dirs"])
+        names = {f["name"]: f for f in b["files"]}
+        self.assertIn("bench.bin", names)
+        self.assertEqual(names["bench.bin"]["size"], len(data))
+        self.assertNotIn("link.bin", names)
+        # прямой путь к файлу
+        code, b = self.req("GET", "/api/bench/browse?path=" +
+                           urllib.parse.quote(fpath, safe=""))
+        self.assertEqual(code, 200, b)
+        self.assertTrue(b["is_file"])
+        self.assertEqual(b["file"]["path"], fpath)
+        # запрет симлинка/каталога/несуществующего пути
+        code, b = self.req("POST", "/api/bench/hash", {"path": link})
+        self.assertEqual(code, 400, b)
+        code, b = self.req("POST", "/api/bench/hash", {"path": self.case})
+        self.assertEqual(code, 400, b)
+        code, b = self.req("POST", "/api/bench/hash",
+                           {"path": os.path.join(self.case, "nope.bin")})
+        self.assertEqual(code, 404, b)
+        # полный SHA-256 и метрики
+        code, t = self.req("POST", "/api/bench/hash", {"path": fpath})
+        self.assertEqual(code, 200, t)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        res = task["result"]
+        self.assertEqual(res["size_bytes"], len(data))
+        self.assertEqual(res["file_size"], len(data))
+        self.assertEqual(res["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertGreater(res["elapsed_sec"], 0)
+        self.assertGreater(res["speed_mbps"], 0)
+        self.assertFalse(res["changed"])
+        self.assertEqual(res["chunk_bytes"], server.BENCH_CHUNK)
+        # отмена до начала чтения
+        tt = {"path": fpath, "cancel": threading.Event()}
+        tt["cancel"].set()
+        with self.assertRaises(server.Cancelled):
+            server._bench_hash_task(tt)
+
     def test_testdata_generator_and_api(self):
         target = os.path.join(self.case, "testdata")
         os.makedirs(target)
