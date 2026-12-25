@@ -42,7 +42,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.5"
+VERSION = "2.1.6"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
@@ -134,6 +134,7 @@ DEFAULT_FILES = ("server.py", "xlsx_io.py", "move_engine.py", "testdata.py",
                  "static/app.js", "static/index.html", "static/style.css")
 HB_INTERVAL = 60        # хартбит журнала: строка не реже раза в минуту
 RESTART_DELAY = 1.0     # пауза перед execv — дать ответу дойти до клиента
+UPDATE_CHECK_TIMEOUT = 120  # секунд на проверку нового кода (compile+import)
 _UPDATE_LOCK = threading.Lock()  # одно обновление одновременно
 
 
@@ -158,16 +159,25 @@ def update_root():
 
 def _check_code(d):
     """Проверка скачанного кода ДО подмены: py_compile + импорт модуля в
-    дочернем процессе. Сломанный код не станет current."""
+    дочернем процессе. Сломанный или зависший код не станет current:
+    каждая проверка ограничена таймаутом UPDATE_CHECK_TIMEOUT секунд."""
     py = os.path.join(d, "server.py")
-    r = subprocess.run([sys.executable, "-m", "py_compile", py],
-                       capture_output=True)
+    try:
+        r = subprocess.run([sys.executable, "-m", "py_compile", py],
+                           capture_output=True, timeout=UPDATE_CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("проверка нового кода (compile) превысила таймаут %d с"
+                           % UPDATE_CHECK_TIMEOUT)
     if r.returncode != 0:
         raise RuntimeError("compile: %s" % r.stderr.decode("utf-8", "replace")[-400:])
-    r = subprocess.run(
-        [sys.executable, "-c",
-         "import sys; sys.path.insert(0, %r); import server" % d],
-        capture_output=True)
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); import server" % d],
+            capture_output=True, timeout=UPDATE_CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("проверка нового кода (import) превысила таймаут %d с"
+                           % UPDATE_CHECK_TIMEOUT)
     if r.returncode != 0:
         raise RuntimeError("import: %s" % r.stderr.decode("utf-8", "replace")[-400:])
 
@@ -2730,6 +2740,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = do_update()
             except Exception as e:
                 _release_update_lock()
+                log("update: ошибка: %s: %s" % (type(e).__name__, e))
                 return self._err(500, "обновление: %s: %s"
                                  % (type(e).__name__, e))
             # блокировка остаётся до замены процесса; restart_into снимет её,

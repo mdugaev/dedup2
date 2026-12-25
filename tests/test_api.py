@@ -3034,6 +3034,41 @@ class TestDedup(unittest.TestCase):
                 server._UPDATE_LOCK.release()
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_update_check_timeout_releases_lock(self):
+        # зависшая проверка кода прерывается через 2 минуты (таймаут),
+        # ошибка показывается на экране, current не меняется, блокировка снята
+        self.assertEqual(server.UPDATE_CHECK_TIMEOUT, 120)
+        root = server.update_root()
+        shutil.rmtree(root, ignore_errors=True)
+        cur = os.path.join(root, "current")
+        os.makedirs(cur)
+        with open(os.path.join(cur, "server.py"), "w") as f:
+            f.write("OLD = 1\n")
+        real_fetch = server.fetch_url
+        real_run = server.subprocess.run
+        server.fetch_url = lambda url, timeout=30: (
+            b"server.py\n" if url.endswith("FILES") else b"STUB = 1\n")
+
+        def fake_run(cmd, **kw):
+            raise server.subprocess.TimeoutExpired(cmd, kw.get("timeout", 120))
+
+        server.subprocess.run = fake_run
+        try:
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 500, body)
+            self.assertIn("таймаут 120", body["error"])
+            self.assertIn("compile", body["error"])
+            self.assertFalse(server._UPDATE_LOCK.locked())
+            with open(os.path.join(cur, "server.py")) as f:
+                self.assertEqual(f.read(), "OLD = 1\n")
+            self.assertEqual(os.listdir(root), ["current"])
+        finally:
+            server.fetch_url = real_fetch
+            server.subprocess.run = real_run
+            if server._UPDATE_LOCK.locked():
+                server._UPDATE_LOCK.release()
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_update_broken_code_not_swapped(self):
         # сломанный код не становится current: compile-проверка до подмены
         root = server.update_root()

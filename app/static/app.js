@@ -996,7 +996,7 @@ function initSettings() {
     const box = $("update-status");
     const beforeBoot = state.bootId || null;
     const beforeMtime = state.code_mtime || 0;
-    box.textContent = "скачиваю и проверяю код…";
+    box.textContent = "скачиваю и проверяю код (проверка до 2 минут)…";
     try {
       await api("/api/update", "POST");
       box.textContent = "перезапускаюсь…";
