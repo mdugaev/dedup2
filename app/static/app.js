@@ -46,10 +46,24 @@ async function api(path, method, body, timeoutMs) {
     throw err;
   }
   let data = null;
-  try { data = await r.json(); } catch (e) { /* пусто */ }
+  let parseFailed = false;
+  try {
+    data = await r.json();
+  } catch (e) {
+    // P1-07: HTTP 200 с оборванным/битым JSON — не пустой ответ, а
+    // временная сетевая ошибка. Иначе опрос задачи получал null и падал,
+    // не запланировав следующую попытку.
+    parseFailed = true;
+  }
   if (!r.ok) {
-    const err = new Error((data && data.error) || ("HTTP " + r.status));
+    const err = new Error((data && data.error) ||
+      (parseFailed ? "HTTP " + r.status + " (ответ без JSON)" : "HTTP " + r.status));
     err.status = r.status;
+    throw err;
+  }
+  if (parseFailed || data === null) {
+    const err = new Error("оборван ответ сервера (JSON не получен)");
+    err.network = true;
     throw err;
   }
   return data;
@@ -137,7 +151,7 @@ function hashField() {
   // но корректное N сохраняется и используется проверкой XLSX.
   const mb = parseInt($("hash-mb").value, 10);
   if (!$("use-hash").checked) return (!mb || mb < 1) ? 1 : mb;
-  if (!mb || mb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return null; }
+  if (!mb || mb < 1) { alert("Размер выборочной проверки — целое число ≥ 1 МБ"); return null; }
   return mb;
 }
 
@@ -2139,7 +2153,7 @@ function renderErrorTo(id, msg) {
 async function startMoveCheck() {
   if (!state.move.uploadId || anyActive()) return;
   const mb = parseInt($("hash-mb").value, 10);
-  if (!mb || mb < 1) { alert("Размер контрольной суммы — целое число ≥ 1 МБ"); return; }
+  if (!mb || mb < 1) { alert("Размер выборочной проверки — целое число ≥ 1 МБ"); return; }
   const job = state.move;
   job.active = true;
   job.stopping = false;
@@ -2456,13 +2470,13 @@ function init() {
   $("file-scan").onclick = () => {
     const job = state.jobs.file;
     if (job.paused &&
-        !confirm("Нынешний черновик контрольных сумм будет удалён. Запустить заново?")) return;
+        !confirm("Нынешний черновик выборочной проверки будет удалён. Запустить заново?")) return;
     startScan("file");
   };
   $("dir-scan").onclick = () => {
     const job = state.jobs.dir;
     if (job.paused &&
-        !confirm("Нынешний черновик контрольных сумм будет удалён. Запустить заново?")) return;
+        !confirm("Нынешний черновик выборочной проверки будет удалён. Запустить заново?")) return;
     startScan("dir");
   };
   $("file-refresh").onclick = () => refreshIndex("file");

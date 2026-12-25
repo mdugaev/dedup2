@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -504,6 +504,11 @@ class Store:
             log("ВНИМАНИЕ: схема базы %s повреждена (%s) — работаем в памяти" % (path, e))
             self._fallback_memory()
         if self.persistent:
+            # P2-06: у старых завершённых партий очищаем тяжёлый JSON плана
+            try:
+                self.cleanup_finished_move_plans()
+            except sqlite3.Error as e:
+                log("ВНИМАНИЕ: очистка завершённых планов move_runs: %s" % e)
             # короткое read-only соединение для /api/state и быстрых чтений
             # UI: не блокируется длинными SQL писателя и не держит долгих
             # транзакций (WAL-checkpoint не тормозит)
@@ -1412,10 +1417,21 @@ class Store:
             self._conn.commit()
 
     def move_run_finish(self, run_id, state="finished"):
+        """Завершить партию и освободить тяжёлый план (P2-06): служебные
+        поля state/finished остаются, JSON плана больше не нужен."""
         with self._lock:
             self._conn.execute(
-                "UPDATE move_runs SET state = ?, finished = ? WHERE id = ?",
-                (state, time.time(), run_id))
+                "UPDATE move_runs SET state = ?, finished = ?, plan = '{}' "
+                "WHERE id = ?", (state, time.time(), run_id))
+            self._conn.commit()
+
+    def cleanup_finished_move_plans(self):
+        """Очистить plan у уже завершённых партий (старые версии/после
+        обновления); записи истории и незавершённые running не трогаются."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE move_runs SET plan = '{}' "
+                "WHERE state != 'running' AND plan IS NOT NULL AND plan != '{}'")
             self._conn.commit()
 
     def open_move_runs(self):
@@ -3950,6 +3966,10 @@ def _worker(fn, task):
                                  rss_mb(), traceback.format_exc()))
     finally:
         task["finished"] = time.time()
+        # P2-01: тяжёлые входные данные задачи (XLSX, план, группы сверки)
+        # не удерживаем в истории завершённых задач — после fn() они не нужны.
+        for _key in ("upload", "plan", "groups", "resume"):
+            task.pop(_key, None)
 
 
 def start_thread(fn, task):
@@ -4607,9 +4627,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             mb = int(body.get("hash_mb", 1))
         except (TypeError, ValueError, OverflowError):
-            return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
+            return self._err(400, "размер выборочной проверки (N МБ) должен быть целым числом")
         if mb < 1:
-            return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
+            return self._err(400, "размер выборочной проверки (N МБ) должен быть ≥ 1 МБ")
         use_date = bool(body.get("use_date"))
         if body.get("async"):
             with _TASKS_LOCK:
@@ -5050,9 +5070,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 mb = int(body.get("hash_mb"))
             except (TypeError, ValueError, OverflowError):
-                return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
+                return self._err(400, "размер выборочной проверки (N МБ) должен быть целым числом")
             if mb < 1:
-                return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
+                return self._err(400, "размер выборочной проверки (N МБ) должен быть ≥ 1 МБ")
             # текущая настройка N МБ сохраняется — проверка и последующее
             # перемещение используют одно и то же значение
             shared = STORE.get_setting("shared")
@@ -5164,9 +5184,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             hash_mb = int(body.get("hash_mb", 1))
         except (TypeError, ValueError, OverflowError):
-            return self._err(400, "размер контрольной суммы должен быть целым числом МБ")
+            return self._err(400, "размер выборочной проверки (N МБ) должен быть целым числом")
         if hash_mb < 1:
-            return self._err(400, "размер контрольной суммы должен быть ≥ 1 МБ")
+            return self._err(400, "размер выборочной проверки (N МБ) должен быть ≥ 1 МБ")
 
         params = {"min_size_mb": min_mb, "use_date": use_date,
                   "use_hash": use_hash, "hash_mb": hash_mb,

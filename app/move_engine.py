@@ -351,7 +351,10 @@ def full_file_hash(path, cancel_check=None, progress_cb=None):
 
 def full_dir_hash(path, cancel_check=None, excluded=None, progress_cb=None):
     """Полный рекурсивный SHA-256 каталога: для каждого вложенного файла
-    его относительный путь, размер и полный SHA-256 содержимого."""
+    его относительный путь, размер и полный SHA-256 содержимого; для
+    каждого вложенного каталога (включая пустые) — его относительный путь.
+    Благодаря строкам каталогов два дерева, отличающиеся только пустой
+    подпапкой, не считаются полными копиями."""
     base = path.rstrip("/")
     lines = []
     stack = [path]
@@ -373,13 +376,15 @@ def full_dir_hash(path, cancel_check=None, excluded=None, progress_cb=None):
                 if excluded is not None and excluded(ent.path):
                     continue
                 if ent.is_dir(follow_symlinks=False):
+                    rel = ent.path[len(base) + 1:].replace(os.sep, "/")
+                    lines.append("d\t%d\t%s" % (len(rel), rel))
                     stack.append(ent.path)
                 elif ent.is_file(follow_symlinks=False):
                     info = ent.stat(follow_symlinks=False)
                     rel = ent.path[len(base) + 1:].replace(os.sep, "/")
                     fh = full_file_hash(ent.path, cancel_check, progress_cb)
-                    lines.append("%d\t%s\t%d\t%s" % (len(rel), rel,
-                                                      info.st_size, fh))
+                    lines.append("f\t%d\t%s\t%d\t%s"
+                                 % (len(rel), rel, info.st_size, fh))
             except OSError:
                 raise
     lines.sort()
@@ -745,10 +750,12 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         if search_mb is not None and int(hash_mb) < search_mb:
             report["search_hash_mb"] = search_mb
             _warn(warnings, "hash_mb_reduced",
-                  "строгость проверки снижена: поиск выполнялся с N=%d МБ, "
-                  "текущая проверка — с N=%d МБ; для полной строгости верните "
-                  "N=%d МБ и проверьте файл заново"
-                  % (search_mb, int(hash_mb), search_mb))
+                  "выборочная проверка кандидатов выполняется с N=%d МБ, "
+                  "а поиск выполнялся с N=%d МБ: предварительный отбор менее "
+                  "строгий. Для обычных групп с сохраняемой копией итоговая "
+                  "проверка полным SHA-256 не ослабляется; для полной "
+                  "строгости можно вернуть N=%d МБ и проверить файл заново"
+                  % (int(hash_mb), search_mb, search_mb))
     rows_snap = {}
     snap_kinds = set()
     for row in snap["rows"]:
@@ -794,9 +801,11 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         else:
             parsed_marks[rid] = dict(r, mark="0")
 
-    # удалённые из XLSX строки = «оставить»
-    marked_ids = {rid for rid, r in parsed_marks.items()
-                  if r.get("mark") == "1"}
+    # удалённые из XLSX строки = «оставить»; порядок помеченных строк
+    # сохраняем как в Excel (set — только для проверок принадлежности)
+    marked_rids = [rid for rid, r in parsed_marks.items()
+                   if r.get("mark") == "1"]
+    marked_ids = set(marked_rids)
     report["marked_count"] = len(marked_ids)
 
     # группы снимка (без ошибочных строк)
@@ -814,7 +823,8 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     if errors:
         return finish(True)
 
-    marked_rows = [rows_snap[rid] for rid in marked_ids]
+    marked_rows = [rows_snap[rid] for rid in marked_rids
+                   if rid in rows_snap]
     marked_paths = [r["path"] for r in marked_rows]
     if len(set(marked_paths)) != len(marked_paths):
         _err(errors, "duplicate_target", "один и тот же путь помечен несколько раз")
@@ -1154,7 +1164,7 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
             if not cand:
                 _err(errors, "full_hash_mismatch",
                      "полный SHA-256 не подтверждён: у помеченного объекта %s "
-                     "нет сохраняемой копии с совпадающим префиксным хэшем" % p,
+                     "нет сохраняемой копии с совпадающим выборочным хэшем" % p,
                      row_id=row.get("row_id"), path=p)
                 continue
             try:
@@ -1204,7 +1214,8 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                for w in warnings):
             tw.append("файл изменён с момента экспорта")
         if any(w["code"] == "hash_mb_reduced" for w in warnings):
-            tw.append("N проверки (%d МБ) меньше N поиска (%d МБ)"
+            tw.append("выборочная проверка кандидатов: N=%d МБ меньше N поиска "
+                      "(%d МБ); полный SHA-256 для пар с оригиналом не ослаблен"
                       % (int(hash_mb), int(report.get("search_hash_mb") or 0)))
         plan["targets"].append({
             "row_id": row["row_id"], "path": tinfo["path"],

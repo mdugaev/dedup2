@@ -1140,6 +1140,118 @@ class TestMove(unittest.TestCase):
         self.assertEqual(server.STORE.index_generation(), gen_b)
         self.assertEqual(server.STORE.get_file(b)["hash"], h)
 
+    def test_p1_06_full_dir_hash_includes_empty_subdirs(self):
+        # P1-06: пустая подпапка — часть структуры каталога; полный хэш
+        # деревьев, отличающихся только ею, не должен совпадать, а проверка
+        # XLSX должна блокировать перемещение
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 90)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 90)
+        h_b = move_engine.full_dir_hash(b)
+        os.makedirs(os.path.join(a, "Empty", "Nested"))
+        fix_tree_mtimes(a, T)
+        h_a = move_engine.full_dir_hash(a)
+        self.assertNotEqual(h_a, h_b)
+        self.add_source()
+        self.scan("dir", min_size_mb=0)
+        _raw, rows = self.export("dir")
+        self.assertEqual(len(rows), 2)
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["blocking"], rep)
+        self.assertFalse(rep["can_move"])
+        self.assertTrue(any(e["code"] == "full_hash_mismatch"
+                            for e in rep["errors"]), rep["errors"])
+        self.assertTrue(os.path.isdir(a) and os.path.isdir(b))
+
+    def test_p2_01_finished_tasks_release_upload_and_plan(self):
+        # P2-01: завершённые задачи не удерживают байты XLSX и план
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(91))
+        mk(b, big(91))
+        self.add_source()
+        self.scan("file")
+        _raw, rows = self.export("file")
+        data = self.make_marked(rows, {b: "1"})
+        code, up = self.upload_bytes(data)
+        self.assertEqual(code, 200, up)
+        code, t = self.req("POST", "/api/move/check",
+                           {"upload_id": up["upload_id"]})
+        self.assertEqual(code, 200, t)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        raw = server.TASKS[t["id"]]
+        self.assertNotIn("upload", raw)
+        self.assertIsNotNone(raw.get("result"))
+        rep = task["result"]
+        self.assertTrue(rep["can_move"], rep)
+        code, t2 = self.req("POST", "/api/move/execute",
+                            {"check_id": rep["check_id"]})
+        self.assertEqual(code, 200, t2)
+        task2 = self.wait_task(t2["id"])
+        self.assertEqual(task2["state"], "done", task2.get("error"))
+        raw2 = server.TASKS[t2["id"]]
+        self.assertNotIn("plan", raw2)
+        self.assertEqual(len(task2["result"]["moved"]), 1, task2["result"])
+
+    def test_p2_06_finished_move_runs_drop_plan_payload(self):
+        # P2-06: после завершения партии тяжёлый JSON плана очищается;
+        # старые завершённые записи чистятся при открытии базы, running — нет
+        plan = {"targets": [{"path": "/x/" + "p" * 200}], "pad": "x" * 5000}
+        server.STORE.move_run_start("run-clean", "batch-clean", plan)
+        row = server.STORE.q(
+            "SELECT plan FROM move_runs WHERE id = ?", ("run-clean",))[0][0]
+        self.assertIn("targets", row)
+        server.STORE.move_run_finish("run-clean", "finished")
+        row = server.STORE.q(
+            "SELECT plan, state FROM move_runs WHERE id = ?",
+            ("run-clean",))[0]
+        self.assertEqual(row[1], "finished")
+        self.assertEqual(json.loads(row[0]), {})
+        self.assertEqual(server.STORE.open_move_runs(), [])
+
+        db2 = os.path.join(self.case, "clean_runs.db")
+        s = server.Store(db2)
+        s.move_run_start("run-open", "batch-open", plan)
+        s.move_run_start("run-old", "batch-old", plan)
+        with s._lock, s._conn:
+            s._conn.execute(
+                "UPDATE move_runs SET state = 'finished', plan = ? "
+                "WHERE id = 'run-old'", (json.dumps(plan),))
+            s._conn.commit()
+        s.close()
+        s2 = server.Store(db2)
+        try:
+            rows = dict((r[0], (r[1], r[2])) for r in s2.q(
+                "SELECT id, state, plan FROM move_runs"))
+            self.assertEqual(json.loads(rows["run-old"][1]), {})
+            self.assertIn("targets", json.loads(rows["run-open"][1]))
+            self.assertEqual(len(s2.open_move_runs()), 1)
+        finally:
+            s2.close()
+
+    def test_p2_12_plan_preserves_excel_row_order(self):
+        # P2-12: порядок целей в плане совпадает с порядком помеченных
+        # строк в Excel (set используется только для проверок)
+        paths = []
+        for i, d in enumerate(("a", "b", "c", "d")):
+            p = os.path.join(self.src, d, "same.bin")
+            mk(p, big(92))
+            paths.append(p)
+        self.add_source()
+        self.scan("file")
+        _raw, rows = self.export("file")
+        by_path = {r["path"]: r for r in rows}
+        order = [paths[3], paths[1], paths[0]]
+        out = [["1", p, "", "", "", "", "", by_path[p]["row_id"]]
+               for p in order]
+        data = xlsx_io.write_workbook(FULL_HEADERS, out)
+        rep = self.check_xlsx(data)
+        self.assertTrue(rep["can_move"], rep)
+        self.assertEqual([x["path"] for x in rep["planned"]], order)
+        with server._MOVE_LOCK:
+            plan = server.MOVE_STATE["checked"]["plan"]
+        self.assertEqual([x["path"] for x in plan["targets"]], order)
+
     def test_p2_04_export_batches_identities_and_single_pass(self):
         # P2-04/P2-03: экспорт не делает N+1 get_file на строку — отпечатки
         # читаются пакетно на группу, снимок и XLSX строятся без дублей
@@ -1289,7 +1401,8 @@ class TestMove(unittest.TestCase):
         self.assertIn("N=1", w[0]["message"])
         with server._MOVE_LOCK:
             plan = server.MOVE_STATE["checked"]["plan"]
-        self.assertTrue(any("N проверки (1 МБ) меньше N поиска (2 МБ)" in x
+        self.assertTrue(any("N=1" in x and "N поиска (2 МБ)" in x and
+                            "полный SHA-256" in x
                             for x in plan["targets"][0]["warnings"]),
                         plan["targets"][0]["warnings"])
         # то же N — предупреждения нет
