@@ -988,8 +988,11 @@ function initLog() {
 
 function initSettings() {
   $("btn-update").onclick = async () => {
+    const btn = $("btn-update");
+    if (btn.disabled) return;
     if (!confirm("Скачать новую версию, сделать бэкап прежнего кода " +
                  "и перезапустить приложение?")) return;
+    btn.disabled = true;
     const box = $("update-status");
     const beforeBoot = state.bootId || null;
     const beforeMtime = state.code_mtime || 0;
@@ -1005,6 +1008,10 @@ function initSettings() {
         "контейнер в DSM; прежний код в /config/app/prev";
     } catch (e) {
       box.textContent = "ошибка: " + e.message;
+    } finally {
+      // при любой ошибке/таймауте кнопка снова доступна; при успешном
+      // перезапуске страница перезагружается и кнопка создаётся заново
+      btn.disabled = false;
     }
   };
 }

@@ -42,7 +42,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.4"
+VERSION = "2.1.5"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
@@ -134,11 +134,21 @@ DEFAULT_FILES = ("server.py", "xlsx_io.py", "move_engine.py", "testdata.py",
                  "static/app.js", "static/index.html", "static/style.css")
 HB_INTERVAL = 60        # хартбит журнала: строка не реже раза в минуту
 RESTART_DELAY = 1.0     # пауза перед execv — дать ответу дойти до клиента
+_UPDATE_LOCK = threading.Lock()  # одно обновление одновременно
 
 
-def fetch_url(url, timeout=30):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return r.read()
+def fetch_url(url, timeout=30, attempts=3):
+    """Скачать URL с несколькими попытками при сетевых сбоях."""
+    last = None
+    for i in range(max(1, int(attempts))):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(0.4 * (i + 1))
+    raise last
 
 
 def update_root():
@@ -168,7 +178,8 @@ def do_update():
     кода: индекс производный, худший случай лечится пересборкой обходом."""
     root = update_root()
     os.makedirs(root, exist_ok=True)
-    staging = os.path.join(root, "staging-" + time.strftime("%Y%m%d-%H%M%S"))
+    staging = os.path.join(root, "staging-" + time.strftime("%Y%m%d-%H%M%S")
+                           + "-" + secrets.token_hex(3))
     cur = os.path.join(root, "current")
     prev = os.path.join(root, "prev")
     os.makedirs(staging)
@@ -200,16 +211,31 @@ def do_update():
         raise
 
 
-def restart_into(path):
+def _release_update_lock():
+    try:
+        _UPDATE_LOCK.release()
+    except RuntimeError:
+        pass
+
+
+def restart_into(path, on_fail=None):
     """Перезапуск на месте: checkpoint WAL и execv нового server.py.
-    Для контейнера процесс не умирал — DSM-кнопка Restart не нужна."""
+    Для контейнера процесс не умирал — DSM-кнопка Restart не нужна.
+    Если execv не удался (или вернулся в тестовом окружении), блокировка
+    обновления снимается, чтобы кнопку можно было нажать снова."""
     def _go():
         try:
-            STORE.close()
-        except Exception:
-            pass
-        log("update: execv %s" % path)
-        os.execv(sys.executable, [sys.executable, path])
+            try:
+                STORE.close()
+            except Exception:
+                pass
+            log("update: execv %s" % path)
+            os.execv(sys.executable, [sys.executable, path])
+        except BaseException as e:
+            log("update: ошибка перезапуска: %s: %s" % (type(e).__name__, e))
+        finally:
+            if on_fail:
+                on_fail()
     threading.Timer(RESTART_DELAY, _go).start()
 
 
@@ -2691,17 +2717,24 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/update" and method == "POST":
             # v2: обновление кода из UI. Пока идёт задача — отказ: своп
-            # кода под пишущим обходом недопустим
+            # кода под пишущим обходом недопустим. Параллельные обновления
+            # не допускаются: второй запрос получает 409.
+            if not _UPDATE_LOCK.acquire(False):
+                return self._err(409, "обновление уже выполняется — дождитесь завершения")
             with _TASKS_LOCK:
                 busy = any(t["state"] == "running" for t in TASKS.values())
             if busy:
+                _release_update_lock()
                 return self._err(409, "идёт задача — дождитесь завершения")
             try:
                 path = do_update()
             except Exception as e:
+                _release_update_lock()
                 return self._err(500, "обновление: %s: %s"
                                  % (type(e).__name__, e))
-            restart_into(path)
+            # блокировка остаётся до замены процесса; restart_into снимет её,
+            # если execv не удался/вернулся (например, в тестовом окружении)
+            restart_into(path, on_fail=_release_update_lock)
             return self._json(200, {"ok": True, "restarting": True})
 
         if p == "/api/browse":

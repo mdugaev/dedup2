@@ -2973,6 +2973,67 @@ class TestDedup(unittest.TestCase):
             server.RESTART_DELAY = real_delay
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_update_parallel_rejected_and_lock_released(self):
+        # одновременное обновление отклоняется 409; после ошибки/неудачного
+        # запуска блокировка снимается, кнопку можно нажать снова
+        root = server.update_root()
+        shutil.rmtree(root, ignore_errors=True)
+        cur = os.path.join(root, "current")
+        os.makedirs(cur)
+        with open(os.path.join(cur, "server.py"), "w") as f:
+            f.write("OLD = 1\n")
+        real_fetch, real_execv = server.fetch_url, server.os.execv
+        real_delay = server.RESTART_DELAY
+        server.RESTART_DELAY = 0.05
+        calls = []
+        server.os.execv = lambda exe, args: calls.append(args)
+        gate = threading.Event()
+        started = threading.Event()
+
+        def slow_fetch(url, timeout=30):
+            if url.endswith("FILES"):
+                return b"server.py\n"
+            started.set()
+            gate.wait(5)
+            return b"STUB = 1\n"
+
+        server.fetch_url = slow_fetch
+        first = []
+
+        def run_first():
+            first.append(self.req("POST", "/api/update"))
+
+        try:
+            th = threading.Thread(target=run_first)
+            th.start()
+            self.assertTrue(started.wait(5), "первое обновление не началось")
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 409, body)
+            self.assertIn("уже выполняется", body["error"])
+            gate.set()
+            th.join(10)
+            self.assertEqual(first and first[0][0], 200, first)
+            time.sleep(0.3)  # таймер тестового execv снимает блокировку
+            self.assertFalse(server._UPDATE_LOCK.locked())
+            # ошибка скачивания тоже снимает блокировку
+            def bad_fetch(url, timeout=30):
+                if url.endswith("FILES"):
+                    return b"server.py\n"
+                raise OSError("network down")
+            server.fetch_url = bad_fetch
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 500, body)
+            self.assertIn("network down", body["error"])
+            self.assertFalse(server._UPDATE_LOCK.locked())
+        finally:
+            gate.set()
+            server.fetch_url = real_fetch
+            server.os.execv = real_execv
+            server.RESTART_DELAY = real_delay
+            if server._UPDATE_LOCK.locked():
+                server._UPDATE_LOCK.release()
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_update_broken_code_not_swapped(self):
         # сломанный код не становится current: compile-проверка до подмены
         root = server.update_root()
