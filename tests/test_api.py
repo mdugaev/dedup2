@@ -2588,7 +2588,13 @@ class TestDedup(unittest.TestCase):
             server.walk_index = spy
             try:
                 self.add_source(h)
-                code, stt = self.req("GET", "/api/state")
+                # счётчики активной области пересчитываются в фоне
+                end = time.time() + 5
+                while time.time() < end:
+                    code, stt = self.req("GET", "/api/state")
+                    if not stt["index"].get("stats_pending"):
+                        break
+                    time.sleep(0.02)
                 self.assertEqual(stt["index"]["files"], 2)
                 task = self.start_and_wait({"kind": "file", "min_size_mb": 0,
                                             "use_date": False})
@@ -3010,6 +3016,15 @@ class TestDedup(unittest.TestCase):
             code, body = self.req("POST", "/api/update")
             self.assertEqual(code, 409, body)
             self.assertIn("уже выполняется", body["error"])
+            # на время обновления новые задачи и мутации запрещены
+            code, body = self.req("POST", "/api/scan",
+                                  {"kind": "file", "min_size_mb": 0,
+                                   "use_date": False})
+            self.assertEqual(code, 409, body)
+            code, body = self.req("POST", "/api/sources", {"path": FIX})
+            self.assertEqual(code, 409, body)
+            code, body = self.req("POST", "/api/index/delete")
+            self.assertEqual(code, 409, body)
             gate.set()
             th.join(10)
             self.assertEqual(first and first[0][0], 200, first)
@@ -3033,6 +3048,93 @@ class TestDedup(unittest.TestCase):
             if server._UPDATE_LOCK.locked():
                 server._UPDATE_LOCK.release()
             shutil.rmtree(root, ignore_errors=True)
+
+    def test_update_restart_setup_error_releases_lock(self):
+        root = server.update_root()
+        shutil.rmtree(root, ignore_errors=True)
+        cur = os.path.join(root, "current")
+        os.makedirs(cur)
+        with open(os.path.join(cur, "server.py"), "w") as f:
+            f.write("OLD = 1\n")
+        real_fetch, real_restart = server.fetch_url, server.restart_into
+        server.fetch_url = lambda url, timeout=30: (
+            b"server.py\n" if url.endswith("FILES") else b"STUB = 1\n")
+
+        def broken_restart(path, on_fail=None):
+            raise RuntimeError("cannot start timer")
+
+        server.restart_into = broken_restart
+        try:
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 500, body)
+            self.assertIn("cannot start timer", body["error"])
+            self.assertFalse(server._UPDATE_LOCK.locked())
+        finally:
+            server.fetch_url = real_fetch
+            server.restart_into = real_restart
+            if server._UPDATE_LOCK.locked():
+                server._UPDATE_LOCK.release()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_update_swap_failure_rolls_back_current(self):
+        root = server.update_root()
+        shutil.rmtree(root, ignore_errors=True)
+        cur = os.path.join(root, "current")
+        os.makedirs(cur)
+        with open(os.path.join(cur, "server.py"), "w") as f:
+            f.write("OLD = 1\n")
+        real_fetch = server.fetch_url
+        real_replace = server.os.replace
+        server.fetch_url = lambda url, timeout=30: (
+            b"server.py\n" if url.endswith("FILES") else b"STUB = 1\n")
+
+        def flaky_replace(src, dst):
+            if os.path.basename(os.path.dirname(src)).startswith("app") and \
+                    os.path.basename(src).startswith("staging-"):
+                raise OSError(28, "No space left on device")
+            return real_replace(src, dst)
+
+        server.os.replace = flaky_replace
+        try:
+            code, body = self.req("POST", "/api/update")
+            self.assertEqual(code, 500, body)
+            self.assertFalse(server._UPDATE_LOCK.locked())
+            with open(os.path.join(cur, "server.py")) as f:
+                self.assertEqual(f.read(), "OLD = 1\n")
+        finally:
+            server.fetch_url = real_fetch
+            server.os.replace = real_replace
+            if server._UPDATE_LOCK.locked():
+                server._UPDATE_LOCK.release()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_origin_check_blocks_cross_site_mutations(self):
+        # запрос без Origin/Referer (curl/тесты) разрешён; чужой Origin — 403
+        import urllib.request
+        data = json.dumps({"kind": "file"}).encode("utf-8")
+        r = urllib.request.Request(self.base + "/api/scan", data=data,
+                                   method="POST",
+                                   headers={"Content-Type": "application/json",
+                                            "Origin": "http://evil.example"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r, timeout=10)
+        self.assertEqual(cm.exception.code, 403)
+        r = urllib.request.Request(
+            self.base + "/api/scan", data=data, method="POST",
+            headers={"Content-Type": "application/json",
+                     "Referer": "http://evil.example/page"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r, timeout=10)
+        self.assertEqual(cm.exception.code, 403)
+        # свой Origin совпадает с Host — пропускается (здесь дальше 400:
+        # нет источников, но не 403)
+        r = urllib.request.Request(self.base + "/api/scan", data=data,
+                                   method="POST",
+                                   headers={"Content-Type": "application/json",
+                                            "Origin": self.base})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r, timeout=10)
+        self.assertEqual(cm.exception.code, 400)
 
     def test_update_check_timeout_releases_lock(self):
         # зависшая проверка кода прерывается через 2 минуты (таймаут),

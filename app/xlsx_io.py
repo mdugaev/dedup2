@@ -225,7 +225,10 @@ def _parse_shared_strings(zf, names):
         data = zf.read("xl/sharedStrings.xml")
     except KeyError:
         return []
-    root = ET.fromstring(data)
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        raise XlsxError("повреждён xl/sharedStrings.xml: %s" % e)
     out = []
     for si in root:
         if _local(si.tag) != "si":

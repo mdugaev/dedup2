@@ -42,7 +42,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.6"
+VERSION = "2.1.7"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
@@ -160,11 +160,20 @@ def update_root():
 def _check_code(d):
     """Проверка скачанного кода ДО подмены: py_compile + импорт модуля в
     дочернем процессе. Сломанный или зависший код не станет current:
-    каждая проверка ограничена таймаутом UPDATE_CHECK_TIMEOUT секунд."""
+    общая проверка (compile+import) ограничена UPDATE_CHECK_TIMEOUT секунд."""
+    deadline = time.monotonic() + UPDATE_CHECK_TIMEOUT
     py = os.path.join(d, "server.py")
+
+    def remaining(stage):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError("проверка нового кода (%s) превысила таймаут %d с"
+                               % (stage, UPDATE_CHECK_TIMEOUT))
+        return left
+
     try:
         r = subprocess.run([sys.executable, "-m", "py_compile", py],
-                           capture_output=True, timeout=UPDATE_CHECK_TIMEOUT)
+                           capture_output=True, timeout=remaining("compile"))
     except subprocess.TimeoutExpired:
         raise RuntimeError("проверка нового кода (compile) превысила таймаут %d с"
                            % UPDATE_CHECK_TIMEOUT)
@@ -174,7 +183,7 @@ def _check_code(d):
         r = subprocess.run(
             [sys.executable, "-c",
              "import sys; sys.path.insert(0, %r); import server" % d],
-            capture_output=True, timeout=UPDATE_CHECK_TIMEOUT)
+            capture_output=True, timeout=remaining("import"))
     except subprocess.TimeoutExpired:
         raise RuntimeError("проверка нового кода (import) превысила таймаут %d с"
                            % UPDATE_CHECK_TIMEOUT)
@@ -208,12 +217,23 @@ def do_update():
             log("update: скачан %s" % rel)
         _check_code(staging)
         log("update: код проверен (compile+import)")
+        moved_cur = False
         if os.path.isdir(cur):
             if os.path.isdir(prev):
                 shutil.rmtree(prev)
             os.replace(cur, prev)
+            moved_cur = True
             log("update: бэкап прежнего кода в prev")
-        os.replace(staging, cur)
+        try:
+            os.replace(staging, cur)
+        except BaseException:
+            if moved_cur and not os.path.exists(cur) and os.path.isdir(prev):
+                try:
+                    os.replace(prev, cur)
+                    log("update: откат — прежний код возвращён в current")
+                except OSError as re:
+                    log("update: не удалось вернуть prev в current: %s" % re)
+            raise
         log("update: новый код — current")
         return os.path.join(cur, "server.py")
     except BaseException:
@@ -246,7 +266,12 @@ def restart_into(path, on_fail=None):
         finally:
             if on_fail:
                 on_fail()
-    threading.Timer(RESTART_DELAY, _go).start()
+    try:
+        threading.Timer(RESTART_DELAY, _go).start()
+    except BaseException:
+        if on_fail:
+            on_fail()
+        raise
 
 
 class Cancelled(Exception):
@@ -321,6 +346,10 @@ def scope_sql(sources, column="path"):
 class Store:
     def __init__(self, path):
         self._lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._stats_refreshing = False
+        self._stats_dirty = False
+        self._stats_epoch = 0
         self.persistent = True
         self._conn = None
         self._path = None
@@ -417,6 +446,9 @@ class Store:
         self.persistent = False
         self._path = None
         self._stats = None
+        self._stats_refreshing = False
+        self._stats_dirty = False
+        self._stats_epoch = 0
         self._db_check = None
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         with self._conn:
@@ -1001,6 +1033,8 @@ class Store:
         запись обхода), затем кэш в index_meta — быстрые для /api/state."""
         srcs = self.list("sources") if sources is None else list(sources)
         clause, sargs = scope_sql(srcs)
+        with self._stats_lock:
+            epoch = self._stats_epoch
         if not self.persistent:
             with self._lock:
                 if cancel is not None:
@@ -1018,7 +1052,10 @@ class Store:
                 finally:
                     if cancel is not None:
                         self._conn.set_progress_handler(None, 0)
-            self._stats = {"files": nf, "dirs": nd}
+                with self._stats_lock:
+                    stale = epoch != self._stats_epoch
+            if not stale:
+                self._stats = {"files": nf, "dirs": nd}
             return
         conn = sqlite3.connect(self._path, timeout=60)
         try:
@@ -1037,20 +1074,58 @@ class Store:
         finally:
             conn.close()
         with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) "
-                "VALUES ('stat_files', ?)", (str(nf),))
-            self._conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) "
-                "VALUES ('stat_dirs', ?)", (str(nd),))
-            self._conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) "
-                "VALUES ('stat_scope', ?)", (json.dumps(sorted(srcs)),))
-            self._conn.commit()
-        self._stats = {"files": nf, "dirs": nd}
+            with self._stats_lock:
+                stale = epoch != self._stats_epoch
+            if not stale:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (key, value) "
+                    "VALUES ('stat_files', ?)", (str(nf),))
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (key, value) "
+                    "VALUES ('stat_dirs', ?)", (str(nd),))
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (key, value) "
+                    "VALUES ('stat_scope', ?)", (json.dumps(sorted(srcs)),))
+                self._conn.commit()
+                self._stats = {"files": nf, "dirs": nd}
+            else:
+                self._stats = self._stats or {"files": 0, "dirs": 0}
+
+    def refresh_stats_async(self):
+        """Запустить пересчёт активных счётчиков в фоне (не блокируя HTTP:
+        добавление/удаление источника с миллионами строк не должно вешать UI).
+        Повторный запрос во время работы помечает необходимость ещё одного
+        прохода, чтобы не потерять изменение списка источников."""
+        with self._stats_lock:
+            if self._stats_refreshing:
+                self._stats_dirty = True
+                return
+            self._stats_refreshing = True
+            self._stats_dirty = False
+
+        def _run():
+            while True:
+                try:
+                    self.refresh_stats()
+                except Exception:
+                    pass
+                with self._stats_lock:
+                    if self._stats_dirty:
+                        self._stats_dirty = False
+                        continue
+                    self._stats_refreshing = False
+                    return
+
+        threading.Thread(target=_run, daemon=True, name="stats-refresh").start()
+
+    def stats_pending(self):
+        with self._stats_lock:
+            return self._stats_refreshing or self._stats_dirty
 
     def zero_stats(self):
-        """«Удалить индекс»: счётчики — ноль."""
+        """«Удалить индекс»: счётчики — ноль; инвалидирует фоновый подсчёт."""
+        with self._stats_lock:
+            self._stats_epoch += 1
         srcs = sorted(self.list("sources"))
         self._stats = {"files": 0, "dirs": 0}
         with self._lock:
@@ -2450,10 +2525,7 @@ def _refresh_index_after_moves(moved):
         except Exception as e:
             log("ВНИМАНИЕ: локальное обновление индекса %s не удалось: %s"
                 % (parent, e))
-    try:
-        STORE.refresh_stats()
-    except sqlite3.Error as e:
-        log("ВНИМАНИЕ: не удалось обновить счётчики индекса: %s" % e)
+    STORE.refresh_stats_async()  # счётчики активной области — в фоне
     with _LAST_LOCK:
         for k in LAST_RESULTS:
             if LAST_RESULTS[k].get("scan"):
@@ -2462,8 +2534,12 @@ def _refresh_index_after_moves(moved):
 
 def _move_exec_task(t):
     """Задача «Переместить в корзину»: выполняет замороженный план."""
+    plan = t["plan"]
+    excluded = make_excluder(plan.get("excludes") or [])
     try:
-        result = move_engine.execute_moves(t, STORE, t["plan"], log_fn=log)
+        result = move_engine.execute_moves(
+            t, STORE, plan, log_fn=log, excluded=excluded,
+            sig_disk_fn=lambda p, ex: _subtree_sig_disk(p, ex))
     except move_engine.MoveCancelled:
         raise Cancelled()
     _refresh_index_after_moves(result.get("moved") or [])
@@ -2514,11 +2590,11 @@ def public_task(t):
 
 
 def _any_running():
-    """H5: есть ли выполняющаяся задача (любого вида) — операции над индексом
-    (сверка, удаление индекса, удаление источников/исключений) на это время
-    блокируются."""
+    """H5: есть ли выполняющаяся задача (любого вида) или идёт обновление
+    кода — операции над индексом/источниками на это время блокируются."""
     with _TASKS_LOCK:
-        return any(t["state"] == "running" for t in TASKS.values())
+        busy = any(t["state"] == "running" for t in TASKS.values())
+    return busy or _UPDATE_LOCK.locked()
 
 
 def _worker(fn, task):
@@ -2695,10 +2771,33 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _origin_allowed(self):
+        """Минимальная CSRF-защита для доверенной LAN: если браузер прислал
+        Origin/Referer, их хост должен совпадать с Host запроса. Запросы без
+        этих заголовков (curl, скрипты, внутренние вызовы) не блокируются."""
+        if self.command in ("GET", "HEAD"):
+            return True
+        host = (self.headers.get("Host") or "").strip().lower()
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            if origin.strip().lower() == "null":
+                return False
+            op = urlparse(origin)
+            return bool(op.netloc) and op.netloc.lower() == host
+        ref = self.headers.get("Referer")
+        if ref:
+            rp = urlparse(ref)
+            return bool(rp.netloc) and rp.netloc.lower() == host
+        return True
+
     def _dispatch(self, method):
         u = urlparse(self.path)
         p = u.path
         qs = parse_qs(u.query)
+
+        if method not in ("GET", "HEAD") and p.startswith("/api/") \
+                and not self._origin_allowed():
+            return self._err(403, "запрос с другого Origin запрещён")
 
         # --- статика ---
         if p in ("/", "/index.html"):
@@ -2745,7 +2844,14 @@ class Handler(BaseHTTPRequestHandler):
                                  % (type(e).__name__, e))
             # блокировка остаётся до замены процесса; restart_into снимет её,
             # если execv не удался/вернулся (например, в тестовом окружении)
-            restart_into(path, on_fail=_release_update_lock)
+            try:
+                restart_into(path, on_fail=_release_update_lock)
+            except Exception as e:
+                _release_update_lock()
+                log("update: ошибка запуска перезапуска: %s: %s"
+                    % (type(e).__name__, e))
+                return self._err(500, "обновление: ошибка перезапуска: %s: %s"
+                                 % (type(e).__name__, e))
             return self._json(200, {"ok": True, "restarting": True})
 
         if p == "/api/browse":
@@ -2812,6 +2918,8 @@ class Handler(BaseHTTPRequestHandler):
         if p in ("/api/sources", "/api/excludes"):
             table = "sources" if p == "/api/sources" else "excludes"
             if method == "POST":
+                if _any_running():
+                    return self._err(409, "индекс занят: выполняется поиск или обновление")
                 body = self._read_json()
                 if body is None:
                     return self._err(400, "некорректный JSON")
@@ -2849,11 +2957,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {"ok": True, "path": norm})
                 STORE.add(table, norm)
                 if table == "sources":
-                    # активная область изменилась — обновить счётчики
-                    try:
-                        STORE.refresh_stats()
-                    except sqlite3.Error:
-                        STORE._stats = None
+                    # активная область изменилась — счётчики пересчитаем
+                    # в фоне, не блокируя ответ и интерфейс
+                    STORE.refresh_stats_async()
                 return self._json(200, {"ok": True, "path": norm})
             if method == "DELETE":
                 if _any_running():
@@ -2869,11 +2975,11 @@ class Handler(BaseHTTPRequestHandler):
                 if table == "sources" and removed:
                     # Строки индекса сохраняются для повторного подключения
                     # источника (без переобхода). Активная область изменилась —
-                    # пересчитываем только активные счётчики.
-                    try:
-                        STORE.refresh_stats()
-                    except sqlite3.Error:
-                        STORE._stats = None
+                    # пересчитываем счётчики в фоне (пустой список — сразу 0).
+                    if not STORE.list("sources"):
+                        STORE.zero_stats()
+                    else:
+                        STORE.refresh_stats_async()
                 if table == "excludes" and removed:
                     STORE.clear_dir_hashes()  # M5
                 return self._json(200, {"ok": True, "removed": removed})
@@ -2898,6 +3004,7 @@ class Handler(BaseHTTPRequestHandler):
                 log("ВНИМАНИЕ: индекс не очищен (%s) — деградация в память" % e)
                 STORE._fallback_memory()
             STORE.zero_stats()
+            STORE.refresh_stats_async()  # если фоновый подсчёт был в полёте
             STORE._db_check = None  # прежний результат проверки неактуален
             # M1: старые результаты и задачи недействительны вместе с
             # индексом — иначе экспорт и loadState показывают устаревшее
@@ -2949,9 +3056,10 @@ class Handler(BaseHTTPRequestHandler):
             base = t["kind"].split("_", 1)[1]
             with _TASKS_LOCK:
                 # H8: единый writer-guard — resume меняет индекс, поэтому
-                # запрещён при ЛЮБОЙ выполняющейся задаче
-                if any(x["state"] == "running" for x in TASKS.values()):
-                    return self._err(409, "индекс занят: выполняется поиск")
+                # запрещён при ЛЮБОЙ выполняющейся задаче или обновлении
+                if any(x["state"] == "running" for x in TASKS.values()) \
+                        or _UPDATE_LOCK.locked():
+                    return self._err(409, "индекс занят: выполняется поиск или обновление")
             rec = STORE.get_paused(base)
             if rec is None:
                 return self._err(409, "черновик задачи утрачен — запустите заново")
@@ -3006,8 +3114,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, "черновик повреждён")
             with _TASKS_LOCK:
                 # H8: единый writer-guard — проверка и создание атомарны
-                if any(x["state"] == "running" for x in TASKS.values()):
-                    return self._err(409, "индекс занят: выполняется поиск")
+                if any(x["state"] == "running" for x in TASKS.values()) \
+                        or _UPDATE_LOCK.locked():
+                    return self._err(409, "индекс занят: выполняется поиск или обновление")
                 t = _create_task_locked(kind)
             ck = payload.get("ckpt")
             ck = ck if isinstance(ck, dict) else None  # ревью: ckpt не-словарь → заново
@@ -3107,7 +3216,8 @@ class Handler(BaseHTTPRequestHandler):
                 "tasks": tasks, "drafts": drafts,
                 "index": {"files": stats["files"], "dirs": stats["dirs"],
                           "last_walk": STORE.get_meta("last_walk"),
-                          "walk_incomplete": bool(STORE.get_meta("walk_incomplete"))}}
+                          "walk_incomplete": bool(STORE.get_meta("walk_incomplete")),
+                          "stats_pending": STORE.stats_pending()}}
 
     def _index_verify(self):
         if _any_running():
@@ -3348,8 +3458,9 @@ class Handler(BaseHTTPRequestHandler):
         sources = STORE.list("sources")
         excludes = STORE.list("excludes")
         with _TASKS_LOCK:
-            if any(t["state"] == "running" for t in TASKS.values()):
-                return self._err(409, "индекс занят: выполняется задача — дождитесь завершения")
+            if any(t["state"] == "running" for t in TASKS.values()) \
+                    or _UPDATE_LOCK.locked():
+                return self._err(409, "индекс занят: выполняется задача или обновление — дождитесь завершения")
             task = _create_task_locked("move_check")
             task["upload"] = up
             task["hash_mb"] = mb
@@ -3381,8 +3492,9 @@ class Handler(BaseHTTPRequestHandler):
             if not up or up.get("upload_id") != checked.get("upload_id"):
                 return self._err(409, "загруженный файл изменился — проверьте файл заново")
             with _TASKS_LOCK:
-                if any(t["state"] == "running" for t in TASKS.values()):
-                    return self._err(409, "индекс занят: выполняется задача — дождитесь завершения")
+                if any(t["state"] == "running" for t in TASKS.values()) \
+                        or _UPDATE_LOCK.locked():
+                    return self._err(409, "индекс занят: выполняется задача или обновление — дождитесь завершения")
                 task = _create_task_locked("move_exec")
                 task["plan"] = plan
                 task["fn"] = _move_exec_task
@@ -3424,9 +3536,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "kind должен быть file или dir")
         with _TASKS_LOCK:
             # H8: единый writer-guard — пока идёт ЛЮБАЯ задача (любой
-            # вкладки), индекс изменяется; параллельный старт запрещён
-            if any(t["state"] == "running" for t in TASKS.values()):
-                return self._err(409, "индекс занят: выполняется поиск — дождитесь завершения")
+            # вкладки) или обновление кода, индекс изменять нельзя
+            if any(t["state"] == "running" for t in TASKS.values()) \
+                    or _UPDATE_LOCK.locked():
+                return self._err(409, "индекс занят: выполняется поиск или обновление — дождитесь завершения")
         sources = STORE.list("sources")
         excludes = STORE.list("excludes")
         if not sources:
@@ -3487,8 +3600,9 @@ class Handler(BaseHTTPRequestHandler):
 
         with _TASKS_LOCK:
             # H8: повторная проверка под той же блокировкой, что и создание
-            if any(t["state"] == "running" for t in TASKS.values()):
-                return self._err(409, "индекс занят: выполняется поиск — дождитесь завершения")
+            if any(t["state"] == "running" for t in TASKS.values()) \
+                    or _UPDATE_LOCK.locked():
+                return self._err(409, "индекс занят: выполняется поиск или обновление — дождитесь завершения")
             task = _create_task_locked("scan_" + kind)
         task["params"] = params
         task["refresh_only"] = refresh_only

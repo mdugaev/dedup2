@@ -88,6 +88,7 @@ async function loadState() {
   state.index = st.index || state.index;
   state.code_mtime = st.code_mtime || 0;
   state.bootId = st.boot_id || null;
+  if (state.index.stats_pending) scheduleStatsRefresh();
   $("ver-line").textContent = "Запущена версия " + st.version + " от " +
     fmtDate(st.code_mtime) + " (" + (st.code_path || "") + ")";
   if ($("exports-dir")) $("exports-dir").textContent = st.exports_dir || "";
@@ -133,6 +134,21 @@ function applySettings(settings) {
   $("dir-ignore-names").checked = !!(settings.dir || {}).ignore_names;
 }
 
+let statsTimer = null;
+
+function scheduleStatsRefresh() {
+  if (statsTimer) return;
+  statsTimer = setTimeout(async () => {
+    statsTimer = null;
+    try {
+      const st = await api("/api/state");
+      state.index = st.index || state.index;
+      renderFresh();
+      if (state.index.stats_pending) scheduleStatsRefresh();
+    } catch (e) { /* повторим при следующем действии */ }
+  }, 800);
+}
+
 // Пометка свежести индекса
 function renderFresh() {
   for (const kind of ["file", "dir"]) {
@@ -154,7 +170,9 @@ function renderFresh() {
     }
     box.hidden = false;
     box.className = "hint";
-    box.textContent = `Индекс по активным источникам: ${ix.files} файлов, ${ix.dirs} каталогов; обход от ${fmtDate(ix.last_walk)}. ` +
+    box.textContent = `Индекс по активным источникам: ${ix.files} файлов, ${ix.dirs} каталогов` +
+      (ix.stats_pending ? " (счётчики обновляются…)" : "") +
+      `; обход от ${fmtDate(ix.last_walk)}. ` +
       "Новые файлы не учтены — «Обновить индекс» (хэши не пересчитывает). " +
       "Строки отключённых источников сохраняются в базе для повторного подключения.";
   }

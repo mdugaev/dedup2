@@ -853,6 +853,123 @@ class TestMove(unittest.TestCase):
 
     # ---- частичные ошибки, batch error, сервисные файлы, RO ----
 
+    def test_execute_rechecks_originals_before_move(self):
+        # три группы; после проверки оригинал 1 удалён, оригинал 2 изменён
+        # (размер/mtime те же, изменён ctime) — эти объекты не перемещаются,
+        # третья группа перемещается штатно (частичное продолжение)
+        fs = []
+        for i, seed in ((1, 61), (2, 62), (3, 63)):
+            name = "f%d.bin" % i
+            o = os.path.join(self.src, "a%d" % i, name)
+            m = os.path.join(self.src, "b%d" % i, name)
+            mk(o, big(seed))
+            mk(m, big(seed))
+            fs.append((o, m))
+        self.add_source()
+        self.scan()
+        _raw, rows = self.export()
+        marks = {m: "1" for _o, m in fs}
+        rep = self.check_xlsx(self.make_marked(rows, marks))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"], rep)
+        o1, m1 = fs[0]
+        o2, m2 = fs[1]
+        o3, m3 = fs[2]
+        os.remove(o1)
+        with open(o2, "wb") as f:
+            f.write(big(99))  # тот же размер, другое содержимое
+        os.utime(o2, (T, T))  # mtime восстановлен; ctime изменился
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual([x["path"] for x in res["moved"]], [m3], res)
+        failed = {x["path"]: x["reason"] for x in res["failed"]}
+        self.assertEqual(set(failed), {m1, m2})
+        self.assertIn("оригинал исчез после проверки", failed[m1])
+        self.assertIn("оригинал изменился после проверки", failed[m2])
+        self.assertTrue(os.path.isfile(m1) and os.path.isfile(m2))
+        self.assertFalse(os.path.exists(m3))
+        code, hist = self.req("GET", "/api/history")
+        statuses = {e["source_path"]: e["status"] for e in hist["events"]}
+        self.assertEqual(statuses[m1], "error")
+        self.assertEqual(statuses[m2], "error")
+        self.assertEqual(statuses[m3], "moved")
+
+    def test_execute_rechecks_dir_subtree_after_check(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 46)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 46)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        # меняем файл глубоко в подкаталоге: mtime корня Album не меняется
+        mk(os.path.join(a, "sub", "new_deep.txt"), b"new")
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 0, res)
+        self.assertEqual(len(res["failed"]), 1, res)
+        self.assertIn("состав каталога изменился после проверки",
+                      res["failed"][0]["reason"])
+        self.assertTrue(os.path.isdir(a))
+        self.assertTrue(os.path.isdir(b))
+
+    def test_execute_rechecks_original_dir_subtree(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 47)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 47)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        _raw, rows = self.export("dir")
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        # меняем состав непомеченного оригинала b (глубоко внутри)
+        mk(os.path.join(b, "sub", "new_deep.txt"), b"new")
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 0, res)
+        self.assertIn("состав оригинала изменился после проверки",
+                      res["failed"][0]["reason"])
+        self.assertTrue(os.path.isdir(a))
+
+    def test_shared_strings_corruption_is_blocking_xlsx_error(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(64))
+        mk(b, big(64))
+        self.add_source()
+        self.scan()
+        good = xlsx_io.write_workbook(
+            move_engine.export_headers("file", False),
+            [["1", a, "", "", "", "e:r1"]])
+        bad = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(good)) as zin, \
+                zipfile.ZipFile(bad, "w") as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr("xl/sharedStrings.xml", "<sst><si><t>broken")
+        parsed = xlsx_io.extract_marks(bad.getvalue())
+        self.assertTrue(parsed.get("error"))
+        self.assertIn("sharedStrings", parsed["error"])
+        rep = self.check_xlsx(bad.getvalue())
+        self.assertTrue(rep["blocking"])
+        self.assertTrue(any(e["code"] == "xlsx" for e in rep["errors"]))
+
+    def test_append_log_handles_partial_writes(self):
+        d = os.path.join(self.case, "logdir")
+        os.makedirs(d)
+        line = "длинная строка журнала — " + "x" * 500
+        orig_write = move_engine.os.write
+        calls = []
+
+        def partial_write(fd, data):
+            calls.append(len(data))
+            return orig_write(fd, bytes(data[:17]))
+
+        move_engine.os.write = partial_write
+        try:
+            move_engine._append_log_file(d, line)
+        finally:
+            move_engine.os.write = orig_write
+        self.assertGreater(len(calls), 1)
+        raw = open(os.path.join(d, move_engine.SERVICE_LOG), "rb").read()
+        self.assertIn(line, raw.decode("utf-8-sig"))
+
     def test_partial_failure_continues_and_logs_error(self):
         # два файла в разных папках, один rename искусственно падает
         a1 = os.path.join(self.src, "a1", "f.bin")

@@ -507,11 +507,11 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
 
     # ---- проверки путей и диска ----
     target_infos = []
-    missing_marked = []
     kept_by_group = {gid: [r for r in groups[gid]
                            if r["row_id"] not in marked_ids] for gid in affected}
     originals_by_group = {gid: [r["path"] for r in kept_by_group[gid]]
                           for gid in affected}
+    original_fps = {gid: {} for gid in affected}
     for gid in affected:
         for row in kept_by_group[gid]:
             p = row["path"]
@@ -527,6 +527,24 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                      % p, path=p)
             elif lerr:
                 _err(errors, "original_type", lerr, path=p)
+            else:
+                fp = {
+                    "path": p, "kind": kind, "dev": st.st_dev, "ino": st.st_ino,
+                    "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                    "ctime_ns": st.st_ctime_ns,
+                }
+                if kind == "dir":
+                    try:
+                        sig, serr = sig_disk_fn(p, excluded)
+                    except OSError:
+                        sig, serr = None, "unreadable"
+                    if serr is not None or sig is None:
+                        _err(errors, "original_dir_unreadable",
+                             "не удалось прочитать состав оригинала: %s" % p,
+                             path=p)
+                        continue
+                    fp["dir_sig"] = sig_digest(sig)
+                original_fps[gid][p] = fp
 
     for row in marked_rows:
         p = row["path"]
@@ -536,7 +554,6 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
             continue
         st, lerr = _lstat_checked(p, kind, "помеченный объект")
         if lerr == "missing":
-            missing_marked.append(p)
             _warn(warnings, "missing_marked",
                   "помеченный объект не найден и исключён из плана: %s" % p,
                   row_id=row["row_id"], path=p, group_id=row.get("group_id"))
@@ -544,6 +561,7 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         if lerr:
             _err(errors, "target_type", lerr, row_id=row["row_id"], path=p)
             continue
+        dir_sig_now = None
         if kind == "file":
             changed = False
             if row.get("size") is not None and st.st_size != int(row["size"]):
@@ -578,7 +596,8 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                      "не удалось прочитать состав каталога: %s" % p,
                      row_id=row["row_id"], path=p)
                 continue
-            if sig_digest(sig) != expect:
+            dir_sig_now = sig_digest(sig)
+            if dir_sig_now != expect:
                 _err(errors, "dir_changed",
                      "состав помеченного каталога изменился с момента экспорта: %s" % p,
                      row_id=row["row_id"], path=p)
@@ -587,6 +606,7 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
             "row": row, "path": p, "source": src,
             "dev": st.st_dev, "ino": st.st_ino,
             "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "ctime_ns": st.st_ctime_ns, "dir_sig": dir_sig_now,
             "kind": kind,
         })
 
@@ -728,8 +748,13 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
             "kind": kind, "source": tinfo["source"],
             "dev": tinfo["dev"], "ino": tinfo["ino"],
             "size": tinfo["size"], "mtime_ns": tinfo["mtime_ns"],
+            "ctime_ns": tinfo["ctime_ns"], "dir_sig": tinfo.get("dir_sig"),
             "group_id": gid,
             "originals": originals_by_group.get(gid, []),
+            "original_checks": [
+                original_fps[gid][op] for op in originals_by_group.get(gid, [])
+                if op in original_fps[gid]
+            ],
             "warnings": tw,
         })
     return finish(False)
@@ -935,7 +960,12 @@ def _append_log_file(bin_root, line):
         data = (line + "\r\n").encode("utf-8")
         if size == 0:
             data = b"\xef\xbb\xbf" + data
-        os.write(fd, data)
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("не удалось записать строку в %s" % path)
+            view = view[n:]
         try:
             os.fsync(fd)
         except OSError:
@@ -983,8 +1013,13 @@ def _log_event(bin_root, store, ev, line, log_fn=None):
     _history_event(store, ev, log_fn)
 
 
-def execute_moves(task, store, plan, log_fn=None, now=None):
-    """Выполнить проверенный план: только rename в корзину; ничего не удалять."""
+def execute_moves(task, store, plan, log_fn=None, now=None,
+                  sig_disk_fn=None, excluded=None):
+    """Выполнить проверенный план: только rename в корзину; ничего не удалять.
+    Непосредственно перед каждым rename повторно проверяются цель (включая
+    ctime и состав каталога) и все непомеченные оригиналы группы: если
+    оригинал исчез/изменился — этот объект не перемещается, ошибка пишется
+    в историю, остальные продолжаются."""
     now = now or time.time()
     if log_fn is None:
         log_fn = lambda _m: None
@@ -1077,8 +1112,63 @@ def execute_moves(task, store, plan, log_fn=None, now=None):
                 reason = "тип объекта изменился после проверки"
             elif (st.st_dev != t.get("dev") or st.st_ino != t.get("ino")
                   or st.st_size != t.get("size")
-                  or st.st_mtime_ns != t.get("mtime_ns")):
+                  or st.st_mtime_ns != t.get("mtime_ns")
+                  or (t.get("ctime_ns") is not None
+                      and st.st_ctime_ns != t.get("ctime_ns"))):
                 reason = "объект изменился после проверки"
+        # непомеченные оригиналы группы должны остаться на месте и не измениться
+        if reason is None:
+            for oc in t.get("original_checks") or []:
+                op = oc["path"]
+                try:
+                    ost = os.lstat(op)
+                except OSError as e:
+                    if e.errno == errno.ENOENT:
+                        reason = "оригинал исчез после проверки: %s" % op
+                    else:
+                        reason = "нет доступа к оригиналу после проверки: %s" % op
+                    break
+                if stat.S_ISLNK(ost.st_mode) or \
+                        (oc.get("kind") == "dir" and not stat.S_ISDIR(ost.st_mode)) or \
+                        (oc.get("kind") == "file" and not stat.S_ISREG(ost.st_mode)):
+                    reason = "тип оригинала изменился после проверки: %s" % op
+                    break
+                if (ost.st_dev != oc.get("dev") or ost.st_ino != oc.get("ino")
+                        or ost.st_size != oc.get("size")
+                        or ost.st_mtime_ns != oc.get("mtime_ns")
+                        or (oc.get("ctime_ns") is not None
+                            and ost.st_ctime_ns != oc.get("ctime_ns"))):
+                    reason = "оригинал изменился после проверки: %s" % op
+                    break
+                if oc.get("kind") == "dir" and oc.get("dir_sig"):
+                    if sig_disk_fn is None:
+                        reason = "нет функции проверки состава оригинала: %s" % op
+                        break
+                    try:
+                        osig, oserr = sig_disk_fn(op, excluded)
+                    except OSError:
+                        osig, oserr = None, "unreadable"
+                    if oserr is not None or osig is None:
+                        reason = "не удалось перечитать состав оригинала: %s" % op
+                        break
+                    if sig_digest(osig) != oc["dir_sig"]:
+                        reason = "состав оригинала изменился после проверки: %s" % op
+                        break
+        # для каталога заново сверяем состав всего поддерева
+        if reason is None and kind == "dir":
+            expected_sig = t.get("dir_sig")
+            if expected_sig:
+                if sig_disk_fn is None:
+                    reason = "нет функции повторной проверки состава каталога"
+                else:
+                    try:
+                        sig, serr = sig_disk_fn(src, excluded)
+                    except OSError:
+                        sig, serr = None, "unreadable"
+                    if serr is not None or sig is None:
+                        reason = "не удалось перечитать состав каталога после проверки"
+                    elif sig_digest(sig) != expected_sig:
+                        reason = "состав каталога изменился после проверки"
         if reason is None:
             rel = os.path.relpath(src, t["source"])
             if rel.startswith(".."):
