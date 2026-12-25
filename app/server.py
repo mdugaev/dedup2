@@ -356,6 +356,8 @@ class Store:
         self._conn = None
         self._path = None
         self._stats = None  # кэш счётчиков; None — ещё не считали
+        self._gen = None     # глобальная версия индекса (P1-03)
+        self._mut = 0        # счётчик мутаций индекса в процессе
         self._db_check = None  # проверка целостности после аварии (startup_db_check)
         try:
             d = os.path.dirname(path)
@@ -404,6 +406,10 @@ class Store:
                     "status TEXT, item_type TEXT, source_path TEXT, dest_path TEXT, "
                     "originals TEXT, warnings TEXT, reason TEXT, source_root TEXT, "
                     "export_id TEXT, row_id TEXT, log_written INTEGER)")
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS move_runs ("
+                    "id TEXT PRIMARY KEY, ts REAL, batch_id TEXT, plan TEXT, "
+                    "state TEXT, finished REAL)")
         except (OSError, sqlite3.Error) as e:
             log("ВНИМАНИЕ: база %s недоступна (%s) — настройки не будут сохраняться" % (path, e))
             self._fallback_memory()
@@ -452,6 +458,8 @@ class Store:
         self._stats_refreshing = False
         self._stats_dirty = False
         self._stats_epoch = 0
+        self._gen = None
+        self._mut = 0
         self._db_check = None
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         with self._conn:
@@ -478,6 +486,10 @@ class Store:
                 "status TEXT, item_type TEXT, source_path TEXT, dest_path TEXT, "
                 "originals TEXT, warnings TEXT, reason TEXT, source_root TEXT, "
                 "export_id TEXT, row_id TEXT, log_written INTEGER)")
+            self._conn.execute(
+                "CREATE TABLE move_runs ("
+                "id TEXT PRIMARY KEY, ts REAL, batch_id TEXT, plan TEXT, "
+                "state TEXT, finished REAL)")
 
     def _ensure_schema(self):
         """Идемпотентная миграция: БД, созданной старой версией, могут не
@@ -546,6 +558,10 @@ class Store:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS ix_dirs_parent "
                 "ON dirs (parent_path)")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS move_runs ("
+                "id TEXT PRIMARY KEY, ts REAL, batch_id TEXT, plan TEXT, "
+                "state TEXT, finished REAL)")
             self._conn.commit()
             ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
             if ver < 1:  # M9: версия схемы (текущая — 2)
@@ -664,6 +680,7 @@ class Store:
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (path, name, size, mtime, mtime_ns, now, ctime_ns, ino, dev,
                  _parent_of(path)))
+            self._mut += 1
             self._conn.commit()  # M1: каждая мутация долговечна сама по себе
             return row is not None
 
@@ -675,11 +692,14 @@ class Store:
             self._conn.execute(
                 "UPDATE files SET ctime_ns = ?, ino = ?, dev = ? WHERE path = ?",
                 (ctime_ns, ino, dev, path))
+            self._mut += 1
             self._conn.commit()
 
     def delete_file(self, path):
         with self._lock:
-            self._conn.execute("DELETE FROM files WHERE path = ?", (path,))
+            cur = self._conn.execute("DELETE FROM files WHERE path = ?", (path,))
+            if cur.rowcount > 0:
+                self._mut += 1
             self._conn.commit()
 
     def set_file_hash(self, path, h, mb, now):
@@ -688,6 +708,7 @@ class Store:
                 "UPDATE files SET hash = ?, hash_mb = ?, hash_scheme = ?, "
                 "updated = ? WHERE path = ?",
                 (h, mb, HASH_SCHEME, now, path))
+            self._mut += 1
             self._conn.commit()
 
     def get_file(self, path):
@@ -713,6 +734,7 @@ class Store:
                 "INSERT OR REPLACE INTO dirs (path, name, mtime, meta, updated, "
                 "parent_path) VALUES (?,?,?,?,?,?)",
                 (path, name, mtime, meta, now, _parent_of(path)))
+            self._mut += 1
             self._conn.commit()
             return True
 
@@ -720,12 +742,14 @@ class Store:
         with self._lock:
             self._conn.execute("UPDATE dirs SET dsig = ? WHERE path = ?",
                                (dsig, path))
+            self._mut += 1
             self._conn.commit()
 
     def set_dir_nsig(self, path, nsig):
         with self._lock:
             self._conn.execute("UPDATE dirs SET nsig = ? WHERE path = ?",
                                (nsig, path))
+            self._mut += 1
             self._conn.commit()
 
     def _backfill_parent_path(self):
@@ -789,6 +813,7 @@ class Store:
                 if nxt == p:
                     break
                 p = nxt
+            self._mut += 1
             self._conn.commit()
 
     def _rebuild_dir_sig(self, d):
@@ -850,12 +875,14 @@ class Store:
                 if nxt == p:
                     break
                 p = nxt
+            self._mut += 1
             self._conn.commit()
 
     def set_dir_agg(self, path, size, count):
         with self._lock:
             self._conn.execute(
                 "UPDATE dirs SET size = ?, count = ? WHERE path = ?", (size, count, path))
+            self._mut += 1
             self._conn.commit()
 
     def set_dir_hash(self, path, h, mb, now):
@@ -864,6 +891,7 @@ class Store:
                 "UPDATE dirs SET hash = ?, hash_mb = ?, hash_scheme = ?, "
                 "updated = ? WHERE path = ?",
                 (h, mb, HASH_SCHEME, now, path))
+            self._mut += 1
             self._conn.commit()
 
     def get_dir(self, path):
@@ -883,6 +911,7 @@ class Store:
         with self._lock:
             self._conn.execute("UPDATE dirs SET read_ok = ? WHERE path = ?",
                                (ok, path))
+            self._mut += 1
             self._conn.commit()
 
     def set_dir_agg_sig(self, path, size, count, dsig, nsig, read_ok):
@@ -894,6 +923,7 @@ class Store:
                 "UPDATE dirs SET size = ?, count = ?, dsig = ?, nsig = ?, "
                 "read_ok = ? WHERE path = ?",
                 (size, count, dsig, nsig, read_ok, path))
+            self._mut += 1
             self._conn.commit()
 
     def get_dir_agg(self, path):
@@ -921,6 +951,7 @@ class Store:
         """Удалить запись и всё содержимое (рекурсивно) из индекса."""
         with self._lock:
             self._drop_subtree_locked(path)
+            self._mut += 1
             self._conn.commit()
 
     def sweep_dir(self, dirpath, seen_files, seen_dirs):
@@ -952,18 +983,28 @@ class Store:
                 self._conn.executemany("DELETE FROM files WHERE path = ?", gone)
             # каталоги: то же; отсутствующие удаляются вместе с поддеревом
             keep_d = set(seen_dirs)
+            dropped = 0
             for (gp,) in self._conn.execute(sel_d, args).fetchall():
                 if gp not in keep_d:
                     self._drop_subtree_locked(gp)
+                    dropped += 1
+            if gone or dropped:
+                self._mut += 1
             self._conn.commit()
             return len(gone)
 
     def clear_index(self):
         with self._lock:
+            g = self._gen_locked() + 1
             self._conn.execute("DELETE FROM files")
             self._conn.execute("DELETE FROM dirs")
             self._conn.execute("DELETE FROM index_meta")
             self._conn.execute("DELETE FROM paused_jobs")  # M11: черновики ссылаются на индекс
+            self._gen = g
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?,?)",
+                ("index_generation", str(g)))
+            self._mut += 1
             self._conn.commit()
 
     def clear_dir_hashes(self):
@@ -975,6 +1016,7 @@ class Store:
         with self._lock:
             self._conn.execute("UPDATE dirs SET hash = NULL, hash_mb = NULL, "
                                "hash_scheme = NULL, nsig = NULL")
+            self._mut += 1
             self._conn.commit()
 
     # ---- история перемещений (зеркало !DEDUP-LOG.txt) ----
@@ -1019,6 +1061,49 @@ class Store:
             })
         return out
 
+    # ---- журнал запусков перемещения (P1-02: восстановление после сбоя) ----
+
+    def move_run_start(self, run_id, batch_id, plan):
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO move_runs "
+                "(id, ts, batch_id, plan, state, finished) "
+                "VALUES (?,?,?,?,?,NULL)",
+                (run_id, time.time(), batch_id,
+                 json.dumps(plan, ensure_ascii=False), "running"))
+            self._conn.commit()
+
+    def move_run_finish(self, run_id, state="finished"):
+        with self._lock:
+            self._conn.execute(
+                "UPDATE move_runs SET state = ?, finished = ? WHERE id = ?",
+                (state, time.time(), run_id))
+            self._conn.commit()
+
+    def open_move_runs(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, ts, batch_id, plan FROM move_runs "
+                "WHERE state = 'running' ORDER BY ts").fetchall()
+        out = []
+        for rid, ts, batch_id, plan in rows:
+            try:
+                plan_d = json.loads(plan) if plan else {}
+            except (TypeError, ValueError):
+                plan_d = {}
+            if not isinstance(plan_d, dict):
+                plan_d = {}
+            out.append({"id": rid, "ts": ts, "batch_id": batch_id,
+                        "plan": plan_d})
+        return out
+
+    def history_has_moved(self, batch_id, source_path):
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT 1 FROM move_history WHERE batch_id = ? AND source_path = ? "
+                "AND status = 'moved' LIMIT 1", (batch_id, source_path)).fetchone()
+            return bool(r)
+
     def set_meta(self, key, value):
         self._exec("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?,?)",
                    (key, json.dumps(value)))
@@ -1028,6 +1113,133 @@ class Store:
             r = self._conn.execute(
                 "SELECT value FROM index_meta WHERE key = ?", (key,)).fetchone()
             return json.loads(r[0]) if r else None
+
+    def _gen_locked(self):
+        if self._gen is None:
+            r = self._conn.execute(
+                "SELECT value FROM index_meta WHERE key = 'index_generation'"
+            ).fetchone()
+            try:
+                self._gen = int(r[0]) if r else 0
+            except (TypeError, ValueError, OverflowError):
+                self._gen = 0
+        return self._gen
+
+    def index_generation(self):
+        """P1-03: единая версия индекса. Любое изменение индекса
+        увеличивает её; результаты поиска запоминают версию и становятся
+        устаревшими, если версия разошлась."""
+        with self._lock:
+            return self._gen_locked()
+
+    def bump_index_generation(self):
+        with self._lock:
+            g = self._gen_locked() + 1
+            self._gen = g
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?,?)",
+                ("index_generation", str(g)))
+            self._conn.commit()
+            return g
+
+    def index_mutation_seq(self):
+        with self._lock:
+            return self._mut
+
+    def apply_removed_paths(self, items, now=None):
+        """P2-02: убрать перемещённые объекты из индекса и точечно
+        обновить родителей (meta/mtime/размеры/подписи) по индексу, без
+        повторного рекурсивного обхода диска. items — [(path, kind)]."""
+        now = now or time.time()
+        with self._lock:
+            parents = {}
+            for path, kind in items:
+                p = str(path).rstrip("/")
+                if kind == "dir":
+                    self._drop_subtree_locked(p)
+                else:
+                    self._conn.execute("DELETE FROM files WHERE path = ?", (p,))
+                parent = _parent_of(p)
+                if parent:
+                    parents.setdefault(parent, set()).add(os.path.basename(p))
+            affected = set()
+            for parent, names in parents.items():
+                row = self._conn.execute(
+                    "SELECT meta, mtime FROM dirs WHERE path = ?",
+                    (parent,)).fetchone()
+                if row is None:
+                    continue
+                try:
+                    meta = json.loads(row[0]) if row[0] else []
+                except (TypeError, ValueError):
+                    meta = []
+                newmeta = [e for e in meta
+                           if not (isinstance(e, list) and e and e[0] in names)]
+                try:
+                    pm = int(os.stat(parent).st_mtime)
+                except OSError:
+                    pm = row[1]
+                if newmeta != meta or pm != row[1]:
+                    self._conn.execute(
+                        "UPDATE dirs SET meta = ?, mtime = ?, updated = ? "
+                        "WHERE path = ?",
+                        (json.dumps(newmeta, ensure_ascii=False), pm, now, parent))
+                    # mtime изменившегося каталога в meta его родителя
+                    gp = _parent_of(parent)
+                    if gp:
+                        grow = self._conn.execute(
+                            "SELECT meta FROM dirs WHERE path = ?", (gp,)).fetchone()
+                        if grow is not None:
+                            try:
+                                gmeta = json.loads(grow[0]) if grow[0] else []
+                            except (TypeError, ValueError):
+                                gmeta = []
+                            gname = os.path.basename(parent)
+                            changed_g = False
+                            for e in gmeta:
+                                if (isinstance(e, list) and len(e) >= 4
+                                        and e[0] == gname and e[1] == "d"
+                                        and e[3] != pm):
+                                    e[3] = pm
+                                    changed_g = True
+                            if changed_g:
+                                self._conn.execute(
+                                    "UPDATE dirs SET meta = ?, updated = ? "
+                                    "WHERE path = ?",
+                                    (json.dumps(gmeta, ensure_ascii=False),
+                                     now, gp))
+                cur = parent
+                while cur:
+                    if self._conn.execute(
+                            "SELECT 1 FROM dirs WHERE path = ?", (cur,)).fetchone():
+                        affected.add(cur)
+                    nxt = _parent_of(cur)
+                    if not nxt:
+                        break
+                    cur = nxt
+            if affected:
+                order = sorted(affected,
+                               key=lambda x: x.count("/"), reverse=True)
+                for d in order:
+                    r = self._conn.execute(
+                        "SELECT COALESCE(SUM(size),0), COUNT(*) FROM files "
+                        "WHERE parent_path = ?", (d,)).fetchone()
+                    sz, cnt = r[0], r[1]
+                    r = self._conn.execute(
+                        "SELECT COALESCE(SUM(size),0), COALESCE(SUM(count),0) "
+                        "FROM dirs WHERE parent_path = ?", (d,)).fetchone()
+                    sz += r[0]
+                    cnt += r[1]
+                    self._conn.execute(
+                        "UPDATE dirs SET size = ?, count = ?, updated = ?, "
+                        "hash = NULL, hash_mb = NULL, hash_scheme = NULL, "
+                        "dsig = NULL, nsig = NULL WHERE path = ?",
+                        (sz, cnt, now, d))
+                for d in order:
+                    self._rebuild_dir_sig(d)
+            if items:
+                self._mut += 1
+            self._conn.commit()
 
     def index_stats(self):
         """Счётчики индекса без полного COUNT(*) в запросах: кэш
@@ -1275,6 +1487,15 @@ def fast_file_hash(path, prefix=ONE_MB, check=None):
 # ---------------------------------------------------------------------------
 
 def walk_index(sources, excludes, st, cancel, local=False):
+    """Обход индекса + P1-03: любое изменение индекса увеличивает его
+    глобальную версию — результаты обеих вкладок становятся устаревшими."""
+    try:
+        return _walk_index(sources, excludes, st, cancel, local=local)
+    finally:
+        STORE.bump_index_generation()
+
+
+def _walk_index(sources, excludes, st, cancel, local=False):
     """Метаданные-обход источников: обновляет индекс файлов и каталогов.
     Хэши НЕ считаются — только размер/время/состав каталогов, датовая
     подпись dsig (C1) и безымянная подпись nsig (имена+размеры вложенных,
@@ -2147,6 +2368,7 @@ def scan_task(t):
     if t["cancel"].is_set():
         raise Cancelled()
     _mark_incomplete(kind, res, use_hash, cancel=t["cancel"])
+    res["index_generation"] = STORE.index_generation()
     return res
 
 
@@ -2247,6 +2469,16 @@ def _current_hash(p, tab, mb, st, cancel, excluded):
 
 
 def verify_index(tab, groups, mb, use_date=False):
+    """Сверка с диском + P1-03: изменения индекса увеличивают его версию."""
+    seq0 = STORE.index_mutation_seq()
+    try:
+        return _verify_index(tab, groups, mb, use_date=use_date)
+    finally:
+        if STORE.index_mutation_seq() != seq0:
+            STORE.bump_index_generation()
+
+
+def _verify_index(tab, groups, mb, use_date=False):
     """Точечная сверка найденных групп с диском и переоценка членства (C2):
     после обновления статусов каждый член получает текущий хэш при N МБ
     (пересчёт принудителен — хэши при разном N и устаревшие хэши
@@ -2454,10 +2686,23 @@ _task_seq = 0
 #   stale=True — после refresh_only: результат прежнего поиска, индекс уже
 #   другой (M6/M7)
 LAST_RESULTS = {"file": {"scan": None, "verify": None, "params": None,
-                         "stale": False},
+                         "stale": False, "generation": None},
                 "dir":  {"scan": None, "verify": None, "params": None,
-                         "stale": False}}
+                         "stale": False, "generation": None}}
 _LAST_LOCK = threading.Lock()
+
+
+def _slot_stale(slot, cur_gen=None):
+    """P1-03: результат устарел, если индекс изменился после его
+    построения (глобальная версия) или выставлена явная пометка."""
+    if not slot.get("scan"):
+        return False
+    if slot.get("stale"):
+        return True
+    if cur_gen is None:
+        cur_gen = STORE.index_generation()
+    gen = slot.get("generation")
+    return gen is not None and gen != cur_gen
 
 # L1: дефолты общих настроек (используются и при выдаче /api/state,
 # и сервером при отсутствии сохранённых значений)
@@ -2508,39 +2753,118 @@ def _move_check_task(t):
 
 
 def _refresh_index_after_moves(moved):
-    """Убрать перемещённые пути из индекса и обновить родителей/счётчики."""
+    """P2-02: убрать перемещённые пути из индекса и точечно обновить
+    родителей/предков без повторного обхода диска; P1-03: увеличить
+    версию индекса и пометить устаревшими результаты обеих вкладок."""
     if not moved:
         return
-    st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
-    cancel = threading.Event()
-    parents = set()
-    for m in moved:
-        p = m["path"]
-        try:
-            if m["kind"] == "dir":
-                STORE.drop_path(p)
-            else:
-                STORE.delete_file(p)
-            STORE.invalidate_ancestors(p)
-        except sqlite3.Error as e:
-            log("ВНИМАНИЕ: не удалось убрать %s из индекса: %s" % (p, e))
-        parents.add(os.path.dirname(p.rstrip("/")) or "/")
-    for parent in sorted(parents):
-        if parent == "/" or move_engine.is_service_path(parent):
-            continue
-        try:
-            if os.path.isdir(parent) and not os.path.islink(parent):
-                walk_index([parent], STORE.list("excludes"), st, cancel,
-                           local=True)
-                STORE.refresh_agg_chain(parent)
-        except Exception as e:
-            log("ВНИМАНИЕ: локальное обновление индекса %s не удалось: %s"
-                % (parent, e))
+    items = [(m["path"], m.get("kind") or "file") for m in moved]
+    try:
+        STORE.apply_removed_paths(items)
+    except sqlite3.Error as e:
+        log("ВНИМАНИЕ: не удалось обновить индекс после перемещения: %s" % e)
+    STORE.bump_index_generation()
     STORE.refresh_stats_async()  # счётчики активной области — в фоне
     with _LAST_LOCK:
         for k in LAST_RESULTS:
             if LAST_RESULTS[k].get("scan"):
                 LAST_RESULTS[k]["stale"] = True
+
+
+def recover_move_runs(store=None, log_fn=None):
+    """P1-02: завершение незавершённых партий перемещения после сбоя.
+    Для записи move_runs в состоянии running проверяет план: объекты,
+    которых нет в источнике, но есть в папке партии корзины, считаются
+    перемещёнными (даже если процесс упал до записи истории); им
+    дописываются история/журнал (если отсутствуют), обновляется
+    !DEDUP.txt и точечно индекс. Возвращает список восстановленных партий."""
+    store = store or STORE
+    log_fn = log_fn or log
+    recovered = []
+    try:
+        runs = store.open_move_runs()
+    except Exception as e:
+        log_fn("ВНИМАНИЕ: не удалось проверить незавершённые партии: %s" % e)
+        return recovered
+    for run in runs:
+        batch_id = run.get("batch_id")
+        plan = run.get("plan") if isinstance(run.get("plan"), dict) else {}
+        targets = plan.get("targets") if isinstance(plan.get("targets"), list) else []
+        moved = []
+        notes = {}
+        try:
+            for t in targets:
+                if not isinstance(t, dict):
+                    continue
+                src = t.get("path")
+                source = t.get("source")
+                kind = t.get("kind") or "file"
+                if not isinstance(src, str) or not isinstance(source, str):
+                    continue
+                if os.path.lexists(src):
+                    continue  # не перемещался
+                rel = os.path.relpath(src, source)
+                if rel.startswith(".."):
+                    continue
+                binp = os.path.join(source.rstrip("/"), move_engine.SERVICE_BIN)
+                dest = os.path.join(binp, batch_id, rel)
+                if not os.path.lexists(dest):
+                    continue
+                originals = list(t.get("originals") or [])
+                warnings = list(t.get("warnings") or [])
+                if not store.history_has_moved(batch_id, src):
+                    ts = time.time()
+                    ev = {"ts": ts, "batch_id": batch_id, "status": "moved",
+                          "item_type": kind, "source_path": src,
+                          "dest_path": dest, "originals": originals,
+                          "warnings": warnings, "reason": None,
+                          "source_root": source,
+                          "export_id": plan.get("export_id"),
+                          "row_id": t.get("row_id")}
+                    line = move_engine._log_line(
+                        ts, batch_id, "ПЕРЕМЕЩЁН", kind, src, dest,
+                        originals=originals, warnings=warnings)
+                    try:
+                        if os.path.isdir(binp):
+                            move_engine._append_log_file(binp, line)
+                            ev["log_written"] = True
+                        else:
+                            ev["log_written"] = False
+                    except OSError as e:
+                        ev["log_written"] = False
+                        ev["log_error"] = str(e)
+                    try:
+                        store.history_add(ev)
+                    except Exception as e:
+                        log_fn("ВНИМАНИЕ: история при восстановлении: %s" % e)
+                moved.append({"path": src, "dest": dest, "kind": kind,
+                              "originals": originals, "warnings": warnings})
+                note_dir = os.path.dirname(src)
+                notes.setdefault(note_dir, []).append({
+                    "name": os.path.basename(src),
+                    "type": "ПАПКА" if kind == "dir" else "ФАЙЛ",
+                    "dest": dest, "originals": originals})
+            if moved:
+                for nd, entries in notes.items():
+                    if not os.path.isdir(nd) or move_engine.is_service_path(nd):
+                        continue
+                    try:
+                        move_engine.update_dedup_note(nd, entries, time.time(),
+                                                      log_fn)
+                    except OSError as e:
+                        log_fn("ВНИМАНИЕ: не удалось обновить !DEDUP.txt в %s: %s"
+                               % (nd, e))
+                _refresh_index_after_moves(moved)
+            store.move_run_finish(run["id"], "recovered")
+            if moved:
+                log_fn("восстановлена партия %s после сбоя: перемещено %d"
+                       % (batch_id, len(moved)))
+            recovered.append({"id": run["id"], "batch_id": batch_id,
+                              "moved": moved})
+        except Exception as e:
+            log_fn("ВНИМАНИЕ: восстановление партии %s не удалось: %s"
+                   % (batch_id, e))
+    return recovered
 
 
 def _move_exec_task(t):
@@ -2688,10 +3012,12 @@ def _worker(fn, task):
                     t["result"] = None
         if is_scan and not task.get("refresh_only"):
             # M6: служебное обновление индекса не затирает последний результат
+            gen = STORE.index_generation()
             with _LAST_LOCK:
                 LAST_RESULTS[base]["scan"] = task["result"]
                 LAST_RESULTS[base]["params"] = task.get("params")
                 LAST_RESULTS[base]["stale"] = False
+                LAST_RESULTS[base]["generation"] = gen
             STORE.delete_paused(base)
         elif is_scan:
             # M6/M7: refresh_only только обновил индекс — прежний результат
@@ -3036,8 +3362,11 @@ class Handler(BaseHTTPRequestHandler):
                         return self._err(409, "индекс занят: выполняется поиск")
                     STORE.add(table, norm)
                     STORE.clear_dir_hashes()
+                    STORE.bump_index_generation()
                     return self._json(200, {"ok": True, "path": norm})
-                STORE.add(table, norm)
+                added = STORE.add(table, norm)
+                if added:
+                    STORE.bump_index_generation()
                 if table == "sources":
                     # активная область изменилась — счётчики пересчитаем
                     # в фоне, не блокируя ответ и интерфейс
@@ -3064,6 +3393,8 @@ class Handler(BaseHTTPRequestHandler):
                         STORE.refresh_stats_async()
                 if table == "excludes" and removed:
                     STORE.clear_dir_hashes()  # M5
+                if removed:
+                    STORE.bump_index_generation()
                 return self._json(200, {"ok": True, "removed": removed})
             return self._err(405, "метод не поддерживается")
 
@@ -3095,7 +3426,8 @@ class Handler(BaseHTTPRequestHandler):
             with _LAST_LOCK:
                 for k in LAST_RESULTS:
                     LAST_RESULTS[k] = {"scan": None, "verify": None,
-                                       "params": None, "stale": False}
+                                       "params": None, "stale": False,
+                                       "generation": None}
             return self._json(200, {"ok": True})
 
         m = re.fullmatch(r"/api/task/([\w-]+)", p)
@@ -3299,6 +3631,7 @@ class Handler(BaseHTTPRequestHandler):
                 "index": {"files": stats["files"], "dirs": stats["dirs"],
                           "last_walk": STORE.get_meta("last_walk"),
                           "walk_incomplete": bool(STORE.get_meta("walk_incomplete")),
+                          "generation": STORE.index_generation(),
                           "stats_pending": STORE.stats_pending()}}
 
     def _index_verify(self):
@@ -3438,11 +3771,12 @@ class Handler(BaseHTTPRequestHandler):
     def _export(self, kind):
         if kind not in ("file", "dir"):
             return self._err(400, "kind должен быть file или dir")
+        cur_gen = STORE.index_generation()
         with _LAST_LOCK:
             slot = LAST_RESULTS.get(kind) or {}
             scan = slot.get("scan")
             params = dict(slot.get("params") or {})
-            stale = bool(slot.get("stale"))
+            stale = _slot_stale(slot, cur_gen)
         if not scan:
             return self._err(400, "нет результата сканирования этой вкладки — сначала выполните поиск")
         ts = time.strftime("%Y%m%d-%H%M%S")
@@ -3537,7 +3871,8 @@ class Handler(BaseHTTPRequestHandler):
         snapshot = {
             "version": 1, "export_id": export_id, "created_at": time.time(),
             "exported_at": exported_at, "kind": kind, "params": params,
-            "stale": stale, "rows": snap_rows,
+            "stale": stale, "index_generation": cur_gen,
+            "rows": snap_rows,
         }
         try:
             move_engine.save_snapshot(STORE, snapshot)
@@ -3761,7 +4096,8 @@ class Handler(BaseHTTPRequestHandler):
             # результат — он остаётся и помечается устаревшим на клиенте
             if not refresh_only:
                 LAST_RESULTS[kind] = {"scan": None, "verify": None,
-                                      "params": params, "stale": False}
+                                      "params": params, "stale": False,
+                                      "generation": None}
         # M2: глобальные настройки — общий ключ, порог — по вкладке;
         # «Игнорировать имена папок» хранится только в настройке вкладки dir
         # M6: служебное обновление не сохраняет настройки пользователя
@@ -3804,6 +4140,10 @@ def main():
     LOG_PATH = os.environ.get("LOG_PATH") or \
         os.path.join(os.path.dirname(db_path) or ".", "dedup.log")
     STORE = Store(db_path)
+    try:
+        recover_move_runs()
+    except Exception as e:
+        log("ВНИМАНИЕ: восстановление незавершённых партий не удалось: %s" % e)
     port = int(os.environ.get("PORT") or 9000)
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     httpd.daemon_threads = True

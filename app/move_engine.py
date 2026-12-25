@@ -621,6 +621,16 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     report["kind"] = kind
     plan["kind"] = kind
     report["stale"] = bool(snap.get("stale"))
+    # P1-03: снимок помнит глобальную версию индекса; если индекс
+    # изменился после экспорта, результат устарел
+    snap_gen = snap.get("index_generation")
+    try:
+        cur_gen = store.index_generation()
+    except Exception:
+        cur_gen = None
+    if not report["stale"] and snap_gen is not None \
+            and cur_gen is not None and snap_gen != cur_gen:
+        report["stale"] = True
     if report["stale"]:
         _warn(warnings, "stale",
               "результат сканирования был устаревшим (индекс обновлён после поиска)")
@@ -1339,9 +1349,16 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
         n += 1
         batch_id = "%s-%d" % (base_batch, n)
 
-    result = {"batch_id": batch_id, "moved": [], "failed": [],
-              "batch_errors": [], "log_errors": [], "started": now,
-              "finished": None}
+    run_id = "run-%d-%s" % (int(time.time()), secrets.token_hex(4))
+    result = {"batch_id": batch_id, "run_id": run_id, "moved": [],
+              "failed": [], "batch_errors": [], "log_errors": [],
+              "started": now, "finished": None, "cancelled": False}
+    # P1-02: план и batch_id долговечны до первого rename — после сбоя
+    # процесс восстановит историю/журнал/!DEDUP.txt/индекс по этой записи
+    try:
+        store.move_run_start(run_id, batch_id, plan)
+    except Exception as e:
+        log_fn("ВНИМАНИЕ: не удалось сохранить план перемещения: %s" % e)
     source_info = {}  # source -> {"bin":..., "batch":..., "ok":bool}
     for s in sources:
         try:
@@ -1387,9 +1404,14 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
             log_fn("ошибка партии %s: %s" % (s, reason))
 
     notes = {}
+    cancelled = False
     for t in targets:
         if cancel_check():
-            raise MoveCancelled()
+            # P1-02: отмена прекращает новые перемещения; уже выполненные
+            # фиксируются в !DEDUP.txt, журнале/истории и индексе
+            cancelled = True
+            result["cancelled"] = True
+            break
         src = t["path"]
         kind = t["kind"]
         info = source_info.get(t["source"]) or {}
@@ -1546,4 +1568,8 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
             result["log_errors"].append({"path": note_dir, "error": msg})
             log_fn(msg)
     result["finished"] = time.time()
+    try:
+        store.move_run_finish(run_id, "cancelled" if cancelled else "finished")
+    except Exception as e:
+        log_fn("ВНИМАНИЕ: не удалось сохранить состояние партии: %s" % e)
     return result

@@ -432,6 +432,10 @@ class TestDedup(unittest.TestCase):
 
         self.add_source(os.path.join(FIX, "dirs"))
         self.start_and_wait({"kind": "dir", "min_size_mb": 0, "use_date": False})
+        # P1-03: после изменения индекса результат file стал устаревшим;
+        # повторный поиск (хэши уже в кэше) даёт свежий результат
+        self.start_and_wait({"kind": "file", "min_size_mb": 1, "use_date": False,
+                             "use_hash": True, "hash_mb": 2})
 
         # экспорт только текущей вкладки — XLSX + снимок в /config/exports
         for kind, expect_groups in (("file", ("report.pdf", "log.txt")),
@@ -2550,6 +2554,65 @@ class TestDedup(unittest.TestCase):
         finally:
             shutil.rmtree(h)
 
+
+    def test_p1_03_global_index_generation_stale_both_tabs(self):
+        # единая версия индекса: изменение индекса в одной вкладке делает
+        # устаревшими результаты обеих вкладок; снимок экспорта помнит версию
+        h = os.path.join(FIX, "p103")
+        try:
+            for d in ("a", "b"):
+                mk(os.path.join(h, d, "data", "inner.bin"), b"G" * ONE_MB)
+            mk(os.path.join(h, "f1", "other.bin"), b"O" * ONE_MB)
+            mk(os.path.join(h, "f2", "other.bin"), b"O" * ONE_MB)
+            self.add_source(h)
+            task_dir = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                            "use_date": False})
+            self.assertEqual(task_dir["result"]["group_count"], 1,
+                             task_dir["result"]["groups"])
+            _c, st = self.req("GET", "/api/state")
+            gen1 = st["index"]["generation"]
+            self.assertEqual(task_dir["result"]["index_generation"], gen1)
+            # экспорт каталогов свежий
+            code, _hdr, raw = self.raw_get("/api/export?kind=dir")
+            self.assertEqual(code, 200, raw[:200])
+            marks = server.xlsx_io.extract_marks(raw)
+            eid = marks["rows"][0]["row_id"].split(":")[0]
+            snap1 = server.move_engine.load_snapshot(server.STORE, eid)
+            self.assertFalse(snap1["stale"])
+            self.assertEqual(snap1["index_generation"], gen1)
+            # изменение индекса в другой вкладке (refresh_only file)
+            code, t = self.req("POST", "/api/scan",
+                               {"kind": "file", "min_size_mb": 0,
+                                "use_date": False, "walk": True,
+                                "refresh_only": True})
+            self.assertEqual(code, 200)
+            task = self.wait_task(t["id"])
+            self.assertEqual(task["state"], "done", task.get("error"))
+            _c, st2 = self.req("GET", "/api/state")
+            gen2 = st2["index"]["generation"]
+            self.assertGreater(gen2, gen1)
+            # результат dir (построенный до изменения) теперь устарел
+            code, _hdr, raw = self.raw_get("/api/export?kind=dir")
+            self.assertEqual(code, 200, raw[:200])
+            marks = server.xlsx_io.extract_marks(raw)
+            eid = marks["rows"][0]["row_id"].split(":")[0]
+            snap2 = server.move_engine.load_snapshot(server.STORE, eid)
+            self.assertTrue(snap2["stale"])
+            self.assertEqual(snap2["index_generation"], gen2)
+            self.assertTrue(any("устарел" in (r.get("note") or "").lower()
+                                for r in snap2["rows"]))
+            # добавление источника тоже меняет версию индекса
+            h2 = os.path.join(FIX, "p103b")
+            os.makedirs(os.path.join(h2, "only"), exist_ok=True)
+            mk(os.path.join(h2, "only", "one.bin"), b"1")
+            self.add_source(h2)
+            _c, st3 = self.req("GET", "/api/state")
+            self.assertGreater(st3["index"]["generation"], gen2)
+        finally:
+            shutil.rmtree(h, ignore_errors=True)
+            h2 = os.path.join(FIX, "p103b")
+            if os.path.isdir(h2):
+                shutil.rmtree(h2, ignore_errors=True)
 
     # ---- регрессии отчёта пользователя: старый индекс и активные источники ----
 

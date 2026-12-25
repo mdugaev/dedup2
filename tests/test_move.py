@@ -487,6 +487,189 @@ class TestMove(unittest.TestCase):
         raw2, rows2 = self.export("file")
         self.assertEqual(rows2, [])  # группы photo.jpg больше нет (a один)
 
+    def test_p1_03_check_move_warns_when_index_changed_after_export(self):
+        # снимок помнит версию индекса; изменение индекса после экспорта
+        # делает проверку предупреждающей (stale)
+        a = os.path.join(self.src, "a", "clip.bin")
+        b = os.path.join(self.src, "b", "clip.bin")
+        mk(a, big(31))
+        mk(b, big(31))
+        self.add_source()
+        self.scan("file")
+        raw, rows = self.export("file")
+        gen = server.STORE.index_generation()
+        marked = self.make_marked(rows, {b: "1"})
+        # изменение индекса: обновление версии (как от другой вкладки)
+        server.STORE.bump_index_generation()
+        self.assertGreater(server.STORE.index_generation(), gen)
+        rep = self.check_xlsx(marked)
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["stale"], rep)
+        self.assertTrue(any(w["code"] == "stale" for w in rep["warnings"]),
+                        rep["warnings"])
+        self.assertTrue(rep["can_move"])
+
+    def test_p2_02_move_refresh_updates_index_without_walk(self):
+        # после перемещения индекс обновляется точечно (без walk_index):
+        # запись файла, meta/агрегаты/подписи родителя и предков
+        a = os.path.join(self.src, "a", "photo.jpg")
+        b = os.path.join(self.src, "b", "photo.jpg")
+        mk(a, big(32))
+        mk(b, big(32))
+        self.add_source()
+        self.scan("file")
+        parent = os.path.dirname(b)
+        before = server.STORE.get_dir(parent)
+        self.assertIn("photo.jpg", [e[0] for e in before["meta"]])
+        self.assertGreaterEqual(before["size"], 1150 * 1024)
+        raw, rows = self.export("file")
+        marked = self.make_marked(rows, {b: "1"})
+        rep = self.check_xlsx(marked)
+        self.assertTrue(rep["can_move"], rep)
+        called = []
+        orig_walk = server.walk_index
+
+        def spy_walk(*args, **kw):
+            called.append(args[:1])
+            return orig_walk(*args, **kw)
+
+        server.walk_index = spy_walk
+        try:
+            res = self.execute_check(rep["check_id"])
+        finally:
+            server.walk_index = orig_walk
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertEqual(called, [], "обновление после перемещения не должно вызывать walk_index")
+        self.assertIsNone(server.STORE.get_file(b))
+        self.assertIsNotNone(server.STORE.get_file(a))
+        after = server.STORE.get_dir(parent)
+        self.assertNotIn("photo.jpg", [e[0] for e in after["meta"]])
+        self.assertEqual(after["size"], 0)
+        self.assertEqual(after["count"], 0)
+        sigs = server.STORE.q(
+            "SELECT dsig, nsig FROM dirs WHERE path = ?", (parent,))[0]
+        self.assertIsNotNone(sigs[0])
+        self.assertIsNotNone(sigs[1])
+        # корневой каталог источника: размер/счётчик уменьшились
+        root = server.STORE.get_dir(self.src)
+        self.assertEqual(root["size"], 1150 * 1024)
+        self.assertEqual(root["count"], 1)
+        # результаты обеих вкладок помечены устаревшими
+        self.assertTrue(server.LAST_RESULTS["file"]["stale"])
+
+    def test_p1_02_cancel_mid_batch_finalizes_moved(self):
+        # отмена после первого перемещения: новые объекты не трогаем,
+        # уже перемещённые — в !DEDUP.txt, истории/журнале и индексе
+        a = os.path.join(self.src, "a", "photo.jpg")
+        b = os.path.join(self.src, "b", "photo.jpg")
+        c = os.path.join(self.src, "c", "photo.jpg")
+        for p in (a, b, c):
+            mk(p, big(33))
+        self.add_source()
+        self.scan("file")
+        raw, rows = self.export("file")
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1", c: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        self.assertEqual(rep["planned_count"], 2)
+        orig = move_engine._log_event
+        state = {"n": 0}
+
+        def spy_log(bin_root, store, ev, line, log_fn=None):
+            orig(bin_root, store, ev, line, log_fn)
+            if ev.get("status") == "moved" and state["n"] == 0:
+                state["n"] += 1
+                with server._TASKS_LOCK:
+                    for t in server.TASKS.values():
+                        if t.get("kind") == "move_exec" and t["state"] == "running":
+                            t["cancel"].set()
+
+        move_engine._log_event = spy_log
+        try:
+            code, t = self.req("POST", "/api/move/execute",
+                               {"check_id": rep["check_id"]})
+            self.assertEqual(code, 200, t)
+            task = self.wait_task(t["id"])
+        finally:
+            move_engine._log_event = orig
+        self.assertEqual(task["state"], "done", task.get("error"))
+        res = task["result"]
+        self.assertTrue(res["cancelled"], res)
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertFalse(res["failed"])
+        moved_path = res["moved"][0]["path"]
+        other_path = c if moved_path == b else b
+        self.assertFalse(os.path.exists(moved_path))
+        self.assertTrue(os.path.isfile(other_path))
+        # !DEDUP.txt у перемещённого обновлён
+        note = os.path.join(os.path.dirname(moved_path), "!DEDUP.txt")
+        self.assertTrue(os.path.isfile(note))
+        # индекс согласован: перемещённый убран, второй остался
+        self.assertIsNone(server.STORE.get_file(moved_path))
+        self.assertIsNotNone(server.STORE.get_file(other_path))
+        # незавершённых партий не осталось
+        self.assertEqual(server.STORE.open_move_runs(), [])
+        # история содержит только реально перемещённый объект
+        code, hist = self.req("GET", "/api/history")
+        self.assertEqual(code, 200)
+        self.assertEqual(len([e for e in hist["events"]
+                              if e["status"] == "moved"]), 1)
+
+    def test_p1_02_crash_recovery_finalizes_moved(self):
+        # сбой после rename до записи истории/!DEDUP.txt/индекса:
+        # запись move_runs позволяет восстановить всё при запуске
+        a = os.path.join(self.src, "a", "photo.jpg")
+        b = os.path.join(self.src, "b", "photo.jpg")
+        c = os.path.join(self.src, "c", "photo.jpg")
+        for p in (a, b, c):
+            mk(p, big(34))
+        self.add_source()
+        self.scan("file")
+        raw, rows = self.export("file")
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1", c: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        with server._MOVE_LOCK:
+            plan = json.loads(json.dumps(server.MOVE_STATE["checked"]["plan"]))
+        batch_id = "crash-batch"
+        server.STORE.move_run_start("run-crash-test", batch_id, plan)
+        bin_root = os.path.join(self.src, move_engine.SERVICE_BIN)
+        batch_dir = os.path.join(bin_root, batch_id)
+        dest_b = os.path.join(batch_dir, "b", "photo.jpg")
+        os.makedirs(os.path.dirname(dest_b), exist_ok=True)
+        os.rename(b, dest_b)  # как будто процесс упал сразу после rename
+        recovered = server.recover_move_runs(store=server.STORE)
+        self.assertEqual(len(recovered), 1, recovered)
+        self.assertEqual(len(recovered[0]["moved"]), 1)
+        # история и журнал восстановлены
+        code, hist = self.req("GET", "/api/history")
+        self.assertEqual(code, 200)
+        moved_events = [e for e in hist["events"] if e["status"] == "moved"]
+        self.assertEqual(len(moved_events), 1, hist)
+        self.assertEqual(moved_events[0]["source_path"], b)
+        self.assertEqual(moved_events[0]["dest_path"], dest_b)
+        log_path = os.path.join(bin_root, "!DEDUP-LOG.txt")
+        self.assertTrue(os.path.isfile(log_path))
+        with open(log_path, "rb") as f:
+            lt = f.read().decode("utf-8-sig")
+        self.assertIn("ПЕРЕМЕЩЁН", lt)
+        self.assertIn(b, lt)
+        # !DEDUP.txt обновлён
+        note = os.path.join(self.src, "b", "!DEDUP.txt")
+        self.assertTrue(os.path.isfile(note))
+        with open(note, "rb") as f:
+            nt = f.read().decode("utf-8-sig")
+        self.assertIn("ФАЙЛ: photo.jpg", nt)
+        self.assertIn("Куда: " + dest_b, nt)
+        # индекс согласован; нетронутый c остался в индексе
+        self.assertIsNone(server.STORE.get_file(b))
+        self.assertIsNotNone(server.STORE.get_file(c))
+        after = server.STORE.get_dir(os.path.dirname(b))
+        self.assertNotIn("photo.jpg", [e[0] for e in after["meta"]])
+        # повторное восстановление ничего не дублирует
+        self.assertEqual(server.recover_move_runs(store=server.STORE), [])
+        code, hist2 = self.req("GET", "/api/history")
+        self.assertEqual(len([e for e in hist2["events"]
+                              if e["status"] == "moved"]), 1)
+
     def test_fast_mode_full_hash_mismatch_is_blocking(self):
         # одинаковые первые N МБ, разные хвосты: префиксный хэш совпал,
         # но полный SHA-256 различает файлы — блокирующая ошибка

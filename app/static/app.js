@@ -81,6 +81,22 @@ function hashField() {
 // Состояние сервера: источники, настройки, черновики, индекс
 // ---------------------------------------------------------------------------
 
+// P1-03: версия индекса общая для обеих вкладок — если после построения
+// результата индекс изменился, результат помечается устаревшим
+function syncStaleFromIndex() {
+  const gen = state.index && state.index.generation;
+  if (typeof gen !== "number") return;
+  for (const kind of ["file", "dir"]) {
+    const job = state.jobs[kind];
+    if (!job.scanResult || job.stale) continue;
+    const rgen = job.scanResult.index_generation;
+    if (typeof rgen === "number" && rgen !== gen) {
+      job.stale = true;
+      renderResults(kind);
+    }
+  }
+}
+
 async function loadState() {
   const st = await api("/api/state");
   renderList("sources", st.sources);
@@ -96,6 +112,7 @@ async function loadState() {
     fmtDate(st.code_mtime) + " (" + (st.code_path || "") + ")";
   if ($("exports-dir")) $("exports-dir").textContent = st.exports_dir || "";
   renderFresh();
+  syncStaleFromIndex();
   for (const kind of ["file", "dir"]) {
     renderDraft(kind, st.tasks[kind] ? null : st.drafts[kind]);
   }
@@ -218,6 +235,7 @@ async function reconnect(kind, info) {
     if (!t.refresh_only) {
       job.scanResult = t.result;
       renderResults(kind);
+      syncStaleFromIndex();
     }
     return;
   }
@@ -816,6 +834,7 @@ function poll(kind) {
       const st = await api("/api/state");
       state.index = st.index;
       renderFresh();
+      syncStaleFromIndex();
     } catch (e) { /* не критично */ }
   }, 700);
 }
@@ -1439,9 +1458,17 @@ function renderMoveReport(report) {
 function renderMoveResult(res) {
   const box = $("move-report");
   box.innerHTML = "";
+  if (res.cancelled) {
+    const w = document.createElement("div");
+    w.className = "warnbox";
+    w.textContent = "Перемещение остановлено: новые объекты не перемещались. " +
+      "Уже перемещённые объекты зафиксированы в !DEDUP.txt, журнале и индексе.";
+    box.appendChild(w);
+  }
   const sum = document.createElement("div");
   sum.className = "summary";
-  sum.textContent = `Перемещение завершено (партия ${res.batch_id || "—"}): ` +
+  sum.textContent = (res.cancelled ? "Перемещение остановлено" : "Перемещение завершено") +
+    ` (партия ${res.batch_id || "—"}): ` +
     `успешно ${res.moved.length}, ошибок ${res.failed.length}, ` +
     `ошибок партии ${res.batch_errors.length}. ` +
     "Место на диске освободится только после ручной очистки корзины.";
