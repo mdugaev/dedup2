@@ -487,35 +487,79 @@ class TestMove(unittest.TestCase):
         raw2, rows2 = self.export("file")
         self.assertEqual(rows2, [])  # группы photo.jpg больше нет (a один)
 
-    def test_fast_mode_check_hashes_all_and_hash_mismatch_warning(self):
-        # в быстром режиме группировка по имени+размеру+дате может собрать
-        # файлы с разным содержимым; проверка считает SHA-256 заново с диска
+    def test_fast_mode_full_hash_mismatch_is_blocking(self):
+        # одинаковые первые N МБ, разные хвосты: префиксный хэш совпал,
+        # но полный SHA-256 различает файлы — блокирующая ошибка
         a = os.path.join(self.src, "a", "clip.bin")
         b = os.path.join(self.src, "b", "clip.bin")
-        mk(a, b"H" * (ONE_MB + 1024))
-        mk(b, b"X" * (ONE_MB + 1024))
+        # различие в невыборочной зоне (sample3-v1 читает начало/середину/
+        # конец), поэтому префиксный sample3 совпадает, а полный SHA-256 — нет
+        size = 3 * ONE_MB
+        da = bytearray(b"H" * size)
+        db = bytearray(da)
+        da[600000] = 65
+        db[600000] = 66
+        mk(a, bytes(da))
+        mk(b, bytes(db))
         self.add_source()
         self.scan("file", use_hash=False, min_size_mb=1)
         raw, rows = self.export("file")
         self.assertEqual(len(rows), 2)
         calls = []
+        full_calls = []
         orig = move_engine.fresh_file_hash
+        orig_full = move_engine.full_file_hash
 
         def spy(path, prefix, cancel_check=None):
             calls.append((path, prefix))
             return orig(path, prefix, cancel_check)
 
+        def spy_full(path, cancel_check=None, progress_cb=None):
+            full_calls.append(path)
+            return orig_full(path, cancel_check, progress_cb)
+
         move_engine.fresh_file_hash = spy
+        move_engine.full_file_hash = spy_full
         try:
             rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
         finally:
             move_engine.fresh_file_hash = orig
-        self.assertFalse(rep["blocking"])
-        self.assertTrue(any(w["code"] == "hash_mismatch" for w in rep["warnings"]),
-                        rep["warnings"])
+            move_engine.full_file_hash = orig_full
+        self.assertTrue(rep["blocking"], rep)
+        self.assertFalse(rep["can_move"])
+        self.assertTrue(any(e["code"] == "full_hash_mismatch"
+                            for e in rep["errors"]), rep["errors"])
+        self.assertFalse(any(w["code"] == "hash_mismatch" for w in rep["warnings"]))
         self.assertEqual({p for p, _ in calls}, {a, b})
         self.assertTrue(all(prefix == ONE_MB for _p, prefix in calls))
-        self.assertTrue(rep["can_move"])
+        self.assertEqual(set(full_calls), {a, b})
+        self.execute_check(rep["check_id"], 409)
+
+    def test_mixed_group_uses_only_full_hash_matching_originals(self):
+        # быстрый режим собрал 3 файла с одинаковым именем/размером/датой:
+        # a и b идентичны, c — другой. Полный SHA-256 должен оставить в
+        # оригинале только b, без group-warning hash_mismatch.
+        a = os.path.join(self.src, "a", "same.bin")
+        b = os.path.join(self.src, "b", "same.bin")
+        c = os.path.join(self.src, "c", "same.bin")
+        data = big(77)
+        mk(a, data)
+        mk(b, data)
+        mk(c, big(78))
+        self.add_source()
+        self.scan("file", use_hash=False, min_size_mb=1)
+        _raw, rows = self.export("file")
+        self.assertEqual(len(rows), 3)
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertFalse(rep["blocking"], rep)
+        self.assertTrue(rep["can_move"], rep)
+        self.assertFalse(any(w["code"] == "hash_mismatch" for w in rep["warnings"]))
+        self.assertEqual(rep["planned"][0]["originals"], [b])
+        res = self.execute_check(rep["check_id"])
+        self.assertEqual(len(res["moved"]), 1, res)
+        note = open(os.path.join(self.src, "a", "!DEDUP.txt"), "rb").read().decode("utf-8-sig")
+        self.assertIn("Оригинал оставлен: " + b, note)
+        self.assertNotIn(c, note)
 
     def test_missing_marked_excluded_and_no_plan(self):
         a = os.path.join(self.src, "a", "f.bin")
@@ -569,7 +613,6 @@ class TestMove(unittest.TestCase):
         rep = self.check_xlsx(marks)
         self.assertFalse(rep["blocking"], rep)
         self.assertTrue(any(w["code"] == "changed_file" for w in rep["warnings"]))
-        self.assertFalse(any(w["code"] == "hash_mismatch" for w in rep["warnings"]))
         self.assertTrue(rep["can_move"])
 
     def test_all_marked_warning_and_repeated_records_note_merge(self):
@@ -1162,6 +1205,64 @@ class TestMove(unittest.TestCase):
         self.assertIsNone(server.STORE.get_file(os.path.join(binroot, "x", "f.bin")))
 
     # ---- генератор и API тестовых данных ----
+
+    def test_sample3_reads_start_middle_end_and_scheme_cache(self):
+        budget = ONE_MB
+        size = 3 * ONE_MB
+        ranges = move_engine.sample3_ranges(size, budget)
+        self.assertEqual(sum(ln for _o, ln in ranges), budget)
+        self.assertEqual(len(ranges), 3)
+        # файлы короче бюджета хэшируются целиком
+        self.assertEqual(move_engine.sample3_ranges(100, budget), [(0, 100)])
+        base = bytearray(b"Z" * size)
+        p0 = os.path.join(self.case, "s3-0.bin")
+        mk(p0, bytes(base))
+        h0 = move_engine.sample3_hash(p0, budget)
+        for off, ln in ranges:
+            changed = bytearray(base)
+            changed[off + ln // 2] ^= 0xFF
+            p = os.path.join(self.case, "s3-%d.bin" % off)
+            mk(p, bytes(changed))
+            self.assertNotEqual(move_engine.sample3_hash(p, budget), h0,
+                                "изменение в окне offset=%d не повлияло" % off)
+        # изменение в невыборочной зоне не меняет sample3, но меняет полный хэш
+        gap = bytearray(base)
+        gap[600000] ^= 0xFF
+        pg = os.path.join(self.case, "s3-gap.bin")
+        mk(pg, bytes(gap))
+        self.assertEqual(move_engine.sample3_hash(pg, budget), h0)
+        self.assertNotEqual(move_engine.full_file_hash(pg),
+                            move_engine.full_file_hash(p0))
+        # старая схема кэша (без hash_scheme) игнорируется и пересчитывается
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(80))
+        mk(b, big(80))
+        self.add_source()
+        self.scan("file", use_hash=True, hash_mb=1, min_size_mb=1)
+        row = server.STORE.get_file(a)
+        self.assertEqual(row["hash_scheme"], server.HASH_SCHEME)
+        server.STORE._exec(
+            "UPDATE files SET hash_scheme = NULL WHERE path = ?", (a,))
+        row = server.STORE.get_file(a)
+        self.assertIsNotNone(row["hash"])
+        # ensure_file_hash не доверяет старому хэшу без схемы
+        calls = []
+        orig = server.fast_file_hash
+
+        def spy(*args, **kw):
+            calls.append(args[0])
+            return orig(*args, **kw)
+
+        server.fast_file_hash = spy
+        try:
+            st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+            server.ensure_file_hash(a, 1, st, threading.Event())
+        finally:
+            server.fast_file_hash = orig
+        self.assertIn(a, calls)
+        self.assertEqual(server.STORE.get_file(a)["hash_scheme"],
+                         server.HASH_SCHEME)
 
     def test_bench_browse_hash_and_cancel(self):
         data = (b"bench-block-" * 200000)  # > 2 МБ

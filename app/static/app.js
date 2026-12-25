@@ -1555,7 +1555,12 @@ function pollMoveCheck() {
     if (t.state === "running") {
       let text = "проверка файла…";
       let pct = null;
-      if (t.total) {
+      if (t.full_total_bytes) {
+        const done = t.full_done_bytes || 0;
+        pct = Math.round(done * 100 / t.full_total_bytes);
+        text = `полный SHA-256: ${fmtSize(done)} из ${fmtSize(t.full_total_bytes)} (${pct}%)` +
+               (t.message ? " · " + t.message : "");
+      } else if (t.total) {
         const done = t.hashed || 0;
         pct = Math.round(done * 100 / t.total);
         text = `проверка хэшей: ${done} из ${t.total} (${pct}%)` +

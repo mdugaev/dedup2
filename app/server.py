@@ -43,6 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 VERSION = "2.2.0"
+HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
 BENCH_CHUNK = 4 * ONE_MB    # блок чтения диагностики полного SHA-256
@@ -384,14 +385,15 @@ class Store:
                     "params TEXT, payload TEXT, created REAL)")
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, name TEXT, "
-                    "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL, "
+                    "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, "
+                    "hash_scheme TEXT, updated REAL, "
                     "ctime_ns INTEGER, ino INTEGER, dev INTEGER)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS ix_files_name ON files (name, size)")
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS dirs (path TEXT PRIMARY KEY, name TEXT, "
                     "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                    "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER)")
+                    "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS ix_dirs_name ON dirs (name, size)")
                 self._conn.execute(
@@ -459,13 +461,14 @@ class Store:
             self._conn.execute("CREATE TABLE paused_jobs (tab TEXT PRIMARY KEY, kind TEXT, "
                                "params TEXT, payload TEXT, created REAL)")
             self._conn.execute("CREATE TABLE files (path TEXT PRIMARY KEY, name TEXT, "
-                               "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, updated REAL, "
+                               "size INTEGER, mtime INTEGER, hash TEXT, hash_mb INTEGER, "
+                               "hash_scheme TEXT, updated REAL, "
                                "ctime_ns INTEGER, ino INTEGER, dev INTEGER, parent_path TEXT)")
             self._conn.execute("CREATE INDEX ix_files_name ON files (name, size)")
             self._conn.execute("CREATE INDEX ix_files_parent ON files (parent_path)")
             self._conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
                                "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                               "hash TEXT, hash_mb INTEGER, updated REAL, read_ok INTEGER, parent_path TEXT)")
+                               "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER, parent_path TEXT)")
             self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
             self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
             self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
@@ -509,11 +512,17 @@ class Store:
             if "dev" not in fcols:
                 self._conn.execute("ALTER TABLE files ADD COLUMN dev INTEGER")
                 self._conn.commit()
+            if "hash_scheme" not in fcols:
+                self._conn.execute("ALTER TABLE files ADD COLUMN hash_scheme TEXT")
+                self._conn.commit()
             # C1: полнота чтения поддерева каталога (1 — полностью,
             # 0 — есть непрочитанное; NULL — неизвестно, считается неполным)
             dcols = [r[1] for r in self._conn.execute("PRAGMA table_info(dirs)")]
             if "read_ok" not in dcols:
                 self._conn.execute("ALTER TABLE dirs ADD COLUMN read_ok INTEGER")
+                self._conn.commit()
+            if "hash_scheme" not in dcols:
+                self._conn.execute("ALTER TABLE dirs ADD COLUMN hash_scheme TEXT")
                 self._conn.commit()
             # H9: индексируемый ключ родителя — дети выбираются равенством,
             # без префиксного сканирования всего индекса путей (линейный
@@ -676,19 +685,21 @@ class Store:
     def set_file_hash(self, path, h, mb, now):
         with self._lock:
             self._conn.execute(
-                "UPDATE files SET hash = ?, hash_mb = ?, updated = ? WHERE path = ?",
-                (h, mb, now, path))
+                "UPDATE files SET hash = ?, hash_mb = ?, hash_scheme = ?, "
+                "updated = ? WHERE path = ?",
+                (h, mb, HASH_SCHEME, now, path))
             self._conn.commit()
 
     def get_file(self, path):
         with self._lock:
             r = self._conn.execute(
                 "SELECT name, size, mtime, mtime_ns, hash, hash_mb, "
-                "ctime_ns, ino, dev FROM files WHERE path = ?",
+                "ctime_ns, ino, dev, hash_scheme FROM files WHERE path = ?",
                 (path,)).fetchone()
             return {"name": r[0], "size": r[1], "mtime": r[2],
                     "mtime_ns": r[3], "hash": r[4], "hash_mb": r[5],
-                    "ctime_ns": r[6], "ino": r[7], "dev": r[8]} if r else None
+                    "ctime_ns": r[6], "ino": r[7], "dev": r[8],
+                    "hash_scheme": r[9]} if r else None
 
     def upsert_dir(self, path, name, mtime, meta, now):
         """True — строка каталога заменена (состав/время изменились):
@@ -771,8 +782,9 @@ class Store:
             p = os.path.dirname(path.rstrip("/"))
             while p:
                 self._conn.execute(
-                    "UPDATE dirs SET hash = NULL, hash_mb = NULL, dsig = NULL, "
-                    "nsig = NULL WHERE path = ?", (p,))
+                    "UPDATE dirs SET hash = NULL, hash_mb = NULL, "
+                    "hash_scheme = NULL, dsig = NULL, nsig = NULL WHERE path = ?",
+                    (p,))
                 nxt = os.path.dirname(p)
                 if nxt == p:
                     break
@@ -849,18 +861,20 @@ class Store:
     def set_dir_hash(self, path, h, mb, now):
         with self._lock:
             self._conn.execute(
-                "UPDATE dirs SET hash = ?, hash_mb = ?, updated = ? WHERE path = ?",
-                (h, mb, now, path))
+                "UPDATE dirs SET hash = ?, hash_mb = ?, hash_scheme = ?, "
+                "updated = ? WHERE path = ?",
+                (h, mb, HASH_SCHEME, now, path))
             self._conn.commit()
 
     def get_dir(self, path):
         with self._lock:
             r = self._conn.execute(
-                "SELECT name, size, count, mtime, meta, hash, hash_mb, read_ok "
-                "FROM dirs WHERE path = ?", (path,)).fetchone()
+                "SELECT name, size, count, mtime, meta, hash, hash_mb, read_ok, "
+                "hash_scheme FROM dirs WHERE path = ?", (path,)).fetchone()
             return {"name": r[0], "size": r[1], "count": r[2], "mtime": r[3],
                     "meta": json.loads(r[4]) if r[4] else [],
-                    "hash": r[5], "hash_mb": r[6], "read_ok": r[7]} if r else None
+                    "hash": r[5], "hash_mb": r[6], "read_ok": r[7],
+                    "hash_scheme": r[8]} if r else None
 
     def set_dir_read_ok(self, path, ok):
         """C1: полнота чтения поддерева (1 — полностью, 0 — есть
@@ -960,7 +974,7 @@ class Store:
         NULL в безымянную группировку не попадают."""
         with self._lock:
             self._conn.execute("UPDATE dirs SET hash = NULL, hash_mb = NULL, "
-                               "nsig = NULL")
+                               "hash_scheme = NULL, nsig = NULL")
             self._conn.commit()
 
     # ---- история перемещений (зеркало !DEDUP-LOG.txt) ----
@@ -1250,23 +1264,10 @@ def make_cover(sources):
 
 
 def fast_file_hash(path, prefix=ONE_MB, check=None):
-    """SHA-256 от первых prefix байт файла (для меньших файлов — от всего).
-    M4: check — колбэк перед каждым блоком чтения; его исключение
-    (Cancelled) прерывает хэш посередине файла: при большом N «Остановить»
-    не ждёт досчёта текущего файла. «Пауза» контракт сохраняет: текущий
-    файл досчитывается до конца, затем черновик."""
-    h = hashlib.sha256()
-    left = prefix
-    with open(path, "rb") as f:
-        while left > 0:
-            if check is not None:
-                check()
-            chunk = f.read(min(ONE_MB, left))
-            if not chunk:
-                break
-            h.update(chunk)
-            left -= len(chunk)
-    return h.hexdigest()
+    """Выборочный SHA-256 sample3-v1: не более prefix байт из начала,
+    середины и конца файла (файл короче/равен prefix — целиком).
+    check — колбэк перед каждым блоком чтения (отмена/пауза)."""
+    return move_engine.sample3_hash(path, prefix, check)
 
 
 # ---------------------------------------------------------------------------
@@ -1677,7 +1678,7 @@ def ensure_file_hash(path, mb, st, cancel):
         raise _stat_error(path, e)
     known = (row["ctime_ns"] is not None and row["ino"] is not None
              and row["dev"] is not None)
-    if row["hash"] and row["hash_mb"] == mb:
+    if row["hash"] and row["hash_mb"] == mb and row.get("hash_scheme") == HASH_SCHEME:
         if known and _row_fp(row) == _fp_of_stat(before):
             return row["hash"]
         if known:
@@ -1719,7 +1720,7 @@ def ensure_dir_hash(path, mb, st, cancel, excluded=None):
     d = STORE.get_dir(path)
     if d is None:
         raise OSError("каталог отсутствует в индексе: " + path)
-    if d["hash"] and d["hash_mb"] == mb:
+    if d["hash"] and d["hash_mb"] == mb and d.get("hash_scheme") == HASH_SCHEME:
         return d["hash"]
     base = path.rstrip("/")
     lines = []
@@ -1842,8 +1843,9 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
     st["phase"] = "hash"
     st["total"] = sum(len(ms) for _gk, ms in cands)
     all_paths = {m[0] for _gk, ms in cands for m in ms}
-    done = _clean_ckpt_done(resume.get("done"), kind) if resume else {}
-    errors = _clean_ckpt_map(resume.get("errors")) if resume else {}
+    scheme_ok = isinstance(resume, dict) and resume.get("scheme") == HASH_SCHEME
+    done = _clean_ckpt_done(resume.get("done"), kind) if scheme_ok else {}
+    errors = _clean_ckpt_map(resume.get("errors")) if scheme_ok else {}
     st["hashed"] = sum(1 for p in done if p in all_paths)
     if kind == "file":
         ensure = ensure_file_hash
@@ -1857,7 +1859,8 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
             if cancel.is_set():
                 raise Cancelled()
             if st.get("pause") is not None and st["pause"].is_set():
-                raise Paused({"done": done, "errors": errors})
+                raise Paused({"done": done, "errors": errors,
+                              "scheme": HASH_SCHEME})
             path = m[0]
             h = done.get(path)
             if h is None:
@@ -1866,7 +1869,8 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
                 except Paused:
                     # M4: пауза из глубины хэширования каталога —
                     # поднимаем с текущим полным чекпоинтом
-                    raise Paused({"done": done, "errors": errors})
+                    raise Paused({"done": done, "errors": errors,
+                                  "scheme": HASH_SCHEME})
                 except OSError as e:
                     errors[path] = str(e)
                     continue
@@ -2232,7 +2236,7 @@ def _current_hash(p, tab, mb, st, cancel, excluded):
     row = STORE.get_file(p) if tab == "file" else STORE.get_dir(p)
     if row is None:
         return None
-    if row["hash"] and row["hash_mb"] == mb:
+    if row["hash"] and row["hash_mb"] == mb and row.get("hash_scheme") == HASH_SCHEME:
         return row["hash"]
     try:
         if tab == "file":

@@ -359,11 +359,12 @@ class TestDedup(unittest.TestCase):
         self.assertTrue(res["hash_mode"])
         self.assertEqual(res["prefix_mb"], 1)
         # report.pdf: d1-d3 идентичны (группа), d4 — одиночка (не попала);
-        # x.dat: совпадают первые 1 МБ (хэш префикса) → группа;
+        # x.dat: первые 1 МБ совпадают, но sample3-v1 читает и конец файла —
+        # разные хвосты → не группа;
         # log.txt: одинаковое содержимое, даты игнорируются → группа
         names = {g["name"]: g["count"] for g in res["groups"]}
-        self.assertEqual(names, {"report.pdf": 3, "x.dat": 2, "log.txt": 2})
-        self.assertEqual(res["files_total"], 7)
+        self.assertEqual(names, {"report.pdf": 3, "log.txt": 2})
+        self.assertEqual(res["files_total"], 5)
         for g in res["groups"]:
             self.assertTrue(g["hash"])
             self.assertGreaterEqual(g["count"], 2)
@@ -632,7 +633,7 @@ class TestDedup(unittest.TestCase):
             self.assertEqual(task["state"], "done", task.get("error"))
             self.assertTrue(task["result"]["hash_mode"])
             self.assertEqual({g["name"]: g["count"] for g in task["result"]["groups"]},
-                             {"report.pdf": 3, "x.dat": 2, "log.txt": 2})
+                             {"report.pdf": 3, "log.txt": 2})
             self.assertIsNone(server.STORE.get_paused("file"))
         finally:
             server.fast_file_hash = orig
@@ -718,7 +719,7 @@ class TestDedup(unittest.TestCase):
         self.assertEqual(task["state"], "done", task.get("error"))
         self.assertTrue(task["result"]["hash_mode"])
         self.assertEqual({g["name"]: g["count"] for g in task["result"]["groups"]},
-                         {"report.pdf": 3, "x.dat": 2, "log.txt": 2})
+                         {"report.pdf": 3, "log.txt": 2})
         self.assertIsNone(server.STORE.get_paused("file"))
 
     # ---- каталоги ----

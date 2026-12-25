@@ -175,18 +175,146 @@ def _check_cancel(cancel_check):
         raise MoveCancelled()
 
 
-def fresh_file_hash(path, prefix_bytes, cancel_check=None):
+SAMPLE3_SCHEME = "sample3-v1"
+
+
+def sample3_ranges(size, budget):
+    """Диапазоны (offset, length) для выборочного хэша sample3-v1:
+    файл <= budget — целиком; иначе три непересекающихся окна
+    начало/середина/конец с суммарным объёмом budget."""
+    size = int(size)
+    budget = int(budget)
+    if budget <= 0:
+        return []
+    if size <= budget:
+        return [(0, max(0, size))]
+    if budget >= 3:
+        s1 = budget // 3
+        sm = budget // 3
+        s3 = budget - s1 - sm
+        mid = max(s1, (size - sm) // 2)
+        end = size - s3
+        if mid + sm > end:
+            mid = max(s1, end - sm)
+        return [(0, s1), (mid, sm), (end, s3)]
+    if budget == 2:
+        return [(0, 1), (size - 1, 1)]
+    return [(0, 1)]
+
+
+def sample3_hash(path, budget, cancel_check=None, progress_cb=None):
+    """Выборочный SHA-256 sample3-v1: начало/середина/конец файла,
+    суммарно не более budget байт. Для файлов <= budget — весь файл."""
+    size = os.stat(path).st_size
     h = hashlib.sha256()
-    left = prefix_bytes
+    whole = size <= int(budget)
+    ranges = sample3_ranges(size, budget)
     with open(path, "rb") as f:
-        while left > 0:
-            _check_cancel(cancel_check)
-            chunk = f.read(min(ONE_MB, left))
-            if not chunk:
-                break
-            h.update(chunk)
-            left -= len(chunk)
+        if whole:
+            left = size
+            while left > 0:
+                _check_cancel(cancel_check)
+                chunk = f.read(min(ONE_MB, left))
+                if not chunk:
+                    break
+                h.update(chunk)
+                left -= len(chunk)
+                if progress_cb is not None:
+                    progress_cb(len(chunk), path)
+        else:
+            for off, ln in ranges:
+                if ln <= 0:
+                    continue
+                h.update(("sample3-v1:%d:%d:" % (off, ln)).encode("ascii"))
+                f.seek(off)
+                left = ln
+                while left > 0:
+                    _check_cancel(cancel_check)
+                    chunk = f.read(min(ONE_MB, left))
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    left -= len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(len(chunk), path)
     return h.hexdigest()
+
+
+def fresh_file_hash(path, prefix_bytes, cancel_check=None):
+    return sample3_hash(path, prefix_bytes, cancel_check)
+
+
+FULL_CHUNK = 4 * ONE_MB
+
+
+def full_file_hash(path, cancel_check=None, progress_cb=None):
+    """Полный SHA-256 файла (всё содержимое), с проверкой отмены и
+    обнаружением изменения файла во время чтения."""
+    try:
+        st0 = os.lstat(path)
+    except OSError as e:
+        raise OSError("нет доступа к файлу %s: %s" % (path, e))
+    if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
+        raise OSError("не обычный файл: %s" % path)
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                _check_cancel(cancel_check)
+                chunk = f.read(FULL_CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+                if progress_cb is not None:
+                    progress_cb(len(chunk), path)
+    except OSError:
+        raise
+    try:
+        st1 = os.lstat(path)
+    except OSError as e:
+        raise OSError("файл исчез во время хэширования %s: %s" % (path, e))
+    if (st1.st_ino != st0.st_ino or st1.st_dev != st0.st_dev or
+            st1.st_size != st0.st_size or st1.st_mtime_ns != st0.st_mtime_ns or
+            st1.st_ctime_ns != st0.st_ctime_ns):
+        raise OSError("файл изменён во время полного хэширования: %s" % path)
+    return h.hexdigest()
+
+
+def full_dir_hash(path, cancel_check=None, excluded=None, progress_cb=None):
+    """Полный рекурсивный SHA-256 каталога: для каждого вложенного файла
+    его относительный путь, размер и полный SHA-256 содержимого."""
+    base = path.rstrip("/")
+    lines = []
+    stack = [path]
+    while stack:
+        _check_cancel(cancel_check)
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            raise
+        for ent in entries:
+            _check_cancel(cancel_check)
+            if is_service_name(ent.name):
+                continue
+            try:
+                if ent.is_symlink():
+                    continue
+                if excluded is not None and excluded(ent.path):
+                    continue
+                if ent.is_dir(follow_symlinks=False):
+                    stack.append(ent.path)
+                elif ent.is_file(follow_symlinks=False):
+                    info = ent.stat(follow_symlinks=False)
+                    rel = ent.path[len(base) + 1:].replace(os.sep, "/")
+                    fh = full_file_hash(ent.path, cancel_check, progress_cb)
+                    lines.append("%d\t%s\t%d\t%s" % (len(rel), rel,
+                                                      info.st_size, fh))
+            except OSError:
+                raise
+    lines.sort()
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 def fresh_dir_hash(path, prefix_bytes, cancel_check=None, excluded=None):
@@ -571,8 +699,6 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     target_infos = []
     kept_by_group = {gid: [r for r in groups[gid]
                            if r["row_id"] not in marked_ids] for gid in affected}
-    originals_by_group = {gid: [r["path"] for r in kept_by_group[gid]]
-                          for gid in affected}
     original_fps = {gid: {} for gid in affected}
     for gid in affected:
         for row in kept_by_group[gid]:
@@ -802,27 +928,119 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     if errors:
         return finish(True)
 
-    hash_mismatch_groups = {}
-    for gid, items in hash_by_group.items():
-        hs = {h for _p, h in items}
-        if len(hs) > 1:
-            hash_mismatch_groups[gid] = True
-            details = "; ".join("%s — %s…" % (p, h[:12]) for p, h in items)
-            _warn(warnings, "hash_mismatch",
-                  "контрольные суммы не совпадают в группе «%s»: %s"
-                  % (group_label.get(gid, gid), details), group_id=gid)
+    # ---- полный SHA-256 перед перемещением (P0-04) ----
+    # Группа, где помечены все участники, сохраняемых копий не имеет:
+    # действует прежнее предупреждение all_marked, полный хэш не считаем.
+    all_marked_ids = {g["group_id"] for g in all_marked_groups}
+    targets_by_gid = {}
+    for tinfo in target_infos:
+        targets_by_gid.setdefault(tinfo["row"].get("group_id"), []).append(tinfo)
+    rows_by_path = {r["path"]: r for r in rows_snap.values()
+                    if not r.get("is_error")}
+    full_work = set()
+    for gid, tinfos in targets_by_gid.items():
+        if gid in all_marked_ids:
+            continue
+        kept = kept_by_group.get(gid, [])
+        pref = {p: h for p, h in hash_by_group.get(gid, [])}
+        for tinfo in tinfos:
+            p = tinfo["path"]
+            ph = pref.get(p)
+            cand = [r for r in kept if ph is not None
+                    and pref.get(r["path"]) == ph]
+            if not cand:
+                continue
+            full_work.add(p)
+            for r in cand:
+                full_work.add(r["path"])
+    task["full_total_bytes"] = sum(
+        int((rows_by_path.get(p) or {}).get("size") or 0) for p in full_work)
+    task["full_done_bytes"] = 0
+    task["phase"] = "hash"
+    full_cache = {}
+
+    def progress_full(delta, path):
+        task["full_done_bytes"] = task.get("full_done_bytes", 0) + delta
+        task["message"] = path
+
+    def get_full_hash(p):
+        if p in full_cache:
+            return full_cache[p]
+        if cancel_check():
+            raise MoveCancelled()
+        task["message"] = p
+        if kind == "file":
+            h = full_file_hash(p, cancel_check, progress_full)
+        else:
+            h = full_dir_hash(p, cancel_check, excluded, progress_full)
+        full_cache[p] = h
+        return h
+
+    originals_for_target = {}
+    for gid, tinfos in targets_by_gid.items():
+        if gid in all_marked_ids:
+            for tinfo in tinfos:
+                originals_for_target[tinfo["path"]] = []
+            continue
+        kept = kept_by_group.get(gid, [])
+        pref = {p: h for p, h in hash_by_group.get(gid, [])}
+        for tinfo in tinfos:
+            if cancel_check():
+                raise MoveCancelled()
+            p = tinfo["path"]
+            row = tinfo["row"]
+            ph = pref.get(p)
+            cand = [r for r in kept if ph is not None
+                    and pref.get(r["path"]) == ph]
+            if not cand:
+                _err(errors, "full_hash_mismatch",
+                     "полный SHA-256 не подтверждён: у помеченного объекта %s "
+                     "нет сохраняемой копии с совпадающим префиксным хэшем" % p,
+                     row_id=row.get("row_id"), path=p)
+                continue
+            try:
+                th = get_full_hash(p)
+            except MoveCancelled:
+                raise
+            except OSError as e:
+                _err(errors, "full_hash_error",
+                     "не удалось посчитать полный SHA-256 %s: %s" % (p, e),
+                     row_id=row.get("row_id"), path=p)
+                continue
+            matched = []
+            for crow in cand:
+                cp = crow["path"]
+                try:
+                    ch = get_full_hash(cp)
+                except MoveCancelled:
+                    raise
+                except OSError as e:
+                    _err(errors, "full_hash_error",
+                         "не удалось посчитать полный SHA-256 %s: %s" % (cp, e),
+                         row_id=crow.get("row_id"), path=cp)
+                    continue
+                if ch == th:
+                    matched.append(cp)
+            if not matched:
+                _err(errors, "full_hash_mismatch",
+                     "полный SHA-256 не совпал ни с одной сохраняемой копией: %s"
+                     % p, row_id=row.get("row_id"), path=p)
+                continue
+            originals_for_target[p] = matched
+
+    if errors:
+        return finish(True)
 
     # ---- сборка плана ----
     for tinfo in target_infos:
         row = tinfo["row"]
         gid = row.get("group_id")
+        originals = originals_for_target.get(tinfo["path"], [])
         tw = []
         if report["stale"]:
             tw.append("результат сканирования устарел")
-        if any(g["group_id"] == gid for g in all_marked_groups):
+        if gid in all_marked_ids:
             tw.append("помечены все участники группы")
-        if gid in hash_mismatch_groups:
-            tw.append("контрольная сумма не совпала")
         if any(w["code"] == "changed_file" and w.get("path") == tinfo["path"]
                for w in warnings):
             tw.append("файл изменён с момента экспорта")
@@ -833,9 +1051,9 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
             "size": tinfo["size"], "mtime_ns": tinfo["mtime_ns"],
             "ctime_ns": tinfo["ctime_ns"], "dir_sig": tinfo.get("dir_sig"),
             "group_id": gid,
-            "originals": originals_by_group.get(gid, []),
+            "originals": originals,
             "original_checks": [
-                original_fps[gid][op] for op in originals_by_group.get(gid, [])
+                original_fps[gid][op] for op in originals
                 if op in original_fps[gid]
             ],
             "warnings": tw,
