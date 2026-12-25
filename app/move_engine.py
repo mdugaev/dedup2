@@ -67,6 +67,32 @@ def is_service_path(path):
     return False
 
 
+def _service_tree_issue(ent):
+    """Проверка служебного имени ВНУТРИ перемещаемого/сравниваемого дерева.
+    Обычный !DEDUP.txt (созданная приложением заметка) допустимо игнорировать;
+    вложенная корзина !DEDUP-RECYCLE-BIN, журнал и служебные имена
+    неожиданного типа (каталог/симлинк вместо файла) — блокирующие.
+    Возвращает описание проблемы или None (обычный служебный файл)."""
+    name = str(ent.name).casefold()
+    try:
+        is_link = ent.is_symlink()
+        is_dir = (not is_link) and ent.is_dir(follow_symlinks=False)
+        is_file = (not is_link) and ent.is_file(follow_symlinks=False)
+    except OSError as e:
+        return "ошибка чтения служебного объекта %s: %s" % (ent.path, e)
+    if name == SERVICE_BIN.casefold():
+        return "вложенная служебная корзина внутри каталога: %s" % ent.path
+    if name == SERVICE_LOG.casefold():
+        return "служебный журнал внутри каталога: %s" % ent.path
+    if name == SERVICE_NOTE.casefold() or name.startswith(_SERVICE_PREFIXES):
+        if is_file:
+            return None  # обычная заметка/временный файл — игнорируем
+        return "служебное имя не является обычным файлом: %s" % ent.path
+    if is_dir or is_link or not is_file:
+        return "служебный объект неожиданного типа: %s" % ent.path
+    return None
+
+
 def source_write_error(source):
     """Проверка возможности записи в корень источника и корзину без
     создания файлов (check ничего не меняет на диске)."""
@@ -489,6 +515,9 @@ def _unsupported_in_tree(root, excluded=None):
         for ent in entries:
             try:
                 if is_service_name(ent.name):
+                    sissue = _service_tree_issue(ent)
+                    if sissue:
+                        return (sissue, False)
                     continue
                 if excluded is not None and excluded(ent.path):
                     continue
@@ -549,6 +578,33 @@ def _lstat_checked(path, kind, label):
         if not stat.S_ISREG(st.st_mode):
             return None, "%s больше не обычный файл: %s" % (label, path)
     return st, None
+
+
+def _physical_key(path, st=None):
+    """Ключ физической идентичности объекта: inode (dev, ino) и запись
+    каталога (dev, ino родителя, имя). Нужен для обнаружения одного
+    физического объекта по разным путям/монтированиям (bind mount) и
+    жёстких ссылок: realpath такие случаи не различает."""
+    if st is None:
+        st = os.lstat(path)
+    p = path.rstrip("/") or "/"
+    parent = os.path.dirname(p) or "/"
+    try:
+        pst = os.stat(parent)
+        pdev, pino = pst.st_dev, pst.st_ino
+    except OSError:
+        pdev = pino = None
+    return (st.st_dev, st.st_ino, pdev, pino, os.path.basename(p))
+
+
+def _same_physical_object(k1, k2):
+    """Один и тот же inode или одна и та же запись каталога (родитель+имя)."""
+    if not k1 or not k2:
+        return False
+    if k1[0] == k2[0] and k1[1] == k2[1]:
+        return True
+    return (k1[2] is not None and k1[3] is not None and
+            k1[2] == k2[2] and k1[3] == k2[3] and k1[4] == k2[4])
 
 
 def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
@@ -789,6 +845,7 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                     "path": p, "kind": kind, "dev": st.st_dev, "ino": st.st_ino,
                     "size": st.st_size, "mtime_ns": st.st_mtime_ns,
                     "ctime_ns": st.st_ctime_ns,
+                    "phys": _physical_key(p, st),
                 }
                 if kind == "dir":
                     issue = _unsupported_in_tree(p, excluded)
@@ -808,6 +865,13 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                     fp["dir_sig"] = sig_digest(sig)
                 original_fps[gid][p] = fp
 
+    # P0-01: один физический объект (bind mount / жёсткая ссылка) не может
+    # быть одновременно перемещаемой целью и «независимым» оригиналом.
+    orig_phys = []
+    for gid in affected:
+        for op, ofp in original_fps[gid].items():
+            orig_phys.append((op, ofp.get("phys")))
+    target_phys = []
     for row in marked_rows:
         p = row["path"]
         src, perr = _static_path_error(p, sources, excluded)
@@ -830,6 +894,32 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         if lerr:
             _err(errors, "target_type", lerr, row_id=row["row_id"], path=p)
             continue
+        tkey = _physical_key(p, st)
+        dup = None
+        for tp, tk in target_phys:
+            if _same_physical_object(tkey, tk):
+                dup = tp
+                break
+        if dup is not None:
+            _err(errors, "same_physical_target",
+                 "два помеченных пути %s и %s — один и тот же физический объект; "
+                 "перемещение запрещено" % (dup, p),
+                 row_id=row["row_id"], path=p)
+            continue
+        same_orig = None
+        for op, ok in orig_phys:
+            if _same_physical_object(tkey, ok):
+                same_orig = op
+                break
+        if same_orig is not None:
+            _err(errors, "same_physical_object",
+                 "помеченный объект %s и сохраняемый оригинал %s — один и тот же "
+                 "физический объект (совпадение inode или каталога+имени; "
+                 "возможны bind mount или жёсткая ссылка); перемещение запрещено"
+                 % (p, same_orig),
+                 row_id=row["row_id"], path=p)
+            continue
+        target_phys.append((p, tkey))
         dir_sig_now = None
         if kind == "file":
             changed = False
@@ -1414,13 +1504,21 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
     run_id = "run-%d-%s" % (int(time.time()), secrets.token_hex(4))
     result = {"batch_id": batch_id, "run_id": run_id, "moved": [],
               "failed": [], "batch_errors": [], "log_errors": [],
-              "started": now, "finished": None, "cancelled": False}
-    # P1-02: план и batch_id долговечны до первого rename — после сбоя
-    # процесс восстановит историю/журнал/!DEDUP.txt/индекс по этой записи
+              "started": now, "finished": None, "cancelled": False,
+              "plan_saved": False}
+    # План и batch_id должны быть долговечны ДО первого rename — иначе после
+    # сбоя нечего восстанавливать. Ошибка сохранения — блокирующая: ничего
+    # не перемещаем и не создаём корзину/партию.
     try:
         store.move_run_start(run_id, batch_id, plan)
     except Exception as e:
-        log_fn("ВНИМАНИЕ: не удалось сохранить план перемещения: %s" % e)
+        reason = "не удалось сохранить план перемещения: %s" % e
+        log_fn("ОШИБКА: %s — перемещение не начато" % reason)
+        result["batch_errors"].append({"source": "План партии",
+                                       "reason": reason})
+        result["finished"] = time.time()
+        return result
+    result["plan_saved"] = True
     source_info = {}  # source -> {"bin":..., "batch":..., "ok":bool}
     for s in sources:
         try:
@@ -1467,11 +1565,9 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
 
     notes = {}
     cancelled = False
-    # P2-06: глубокая проверка состава оригиналов-каталогов выполняется
-    # один раз на оригинал за партию; лёгкая проверка lstat/отпечатка
-    # по-прежнему идёт перед каждым перемещением и ловит исчезновение/
-    # изменение корня оригинала
-    verified_orig_dirs = set()
+    # Состав каждого сохраняемого оригинала-каталога перепроверяется перед
+    # КАЖДЫМ перемещением: файл внутри оригинала мог измениться между
+    # переносами, не меняя mtime корня каталога. Кэшировать это нельзя.
     for t in targets:
         if cancel_check():
             # P1-02: отмена прекращает новые перемещения; уже выполненные
@@ -1531,11 +1627,6 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                     reason = "оригинал изменился после проверки: %s" % op
                     break
                 if oc.get("kind") == "dir" and oc.get("dir_sig"):
-                    okey = (op, oc.get("dir_sig"), oc.get("dev"), oc.get("ino"),
-                            oc.get("size"), oc.get("mtime_ns"),
-                            oc.get("ctime_ns"))
-                    if okey in verified_orig_dirs:
-                        continue
                     issue = _unsupported_in_tree(op, excluded)
                     if issue:
                         reason = "оригинал содержит неподдерживаемый объект после проверки: %s" % issue[0]
@@ -1553,7 +1644,6 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                     if sig_digest(osig) != oc["dir_sig"]:
                         reason = "состав оригинала изменился после проверки: %s" % op
                         break
-                    verified_orig_dirs.add(okey)
         # для каталога заново сверяем состав всего поддерева
         if reason is None and kind == "dir":
             ex_inside = _excluded_inside(src, plan.get("excludes") or [])
@@ -1598,6 +1688,10 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                       or (t.get("ctime_ns") is not None
                           and st2.st_ctime_ns != t.get("ctime_ns"))):
                     reason = "объект изменился после проверки"
+        if reason is None and cancel_check():
+            cancelled = True
+            result["cancelled"] = True
+            break
         if reason is None:
             rel = os.path.relpath(src, t["source"])
             if rel.startswith(".."):
@@ -1611,6 +1705,12 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
                                             info.get("uid"), info.get("gid"))
                     if os.path.lexists(dest):
                         raise OSError("назначение уже существует: %s" % dest)
+                    # отмена могла прийти во время длительной проверки/
+                    # подготовки — последняя точка перед физическим rename
+                    if cancel_check():
+                        cancelled = True
+                        result["cancelled"] = True
+                        break
                     os.rename(src, dest)
                 except OSError as e:
                     if e.errno == errno.EXDEV:
@@ -1663,8 +1763,7 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
             result["log_errors"].append({"path": note_dir, "error": msg})
             log_fn(msg)
     result["finished"] = time.time()
-    try:
-        store.move_run_finish(run_id, "cancelled" if cancelled else "finished")
-    except Exception as e:
-        log_fn("ВНИМАНИЕ: не удалось сохранить состояние партии: %s" % e)
+    # Окончательный статус партии (finished/cancelled) выставляется только
+    # после успешного обновления индекса — см. server._move_exec_task и
+    # recover_move_runs(). Здесь запись move_runs намеренно остаётся running.
     return result

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -890,6 +891,255 @@ class TestMove(unittest.TestCase):
         self.assertEqual(len([e for e in hist2["events"]
                               if e["status"] == "moved"]), 1)
 
+    def test_p0_01_same_physical_object_blocked(self):
+        # P0-01: один и тот же физический объект (здесь жёсткая ссылка с
+        # одинаковыми dev/ino; в реальности также bind mount) не может быть
+        # одновременно помеченной целью и «независимым» оригиналом
+        a = os.path.join(self.src, "a", "link.bin")
+        b = os.path.join(self.src, "b", "link.bin")
+        mk(a, big(40))
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        os.link(a, b)
+        self.add_source()
+        self.scan("file")
+        _raw, rows = self.export("file")
+        self.assertEqual(len(rows), 2)
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1"}))
+        self.assertTrue(rep["blocking"], rep)
+        self.assertFalse(rep["can_move"])
+        self.assertTrue(any(e["code"] == "same_physical_object"
+                            for e in rep["errors"]), rep["errors"])
+        self.assertTrue(os.path.isfile(a) and os.path.isfile(b))
+
+    def test_p1_05_nested_service_objects_block_move(self):
+        # P1-05: вложенная корзина !DEDUP-RECYCLE-BIN блокирует перемещение
+        # родителя; обычный !DEDUP.txt допустим, но каталог с таким именем —
+        # неподдерживаемый объект
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 120)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 120)
+        mk(os.path.join(a, move_engine.SERVICE_BIN, "old.bin"),
+           b"old" * 1024)
+        self.add_source()
+        self.scan("dir", min_size_mb=0)
+        _raw, rows = self.export("dir")
+        self.assertEqual(len(rows), 2)
+        rep = self.check_xlsx(self.make_marked(rows, {a: "1"}))
+        self.assertTrue(rep["blocking"], rep)
+        self.assertFalse(rep["can_move"])
+        errs = [e for e in rep["errors"] if e["code"] == "unsupported_inside"]
+        self.assertTrue(errs, rep["errors"])
+        self.assertTrue(any("служебная корзина" in (e.get("message") or "")
+                            for e in errs), errs)
+        self.assertTrue(os.path.isdir(a) and os.path.isdir(b))
+        # обычная заметка игнорируется, каталог с именем заметки — блокирует
+        t = os.path.join(self.case, "svc-tree")
+        os.makedirs(os.path.join(t, "sub"))
+        mk(os.path.join(t, move_engine.SERVICE_NOTE), b"note")
+        self.assertIsNone(move_engine._unsupported_in_tree(t))
+        # каталог с именем !DEDUP.txt внутри — блокирующий неожиданный тип
+        t2 = os.path.join(self.case, "svc-tree2")
+        os.makedirs(os.path.join(t2, move_engine.SERVICE_NOTE, "sub2"))
+        issue = move_engine._unsupported_in_tree(t2)
+        self.assertIsNotNone(issue)
+        self.assertIn("не является обычным файлом", issue[0])
+
+    def test_p1_01_plan_save_failure_blocks_move(self):
+        # P1-01: без долговечно сохранённого плана партии перемещение не
+        # начинается (никаких rename/создания корзины)
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(41))
+        mk(b, big(41))
+        self.add_source()
+        self.scan("file")
+        _raw, rows = self.export("file")
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        orig = server.STORE.move_run_start
+
+        def boom(*args, **kw):
+            raise sqlite3.OperationalError("disk full")
+
+        server.STORE.move_run_start = boom
+        try:
+            res = self.execute_check(rep["check_id"])
+        finally:
+            server.STORE.move_run_start = orig
+        self.assertFalse(res.get("plan_saved"))
+        self.assertEqual(res["moved"], [], res)
+        self.assertEqual(res["failed"], [], res)
+        self.assertTrue(res["batch_errors"], res)
+        self.assertIn("план", res["batch_errors"][0]["reason"].lower())
+        self.assertTrue(os.path.isfile(a) and os.path.isfile(b))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.src, move_engine.SERVICE_BIN)))
+        self.assertEqual(server.STORE.open_move_runs(), [])
+
+    def test_p1_03_cancel_immediately_before_rename(self):
+        # P1-03: отмена, пришедшая после проверок и подготовки каталогов,
+        # но до os.rename(), не должна перемещать текущий объект
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(42))
+        mk(b, big(42))
+        self.add_source()
+        self.scan("file")
+        _raw, rows = self.export("file")
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        orig = move_engine._make_batch_parents
+
+        def hook(parent, batch, uid=None, gid=None):
+            orig(parent, batch, uid, gid)
+            with server._TASKS_LOCK:
+                for t in server.TASKS.values():
+                    if t.get("kind") == "move_exec" and t["state"] == "running":
+                        t["cancel"].set()
+
+        move_engine._make_batch_parents = hook
+        try:
+            res = self.execute_check(rep["check_id"])
+        finally:
+            move_engine._make_batch_parents = orig
+        self.assertTrue(res.get("cancelled"), res)
+        self.assertEqual(res["moved"], [], res)
+        self.assertEqual(res["failed"], [], res)
+        self.assertTrue(os.path.isfile(b))
+        self.assertTrue(os.path.isfile(a))
+
+    def test_p1_02_index_refresh_failure_leaves_run_open_and_recovers(self):
+        # P1-02: партия закрывается только после успешного обновления
+        # индекса; ошибка индекса не меняет версию и оставляет run открытым
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        mk(a, big(43))
+        mk(b, big(43))
+        self.add_source()
+        self.scan("file")
+        _raw, rows = self.export("file")
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        gen0 = server.STORE.index_generation()
+        orig = server.STORE.apply_removed_paths
+
+        def boom(items):
+            raise sqlite3.OperationalError("database is locked")
+
+        server.STORE.apply_removed_paths = boom
+        try:
+            res = self.execute_check(rep["check_id"])
+        finally:
+            server.STORE.apply_removed_paths = orig
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertTrue(res.get("index_refresh_error"), res)
+        self.assertEqual(server.STORE.index_generation(), gen0)
+        self.assertIsNotNone(server.STORE.get_file(b))  # индекс ещё старый
+        self.assertEqual(len(server.STORE.open_move_runs()), 1)
+        # восстановление при старте дозавершает индекс и закрывает партию
+        rec = server.recover_move_runs(store=server.STORE)
+        self.assertEqual(len(rec), 1, rec)
+        self.assertEqual(server.STORE.open_move_runs(), [])
+        self.assertIsNone(server.STORE.get_file(b))
+        self.assertIsNotNone(server.STORE.get_file(a))
+        self.assertGreater(server.STORE.index_generation(), gen0)
+
+    def test_p1_04_recovery_new_file_same_name_and_source_missing(self):
+        # P1-04: новый файл с тем же именем после сбоя не маскирует
+        # уже перемещённый старый объект; недоступный источник откладывает
+        # восстановление и не закрывает партию
+        a = os.path.join(self.src, "a", "photo.jpg")
+        b = os.path.join(self.src, "b", "photo.jpg")
+        c = os.path.join(self.src, "c", "photo.jpg")
+        for p in (a, b, c):
+            mk(p, big(44))
+        self.add_source()
+        self.scan("file")
+        _raw, rows = self.export("file")
+        rep = self.check_xlsx(self.make_marked(rows, {b: "1", c: "1"}))
+        self.assertTrue(rep["can_move"], rep)
+        with server._MOVE_LOCK:
+            plan = json.loads(json.dumps(server.MOVE_STATE["checked"]["plan"]))
+        batch_id = "crash-new-file"
+        server.STORE.move_run_start("run-crash-new", batch_id, plan)
+        bin_root = os.path.join(self.src, move_engine.SERVICE_BIN)
+        dest_b = os.path.join(bin_root, batch_id, "b", "photo.jpg")
+        os.makedirs(os.path.dirname(dest_b), exist_ok=True)
+        os.rename(b, dest_b)
+        # на исходном месте появился новый файл с тем же именем
+        mk(b, big(99))
+        recovered = server.recover_move_runs(store=server.STORE)
+        self.assertEqual(len(recovered), 1, recovered)
+        self.assertEqual(len(recovered[0]["moved"]), 1)
+        self.assertTrue(os.path.isfile(dest_b))
+        self.assertTrue(os.path.isfile(b))  # новый файл не тронут
+        self.assertIsNone(server.STORE.get_file(b))  # старая запись убрана
+        self.assertIsNotNone(server.STORE.get_file(c))
+        code, hist = self.req("GET", "/api/history")
+        moved_ev = [e for e in hist["events"] if e["status"] == "moved"]
+        self.assertEqual(len(moved_ev), 1, hist)
+        self.assertEqual(moved_ev[0]["source_path"], b)
+        self.assertEqual(server.STORE.open_move_runs(), [])
+
+        # недоступный источник: партия остаётся running до подключения
+        mk(b, big(44))
+        a2 = os.path.join(self.src, "a", "second.bin")
+        b2 = os.path.join(self.src, "b", "second.bin")
+        mk(a2, big(45))
+        mk(b2, big(45))
+        self.scan("file", walk=True)
+        _raw, rows2 = self.export("file")
+        rep2 = self.check_xlsx(self.make_marked(rows2, {b2: "1"}))
+        self.assertTrue(rep2["can_move"], rep2)
+        with server._MOVE_LOCK:
+            plan2 = json.loads(json.dumps(server.MOVE_STATE["checked"]["plan"]))
+        batch2 = "crash-offline"
+        server.STORE.move_run_start("run-crash-off", batch2, plan2)
+        dest2 = os.path.join(bin_root, batch2, "b", "second.bin")
+        os.makedirs(os.path.dirname(dest2), exist_ok=True)
+        os.rename(b2, dest2)
+        away = self.src + "-offline"
+        os.rename(self.src, away)
+        try:
+            self.assertEqual(
+                server.recover_move_runs(store=server.STORE), [])
+            self.assertEqual(len(server.STORE.open_move_runs()), 1)
+        finally:
+            os.rename(away, self.src)
+        rec2 = server.recover_move_runs(store=server.STORE)
+        self.assertEqual(len(rec2), 1, rec2)
+        self.assertEqual(server.STORE.open_move_runs(), [])
+
+    def test_p1_09_p1_10_hash_metadata_and_generation(self):
+        # P1-09: изменившийся файл не получает новый хэш со старыми
+        # метаданными — запись обновляется, кандидат требует повторного поиска.
+        # P1-10: запись хэша неизменённого файла не меняет версию индекса.
+        a = os.path.join(self.src, "a", "changed.bin")
+        b = os.path.join(self.src, "b", "stable.bin")
+        mk(a, big(46))
+        mk(b, big(47))
+        self.add_source()
+        self.scan("file", use_hash=False, min_size_mb=0)
+        old_size = server.STORE.get_file(a)["size"]
+        new_data = big(48, 1300 * 1024)
+        mk(a, new_data, T + 20)
+        st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
+        gen0 = server.STORE.index_generation()
+        with self.assertRaises(OSError) as cm:
+            server.ensure_file_hash(a, 1, st, threading.Event())
+        self.assertIn("изменился с момента индексации", str(cm.exception))
+        row_a = server.STORE.get_file(a)
+        self.assertNotEqual(old_size, len(new_data))
+        self.assertEqual(row_a["size"], len(new_data))
+        self.assertEqual(row_a["mtime_ns"], os.lstat(a).st_mtime_ns)
+        self.assertIsNone(row_a["hash"])
+        self.assertGreater(server.STORE.index_generation(), gen0)
+        # неизменённый файл: хэш пишется, версия индекса не меняется
+        gen_b = server.STORE.index_generation()
+        h = server.ensure_file_hash(b, 1, st, threading.Event())
+        self.assertTrue(h)
+        self.assertEqual(server.STORE.index_generation(), gen_b)
+        self.assertEqual(server.STORE.get_file(b)["hash"], h)
+
     def test_p2_04_export_batches_identities_and_single_pass(self):
         # P2-04/P2-03: экспорт не делает N+1 get_file на строку — отпечатки
         # читаются пакетно на группу, снимок и XLSX строятся без дублей
@@ -932,10 +1182,9 @@ class TestMove(unittest.TestCase):
         self.assertTrue(all(r.get("ino") is not None and
                             r.get("mtime_ns") is not None for r in snap["rows"]))
 
-    def test_p2_06_dir_original_deep_check_cached_in_batch(self):
-        # P2-06: состав оригинала-каталога глубоко проверяется один раз
-        # на партию, при этом лёгкая проверка корня остаётся перед каждым
-        # перемещением
+    def test_p0_02_dir_original_rechecked_before_each_move(self):
+        # P0-02: состав оригинала-каталога перепроверяется перед КАЖДЫМ
+        # перемещением (кэш между переносами запрещён)
         o = os.path.join(self.src, "a", "data")
         m1 = os.path.join(self.src, "b", "data")
         m2 = os.path.join(self.src, "c", "data")
@@ -943,7 +1192,7 @@ class TestMove(unittest.TestCase):
             mk(os.path.join(d, "inner.bin"), big(51))
         self.add_source()
         self.scan("dir", min_size_mb=0)
-        raw, rows = self.export("dir")
+        _raw, rows = self.export("dir")
         marks = {}
         for r in rows:
             if r["path"] in (m1, m2):
@@ -964,8 +1213,49 @@ class TestMove(unittest.TestCase):
         finally:
             server._subtree_sig_disk = orig_sig
         self.assertEqual(len(res["moved"]), 2, res)
-        self.assertEqual(calls.count(o), 1, calls)
+        self.assertEqual(calls.count(o), 2, calls)
         self.assertTrue(os.path.isdir(o))
+
+    def test_p0_02_original_change_between_moves_blocks_next(self):
+        # Изменение вложенного файла оригинала после первого переноса
+        # (mtime корня каталога не меняется) должно блокировать следующий
+        # перенос, а не пропускаться из-за кэша.
+        o = os.path.join(self.src, "a", "data")
+        m1 = os.path.join(self.src, "b", "data")
+        m2 = os.path.join(self.src, "c", "data")
+        for d in (o, m1, m2):
+            mk(os.path.join(d, "inner.bin"), big(52))
+        self.add_source()
+        self.scan("dir", min_size_mb=0)
+        _raw, rows = self.export("dir")
+        marks = {r["path"]: "1" for r in rows if r["path"] in (m1, m2)}
+        rep = self.check_xlsx(self.make_marked(rows, marks))
+        self.assertTrue(rep["can_move"], rep)
+        state = {"mutated": False}
+        orig_log = move_engine._log_event
+
+        def spy_log(bin_root, store, ev, line, log_fn=None):
+            orig_log(bin_root, store, ev, line, log_fn)
+            if ev.get("status") == "moved" and not state["mutated"]:
+                state["mutated"] = True
+                # только содержимое вложенного файла; корень o не трогаем
+                with open(os.path.join(o, "inner.bin"), "wb") as f:
+                    f.write(big(99))
+                os.utime(os.path.join(o, "inner.bin"), (T, T))
+
+        move_engine._log_event = spy_log
+        try:
+            res = self.execute_check(rep["check_id"])
+        finally:
+            move_engine._log_event = orig_log
+        self.assertEqual(len(res["moved"]), 1, res)
+        self.assertEqual(len(res["failed"]), 1, res)
+        self.assertIn("состав оригинала изменился после проверки",
+                      res["failed"][0]["reason"])
+        self.assertTrue(os.path.isdir(o))
+        remaining = m2 if res["moved"][0]["path"] == m1 else m1
+        self.assertTrue(os.path.isdir(remaining))
+        self.assertEqual(server.STORE.open_move_runs(), [])
 
     def test_7_3_reduced_hash_mb_warns(self):
         # 7.3: проверка с N меньше, чем при исходном поиске с хэшем —

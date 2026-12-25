@@ -2064,6 +2064,12 @@ function renderMoveResult(res) {
     `ошибок партии ${res.batch_errors.length}. ` +
     "Место на диске освободится только после ручной очистки корзины.";
   box.appendChild(sum);
+  if (res.index_refresh_error) {
+    const iw = document.createElement("div");
+    iw.className = "warnbox";
+    iw.textContent = "Внимание: " + res.index_refresh_error + ".";
+    box.appendChild(iw);
+  }
   const addList = (title, items, cls) => {
     if (!items.length) return;
     const d = document.createElement("div");

@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -904,12 +904,12 @@ class Store:
     def fill_identity(self, path, ctime_ns, ino, dev):
         """Дописать идентичность файла (H2) НЕ трогая хэш — для строк,
         созданных до появления столбцов, когда хэш пересчитан по текущему
-        состоянию и его нужно закрепить отпечатком."""
+        состоянию и его нужно закрепить отпечатком. Это не изменение
+        содержимого/состава индекса, версию не увеличиваем."""
         with self._lock:
             self._conn.execute(
                 "UPDATE files SET ctime_ns = ?, ino = ?, dev = ? WHERE path = ?",
                 (ctime_ns, ino, dev, path))
-            self._mut += 1
             self._conn.commit()
 
     def delete_file(self, path):
@@ -920,12 +920,14 @@ class Store:
             self._conn.commit()
 
     def set_file_hash(self, path, h, mb, now):
+        """Запись/обновление кэша хэша неизменённого файла: это не
+        изменение состава индекса, поэтому _mut/index_generation не
+        меняются (P1-10)."""
         with self._lock:
             self._conn.execute(
                 "UPDATE files SET hash = ?, hash_mb = ?, hash_scheme = ?, "
                 "updated = ? WHERE path = ?",
                 (h, mb, HASH_SCHEME, now, path))
-            self._mut += 1
             self._conn.commit()
 
     def get_file(self, path):
@@ -1150,13 +1152,14 @@ class Store:
             self._conn.commit()
 
     def set_dir_hash(self, path, h, mb, now):
+        """Запись/обновление кэша хэша неизменённого каталога (P1-10):
+        состав индекса не меняется, версию не увеличиваем."""
         with self._lock:
             epoch = self._dir_cache_epoch_locked()
             self._conn.execute(
                 "UPDATE dirs SET hash = ?, hash_mb = ?, hash_scheme = ?, "
                 "hash_epoch = ?, updated = ? WHERE path = ?",
                 (h, mb, HASH_SCHEME, epoch, now, path))
-            self._mut += 1
             self._conn.commit()
 
     def get_dir(self, path):
@@ -2562,18 +2565,22 @@ def ensure_file_hash(path, mb, st, cancel):
         raise _stat_error(path, e)
     known = (row["ctime_ns"] is not None and row["ino"] is not None
              and row["dev"] is not None)
+    fp_before = _fp_of_stat(before)
+    # P1-09: актуальность метаданных проверяется ВСЕГДА до решения о
+    # повторном использовании или расчёте хэша — независимо от того,
+    # есть ли уже хэш в кэше. Иначе новый хэш изменившегося файла мог бы
+    # записаться к старой записи индекса (старые размер/дата/отпечаток).
+    if known and _row_fp(row) != fp_before:
+        if STORE.upsert_file(path, row["name"], fp_before[0], fp_before[1],
+                             fp_before[2], time.time(), fp_before[3],
+                             fp_before[4], fp_before[5]):
+            STORE.invalidate_ancestors(path)
+        STORE.bump_index_generation()
+        raise OSError("файл изменился с момента индексации "
+                      "(запись обновлена): " + path)
     if row["hash"] and row["hash_mb"] == mb and row.get("hash_scheme") == HASH_SCHEME:
-        if known and _row_fp(row) == _fp_of_stat(before):
-            return row["hash"]
         if known:
-            # H1: запись индекса устарела — обновить (хэш обнуляется),
-            # предков инвалидировать и потребовать повторный поиск
-            fp = _fp_of_stat(before)
-            if STORE.upsert_file(path, row["name"], fp[0], fp[1], fp[2],
-                                 time.time(), fp[3], fp[4], fp[5]):
-                STORE.invalidate_ancestors(path)
-            raise OSError("файл изменился с момента индексации "
-                          "(запись обновлена): " + path)
+            return row["hash"]
         STORE.fill_identity(path, before.st_ctime_ns, before.st_ino,
                             before.st_dev)
     st["files_seen"] += 1
@@ -2588,7 +2595,7 @@ def ensure_file_hash(path, mb, st, cancel):
 
     h = fast_file_hash(path, mb * ONE_MB, check=_midfile_check)
     after = os.stat(path, follow_symlinks=False)
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if _fp_of_stat(after) != fp_before:
         raise OSError("файл изменён во время хэширования: " + path)
     if not known:
         STORE.fill_identity(path, before.st_ctime_ns, before.st_ino,
@@ -3205,7 +3212,10 @@ def verify_index(tab, groups, mb, use_date=False, task=None):
     try:
         rep = _verify_index(tab, groups, mb, use_date=use_date, task=task)
     finally:
-        if STORE.index_mutation_seq() != seq0:
+        # метаданные могли измениться внутри (upsert/drop) без явного bump;
+        # если ensure_file_hash уже поднял версию — второй раз не увеличиваем
+        if STORE.index_mutation_seq() != seq0 and \
+                STORE.index_generation() == gen0:
             STORE.bump_index_generation()
     rep["index_changed"] = STORE.index_generation() != gen0
     rep["index_generation"] = STORE.index_generation()
@@ -3512,29 +3522,70 @@ def _move_check_task(t):
 
 def _refresh_index_after_moves(moved):
     """P2-02: убрать перемещённые пути из индекса и точечно обновить
-    родителей/предков без повторного обхода диска; P1-03: увеличить
-    версию индекса и пометить устаревшими результаты обеих вкладок."""
+    родителей/предков без повторного обхода диска. Возвращает True только
+    при успешном обновлении: при ошибке версия индекса НЕ меняется, а
+    партия должна остаться незавершённой (running) для восстановления."""
     if not moved:
-        return
+        return True
     items = [(m["path"], m.get("kind") or "file") for m in moved]
     try:
         STORE.apply_removed_paths(items)
-    except sqlite3.Error as e:
+    except Exception as e:
         log("ВНИМАНИЕ: не удалось обновить индекс после перемещения: %s" % e)
+        return False
     STORE.bump_index_generation()
     with _LAST_LOCK:
         for k in LAST_RESULTS:
             if LAST_RESULTS[k].get("scan"):
                 LAST_RESULTS[k]["stale"] = True
+    return True
+
+
+def _recovery_target_state(src, dest, target):
+    """Состояние цели партии при восстановлении после сбоя.
+    Возвращает 'moved' | 'not_moved' | 'unknown'. Использует сохранённые в
+    плане dev/ino: новый файл с тем же именем на исходном месте не должен
+    маскировать уже перемещённый старый объект, а неясные случаи не
+    закрываются автоматически."""
+    src_exists = os.path.lexists(src)
+    dest_exists = os.path.lexists(dest)
+    t_dev, t_ino = target.get("dev"), target.get("ino")
+    have_id = t_dev is not None and t_ino is not None
+
+    def matches(path):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) == (t_dev, t_ino)
+
+    if not src_exists and dest_exists:
+        if not have_id:
+            return "moved"  # план старого формата без отпечатка
+        return "moved" if matches(dest) else "unknown"
+    if src_exists and not dest_exists:
+        if not have_id:
+            return "not_moved"
+        return "not_moved" if matches(src) else "unknown"
+    if src_exists and dest_exists:
+        if not have_id:
+            return "unknown"
+        # Исходный путь занят новым объектом, а в корзине — старый
+        # перемещённый: это не «не перемещался», а состоявшийся перенос.
+        if matches(dest) and not matches(src):
+            return "moved"
+        return "unknown"
+    return "unknown"  # нет ни исходника, ни объекта в корзине
 
 
 def recover_move_runs(store=None, log_fn=None):
-    """P1-02: завершение незавершённых партий перемещения после сбоя.
-    Для записи move_runs в состоянии running проверяет план: объекты,
-    которых нет в источнике, но есть в папке партии корзины, считаются
-    перемещёнными (даже если процесс упал до записи истории); им
-    дописываются история/журнал (если отсутствуют), обновляется
-    !DEDUP.txt и точечно индекс. Возвращает список восстановленных партий."""
+    """Завершение незавершённых партий перемещения после сбоя.
+    Партия закрывается автоматически только если все источники доступны,
+    а состояние каждой цели достоверно определено по паре
+    «исходник/корзина» и сохранённым dev/ino. Неясные состояния и
+    недоступные источники оставляют запись running для следующей попытки.
+    После записи истории/заметок индекс обновляется ДО закрытия партии;
+    ошибка индекса также оставляет партию незавершённой."""
     store = store or STORE
     log_fn = log_fn or log
     recovered = []
@@ -3547,26 +3598,68 @@ def recover_move_runs(store=None, log_fn=None):
         batch_id = run.get("batch_id")
         plan = run.get("plan") if isinstance(run.get("plan"), dict) else {}
         targets = plan.get("targets") if isinstance(plan.get("targets"), list) else []
-        moved = []
-        notes = {}
         try:
+            plan_sources = plan.get("sources")
+            if not isinstance(plan_sources, list) or not plan_sources:
+                plan_sources = sorted({
+                    t.get("source") for t in targets
+                    if isinstance(t, dict) and isinstance(t.get("source"), str)})
+            unavailable = [s for s in plan_sources
+                           if not isinstance(s, str) or not os.path.isdir(s)]
+            if unavailable:
+                log_fn("ВНИМАНИЕ: восстановление партии %s отложено — "
+                       "источник недоступен: %s"
+                       % (batch_id, ", ".join(str(x) for x in unavailable)))
+                continue
+
+            moved_specs = []
+            unknown = []
             for t in targets:
                 if not isinstance(t, dict):
+                    unknown.append({"path": None,
+                                    "reason": "повреждённая запись плана"})
                     continue
                 src = t.get("path")
                 source = t.get("source")
                 kind = t.get("kind") or "file"
                 if not isinstance(src, str) or not isinstance(source, str):
+                    unknown.append({"path": src,
+                                    "reason": "некорректный путь в плане"})
                     continue
-                if os.path.lexists(src):
-                    continue  # не перемещался
+                if not os.path.isdir(source):
+                    unknown.append({"path": src,
+                                    "reason": "источник недоступен: %s" % source})
+                    continue
                 rel = os.path.relpath(src, source)
-                if rel.startswith(".."):
+                if rel.startswith("..") or os.path.isabs(rel):
+                    unknown.append({"path": src,
+                                    "reason": "путь вне источника"})
                     continue
                 binp = os.path.join(source.rstrip("/"), move_engine.SERVICE_BIN)
                 dest = os.path.join(binp, batch_id, rel)
-                if not os.path.lexists(dest):
+                state = _recovery_target_state(src, dest, t)
+                if state == "not_moved":
                     continue
+                if state == "unknown":
+                    unknown.append({
+                        "path": src,
+                        "reason": "состояние объекта не определено "
+                                  "(исходник/корзина не совпадают с отпечатком)"})
+                    continue
+                moved_specs.append((t, src, source, kind, binp, dest))
+            if unknown:
+                sample = "; ".join(
+                    "%s: %s" % (u.get("path") or "—", u.get("reason"))
+                    for u in unknown[:5])
+                log_fn("ВНИМАНИЕ: партия %s не закрыта автоматически: %s%s"
+                       % (batch_id, sample,
+                          " (и ещё %d)" % (len(unknown) - 5)
+                          if len(unknown) > 5 else ""))
+                continue
+
+            moved = []
+            notes = {}
+            for t, src, source, kind, binp, dest in moved_specs:
                 originals = list(t.get("originals") or [])
                 warnings = list(t.get("warnings") or [])
                 if not store.history_has_moved(batch_id, src):
@@ -3611,7 +3704,10 @@ def recover_move_runs(store=None, log_fn=None):
                     except OSError as e:
                         log_fn("ВНИМАНИЕ: не удалось обновить !DEDUP.txt в %s: %s"
                                % (nd, e))
-                _refresh_index_after_moves(moved)
+                if not _refresh_index_after_moves(moved):
+                    log_fn("ВНИМАНИЕ: партия %s: индекс не обновлён — "
+                           "запись оставлена незавершённой" % batch_id)
+                    continue
             store.move_run_finish(run["id"], "recovered")
             if moved:
                 log_fn("восстановлена партия %s после сбоя: перемещено %d"
@@ -3625,7 +3721,10 @@ def recover_move_runs(store=None, log_fn=None):
 
 
 def _move_exec_task(t):
-    """Задача «Переместить в корзину»: выполняет замороженный план."""
+    """Задача «Переместить в корзину»: выполняет замороженный план.
+    Окончательный статус партии (finished/cancelled) фиксируется только
+    ПОСЛЕ успешного обновления индекса; иначе запись остаётся running и
+    будет дозавершена recover_move_runs()."""
     plan = t["plan"]
     excluded = make_excluder(plan.get("excludes") or [])
     try:
@@ -3634,7 +3733,20 @@ def _move_exec_task(t):
             sig_disk_fn=lambda p, ex: _subtree_sig_disk(p, ex, strict=True))
     except move_engine.MoveCancelled:
         raise Cancelled()
-    _refresh_index_after_moves(result.get("moved") or [])
+    moved = result.get("moved") or []
+    if not _refresh_index_after_moves(moved):
+        result["index_refresh_error"] = (
+            "не удалось обновить индекс после перемещения; партия оставлена "
+            "незавершённой и будет восстановлена при следующем запуске")
+        return result
+    if result.get("plan_saved"):
+        try:
+            STORE.move_run_finish(
+                result.get("run_id"),
+                "cancelled" if result.get("cancelled") else "finished")
+        except Exception as e:
+            log("ВНИМАНИЕ: не удалось сохранить состояние партии: %s" % e)
+            result["run_finish_error"] = str(e)
     return result
 
 
@@ -4175,11 +4287,29 @@ class Handler(BaseHTTPRequestHandler):
                             # не должен индексироваться дважды (lexically вложенные
                             # источники допустимы: обход защищает полем entered)
                             real = os.path.realpath(norm)
+                            try:
+                                nst = os.stat(norm)
+                            except OSError as e:
+                                return self._err(400, "нет доступа к папке: %s" % e)
                             for s in STORE.list("sources"):
                                 rs = os.path.realpath(s)
                                 if real == rs:
                                     return self._err(400,
                                                      "тот же каталог уже добавлен как источник: %s" % s)
+                                # P0-01: разные точки монтирования (bind mount)
+                                # одного физического каталога имеют разный realpath,
+                                # но одинаковые dev/ino корня — это не независимый
+                                # источник.
+                                try:
+                                    sst = os.stat(s)
+                                except OSError:
+                                    sst = None
+                                if sst is not None and (nst.st_dev, nst.st_ino) == \
+                                        (sst.st_dev, sst.st_ino):
+                                    return self._err(
+                                        400,
+                                        "тот же физический каталог уже добавлен "
+                                        "как источник (через монтирование/ссылку): %s" % s)
                                 if (real.startswith(rs + "/") or rs.startswith(real + "/")) \
                                         and not norm.startswith(s.rstrip("/") + "/") \
                                         and not s.startswith(norm.rstrip("/") + "/"):
