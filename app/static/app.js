@@ -44,6 +44,7 @@ const state = {
   tab: "file",
   index: { files: 0, dirs: 0, last_walk: null },
   code_mtime: 0,
+  bootId: null,
   jobs: {
     file: { taskId: null, scanResult: null, timer: null,
             active: false, paused: false, stopping: false, phase: "",
@@ -86,6 +87,7 @@ async function loadState() {
   applySettings(st.settings);
   state.index = st.index || state.index;
   state.code_mtime = st.code_mtime || 0;
+  state.bootId = st.boot_id || null;
   $("ver-line").textContent = "Запущена версия " + st.version + " от " +
     fmtDate(st.code_mtime) + " (" + (st.code_path || "") + ")";
   if ($("exports-dir")) $("exports-dir").textContent = st.exports_dir || "";
@@ -989,12 +991,13 @@ function initSettings() {
     if (!confirm("Скачать новую версию, сделать бэкап прежнего кода " +
                  "и перезапустить приложение?")) return;
     const box = $("update-status");
-    const before = state.code_mtime || 0;
+    const beforeBoot = state.bootId || null;
+    const beforeMtime = state.code_mtime || 0;
     box.textContent = "скачиваю и проверяю код…";
     try {
       await api("/api/update", "POST");
       box.textContent = "перезапускаюсь…";
-      if (await waitNewCode(before)) {
+      if (await waitNewCode(beforeBoot, beforeMtime)) {
         window.location.reload();
         return;
       }
@@ -1006,13 +1009,19 @@ function initSettings() {
   };
 }
 
-// Ждём, пока процесс перезапустится на новом коде (mtime server.py
-// изменился); во время перезапуска /api/state недоступен — это норма
-async function waitNewCode(oldMtime) {
+// Ждём подтверждения, что отвечает уже НОВЫЙ процесс (boot_id сменился),
+// а не старый процесс, у которого на диске уже подменён server.py.
+// Во время перезапуска /api/state недоступен — это норма.
+async function waitNewCode(oldBootId, oldMtime) {
   for (let i = 0; i < 40; i++) {
     try {
       const st = await api("/api/state");
-      if (st.code_mtime !== oldMtime) return true;
+      if (oldBootId) {
+        if (st.boot_id && st.boot_id !== oldBootId) return true;
+      } else if (st.code_mtime !== oldMtime) {
+        // совместимость со старым сервером без boot_id
+        return true;
+      }
     } catch (e) { /* процесс перезапускается */ }
     await new Promise((r) => setTimeout(r, 700));
   }

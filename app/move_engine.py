@@ -25,11 +25,24 @@ _SERVICE_CASEFOLD = {SERVICE_BIN.casefold(), SERVICE_NOTE.casefold(),
 _SERVICE_PREFIXES = ("!dedup.txt.tmp-", "!dedup-log.txt.tmp-")
 ONE_MB = 1024 * 1024
 
-MARK_HEADER = "Удалить\n(1 — да; 0 или пусто — нет)"
+MARK_HEADER = "Удалить (1 — да; 0 или пусто — нет)"
 EXPORT_HEADERS = [
     MARK_HEADER, "Путь", "Тип", "Группа", "Размер", "Файлов",
     "Примечание", "ID строки",
 ]
+
+
+def export_headers(kind, include_note):
+    """Заголовки XLSX для конкретного экспорта: «Файлов» — только для
+    каталогов, «Примечание» — только если есть хотя бы одно сообщение.
+    ID строки всегда последняя (скрытая) колонка."""
+    cols = [MARK_HEADER, "Путь", "Тип", "Группа", "Размер"]
+    if kind == "dir":
+        cols.append("Файлов")
+    if include_note:
+        cols.append("Примечание")
+    cols.append("ID строки")
+    return cols
 
 
 class MoveCancelled(Exception):

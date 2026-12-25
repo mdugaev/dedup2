@@ -42,7 +42,8 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.3"
+VERSION = "2.1.4"
+BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
 MAX_GROUP_FILES = 2000      # предел файлов в одной группе выдачи
 BROWSE_LIMIT = 1000         # предел каталогов в пикере
@@ -51,6 +52,9 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
+# mtime запущенного файла фиксируется при импорте: подмена файла на диске
+# при обновлении не меняет идентичность ещё работающего процесса.
+APP_MTIME = int(os.path.getmtime(os.path.join(APP_DIR, "server.py")))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
@@ -2669,6 +2673,7 @@ class Handler(BaseHTTPRequestHandler):
         # --- API ---
         if p == "/api/health":
             return self._json(200, {"ok": True, "version": VERSION,
+                                    "boot_id": BOOT_ID,
                                     "uid": os.getuid(), "gid": os.getgid(),
                                     "db_persistent": STORE.persistent})
 
@@ -3050,8 +3055,9 @@ class Handler(BaseHTTPRequestHandler):
                 "db_persistent": STORE.persistent,
                 "db_check": STORE.db_check,
                 "version": VERSION,
+                "boot_id": BOOT_ID,
                 "code_path": os.path.join(APP_DIR, "server.py"),
-                "code_mtime": int(os.path.getmtime(os.path.join(APP_DIR, "server.py"))),
+                "code_mtime": APP_MTIME,
                 "settings": settings,
                 "exports_dir": move_engine.exports_dir(STORE),
                 "tasks": tasks, "drafts": drafts,
@@ -3125,7 +3131,7 @@ class Handler(BaseHTTPRequestHandler):
         exported_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         export_id = "%s-%s" % (ts, secrets.token_hex(3))
         stale_note = "Результат сканирования устарел (индекс обновлён после поиска)." if stale else ""
-        rows = []
+        export_entries = []
         snap_rows = []
         row_idx = 0
         dir_sig_cache = {}
@@ -3160,13 +3166,13 @@ class Handler(BaseHTTPRequestHandler):
                     "note": stale_note, "is_error": False, "dir_sig": dsig,
                 }
                 snap_rows.append(srow)
-                rows.append([
-                    "", path, "Файл" if kind == "file" else "Каталог",
-                    glabel,
-                    move_engine.human_size(size) if size is not None else "",
-                    str(cnt) if cnt not in (None, "") else "",
-                    stale_note, rid,
-                ])
+                export_entries.append({
+                    "path": path, "type": "Файл" if kind == "file" else "Каталог",
+                    "group": glabel,
+                    "size": move_engine.human_size(size) if size is not None else "",
+                    "files": str(cnt) if cnt not in (None, "") else "",
+                    "note": stale_note, "row_id": rid,
+                })
             for e in g.get("errors", []) or []:
                 row_idx += 1
                 rid = "%s:r%06d" % (export_id, row_idx)
@@ -3181,10 +3187,22 @@ class Handler(BaseHTTPRequestHandler):
                     "note": note, "is_error": True, "dir_sig": None,
                 }
                 snap_rows.append(srow)
-                rows.append([
-                    "", path, "Файл" if kind == "file" else "Каталог",
-                    glabel, "", "", note, rid,
-                ])
+                export_entries.append({
+                    "path": path, "type": "Файл" if kind == "file" else "Каталог",
+                    "group": glabel, "size": "", "files": "",
+                    "note": note, "row_id": rid,
+                })
+        include_note = any(bool(e["note"]) for e in export_entries)
+        headers = move_engine.export_headers(kind, include_note)
+        rows = []
+        for e in export_entries:
+            r = ["", e["path"], e["type"], e["group"], e["size"]]
+            if kind == "dir":
+                r.append(e["files"])
+            if include_note:
+                r.append(e["note"])
+            r.append(e["row_id"])
+            rows.append(r)
         snapshot = {
             "version": 1, "export_id": export_id, "created_at": time.time(),
             "exported_at": exported_at, "kind": kind, "params": params,
@@ -3196,12 +3214,18 @@ class Handler(BaseHTTPRequestHandler):
             log("ошибка сохранения снимка экспорта: %s" % e)
             return self._err(500, "не удалось сохранить снимок экспорта в %s: %s"
                              % (move_engine.exports_dir(STORE), e))
+        widths = [20, 52, 10, 30, 12]
+        if kind == "dir":
+            widths.append(9)
+        if include_note:
+            widths.append(44)
+        widths.append(26)
         try:
             body = xlsx_io.write_workbook(
-                move_engine.EXPORT_HEADERS, rows,
+                headers, rows,
                 sheet_name="Файлы" if kind == "file" else "Каталоги",
-                col_widths=[36, 52, 10, 30, 12, 9, 44, 26],
-                hidden_cols=[8])  # ID строки — служебная скрытая колонка
+                col_widths=widths,
+                hidden_cols=[len(headers)])  # ID строки — скрытая колонка
         except xlsx_io.XlsxError as e:
             return self._err(400, str(e))
         fname = "dedup-scan-%s-%s.xlsx" % (kind, ts)

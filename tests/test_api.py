@@ -187,6 +187,9 @@ class TestDedup(unittest.TestCase):
         code, h = self.req("GET", "/api/health")
         self.assertEqual(code, 200)
         self.assertTrue(h["ok"])
+        self.assertTrue(h.get("boot_id"))
+        code, stt = self.req("GET", "/api/state")
+        self.assertEqual(stt.get("boot_id"), h.get("boot_id"))
         r = urllib.request.urlopen(self.base + "/", timeout=10)
         html = r.read().decode("utf-8")
         self.assertIn("Поиск дубликатов", html)
@@ -440,7 +443,10 @@ class TestDedup(unittest.TestCase):
             self.assertEqual(len(sheets), 1)
             hdr_cells = sheets[0]["rows"][0]["cells"]
             headers = [hdr_cells[i + 1] for i in range(len(hdr_cells))]
-            self.assertEqual(headers, server.move_engine.EXPORT_HEADERS)
+            # «Файлов» — только в каталогах; «Примечание» — только при
+            # наличии сообщений (обычный экспорт без stale/ошибок)
+            self.assertEqual(headers,
+                             server.move_engine.export_headers(kind, False))
             marks = server.xlsx_io.extract_marks(raw)
             self.assertIsNone(marks["error"])
             rows = marks["rows"]

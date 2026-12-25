@@ -246,22 +246,67 @@ class TestMove(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
             styles = zf.read("xl/styles.xml").decode("utf-8")
-        # шапка: высота в две строки и wrap text
+        # шапка: высота в две строки, перенос текста, без принудительного \n
         self.assertIn('<row r="1" ht="30" customHeight="1">', sheet)
         self.assertIn('wrapText="1"', styles)
         self.assertIn('<alignment vertical="center" wrapText="1"/>', styles)
-        # заголовок «Удалить» разбит на две строки
+        self.assertIn('<col min="1" max="1" width="20" customWidth="1"/>', sheet)
         sheets = xlsx_io.read_sheets(raw)
         header_cells = sheets[0]["rows"][0]["cells"]
         self.assertEqual(header_cells[1],
-                         "Удалить\n(1 — да; 0 или пусто — нет)")
-        self.assertEqual(header_cells[8], "ID строки")
-        # ID строки скрыт от пользователя, но присутствует в файле
-        self.assertIn('<col min="8" max="8" width="26" customWidth="1" hidden="1"/>',
+                         "Удалить (1 — да; 0 или пусто — нет)")
+        # в файловом экспорте нет «Файлов» и (без сообщений) «Примечания»
+        headers = [header_cells[i + 1] for i in range(len(header_cells))]
+        self.assertEqual(headers,
+                         ["Удалить (1 — да; 0 или пусто — нет)", "Путь",
+                          "Тип", "Группа", "Размер", "ID строки"])
+        self.assertEqual(header_cells[6], "ID строки")
+        # ID строки — последняя скрытая колонка (остаётся в файле)
+        self.assertIn('<col min="6" max="6" width="26" customWidth="1" hidden="1"/>',
                       sheet)
         self.assertTrue(rows[0]["row_id"])
         # принудительного выпадающего списка 0/1 больше нет
         self.assertNotIn("dataValidations", sheet)
+
+    def test_export_dir_files_column_and_note_only_when_needed(self):
+        a = self._mk_dir(os.path.join(self.src, "a", "Album"), 45)
+        b = self._mk_dir(os.path.join(self.src, "b", "Album"), 45)
+        self.add_source()
+        self.scan("dir", min_size_mb=1)
+        raw, rows = self.export("dir")
+        self.assertEqual(len(rows), 2)
+        sheets = xlsx_io.read_sheets(raw)
+        header_cells = sheets[0]["rows"][0]["cells"]
+        headers = [header_cells[i + 1] for i in range(len(header_cells))]
+        self.assertEqual(headers,
+                         ["Удалить (1 — да; 0 или пусто — нет)", "Путь",
+                          "Тип", "Группа", "Размер", "Файлов", "ID строки"])
+        # «Файлов» заполнено для каталогов (cover.jpg + sub/info.txt = 2)
+        row2 = sheets[0]["rows"][1]["cells"]
+        self.assertEqual(row2[6], "2")
+        self.assertEqual(header_cells[7], "ID строки")
+        # после refresh_only результат устаревает → появляется «Примечание»
+        code, t = self.req("POST", "/api/scan",
+                           {"kind": "dir", "min_size_mb": 1, "use_date": False,
+                            "walk": True, "refresh_only": True})
+        self.assertEqual(code, 200, t)
+        task = self.wait_task(t["id"])
+        self.assertEqual(task["state"], "done", task.get("error"))
+        raw2, rows2 = self.export("dir")
+        self.assertEqual(len(rows2), 2)
+        sh2 = xlsx_io.read_sheets(raw2)
+        hc2 = sh2[0]["rows"][0]["cells"]
+        headers2 = [hc2[i + 1] for i in range(len(hc2))]
+        self.assertEqual(headers2,
+                         ["Удалить (1 — да; 0 или пусто — нет)", "Путь",
+                          "Тип", "Группа", "Размер", "Файлов", "Примечание",
+                          "ID строки"])
+        vals2 = sh2[0]["rows"][1]["cells"]
+        self.assertIn("устарел", vals2[7].lower())
+        with zipfile.ZipFile(io.BytesIO(raw2)) as zf:
+            sheet2 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        self.assertIn('<col min="8" max="8" width="26" customWidth="1" hidden="1"/>',
+                      sheet2)
 
     def test_upload_rejects_non_xlsx(self):
         code, body = self.upload_bytes(b"hello", "bad.txt")
