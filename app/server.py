@@ -43,8 +43,8 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "3.1.0"
-SCHEMA_VERSION = 4
+VERSION = "3.2.0"
+SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
 ONE_MB = 1024 * 1024
@@ -146,6 +146,20 @@ SHUTDOWN_CLOSE_TIMEOUT = 3.0  # максимум ждём закрытия БД 
 WAL_SOFT_LIMIT = 256 * ONE_MB   # предупреждение о размере WAL
 WAL_HARD_LIMIT = 1024 * ONE_MB  # остановка обхода, если WAL не сбрасывается
 WAL_CHECK_INTERVAL = 10.0       # как часто делать inline PASSIVE checkpoint
+# Поисковые SQL-индексы (B-tree). Строятся один раз: для новой пустой базы —
+# сразу при инициализации схемы; для уже накопленной базы — явной кнопкой
+# «Построить индексы поиска» в обслуживании (тяжёлая разовая операция).
+# Формат: (имя, таблица, колонки). Колонки подобраны под GROUP BY запросов
+# query_file_groups/query_dir_groups: ведущий size даёт range по порогу,
+# path в индексе покрывает фильтр активных источников без чтения таблицы.
+SEARCH_INDEXES = (
+    ("ix_files_search", "files", "size, name, mtime, path"),
+    ("ix_dirs_search_name", "dirs", "size, name, path"),
+    ("ix_dirs_search_name_date", "dirs",
+     "sig_epoch, size, name, dsig, path"),
+    ("ix_dirs_search_nsig", "dirs", "sig_epoch, size, nsig, path"),
+    ("ix_dirs_search_dsig", "dirs", "sig_epoch, size, dsig, path"),
+)
 UPDATE_CHECK_TIMEOUT = 120  # секунд на проверку нового кода (compile+import)
 _UPDATE_LOCK = threading.Lock()  # одно обновление одновременно
 
@@ -421,6 +435,9 @@ class Store:
             self._conn = sqlite3.connect(path, check_same_thread=False,
                                          timeout=30)
             self._conn.execute("PRAGMA busy_timeout=30000")
+            # поисковые GROUP BY и построение индексов: 64 МБ кэша вместо
+            # стандартных 2 МБ — меньше случайных чтений с HDD NAS
+            self._conn.execute("PRAGMA cache_size=-65536")
             self._path = path
             # производительность: WAL + synchronous=NORMAL убирают fsync
             # на каждый коммит (обход 3000+ файлов с commit на вставку
@@ -494,6 +511,7 @@ class Store:
                 ro = sqlite3.connect(self._path, check_same_thread=False,
                                      timeout=5)
                 ro.execute("PRAGMA busy_timeout=5000")
+                ro.execute("PRAGMA cache_size=-16384")
                 ro.execute("PRAGMA query_only=ON")
                 self._ro_conn = ro
             except sqlite3.Error as e:
@@ -558,6 +576,9 @@ class Store:
                 "path TEXT PRIMARY KEY, files INTEGER NOT NULL DEFAULT 0, "
                 "dirs INTEGER NOT NULL DEFAULT 0, "
                 "known INTEGER NOT NULL DEFAULT 1)")
+        for name, table, cols in SEARCH_INDEXES:
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS %s ON %s (%s)" % (name, table, cols))
         self._create_count_triggers()
         self._conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
         self._conn.commit()
@@ -590,8 +611,9 @@ class Store:
         же обходе проставится, хэши пересчитаются; nsig — дособирается
         один раз из dirs.meta под гейтом user_version (без обращения к диску)."""
         try:
-            if self._conn.execute(
-                    "PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            ver_before = self._conn.execute(
+                "PRAGMA user_version").fetchone()[0]
+            if ver_before >= SCHEMA_VERSION:
                 return
             cols = [r[1] for r in self._conn.execute("PRAGMA table_info(dirs)")]
             if "dsig" not in cols:
@@ -686,6 +708,18 @@ class Store:
                     "INSERT OR IGNORE INTO source_counts(path, files, dirs, known) "
                     "SELECT path, 0, 0, 0 FROM sources")
             self._create_count_triggers()
+            # Новая пустая база: поисковые индексы создаются сразу (это
+            # мгновенно). Уже накопленную базу не индексируем скрытно при
+            # старте — для неё есть явная кнопка «Построить индексы поиска».
+            empty = not self._conn.execute(
+                "SELECT 1 FROM files LIMIT 1").fetchone() and \
+                not self._conn.execute(
+                    "SELECT 1 FROM dirs LIMIT 1").fetchone()
+            if empty:
+                for name, table, cols in SEARCH_INDEXES:
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS %s ON %s (%s)"
+                        % (name, table, cols))
             self._conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
             self._conn.commit()
         except sqlite3.Error as e:
@@ -1704,6 +1738,90 @@ class Store:
                 "UPDATE source_counts SET files = 0, dirs = 0, known = 1")
             self._conn.commit()
 
+    @staticmethod
+    def _search_indexes_status_conn(conn):
+        try:
+            names = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        except sqlite3.Error:
+            names = set()
+        present = [n for n, _t, _c in SEARCH_INDEXES if n in names]
+        missing = [n for n, _t, _c in SEARCH_INDEXES if n not in names]
+        return {"ready": not missing, "present": present,
+                "missing": missing, "total": len(SEARCH_INDEXES)}
+
+    def search_indexes_status(self):
+        """Статус поисковых SQL-индексов; читается через RO-соединение,
+        чтобы не ждать писателя во время долгой операции."""
+        if self._ro_conn is not None:
+            try:
+                with self._ro_lock:
+                    return self._search_indexes_status_conn(self._ro_conn)
+            except sqlite3.Error:
+                pass
+        with self._lock:
+            return self._search_indexes_status_conn(self._conn)
+
+    def build_search_indexes(self, progress=None, cancel=None):
+        """Разовая явная операция: достроить отсутствующие поисковые
+        индексы. Каждый индекс создаётся отдельно и коммитится; после него
+        WAL сбрасывается (PASSIVE, при большом WAL — TRUNCATE). Отмена
+        прерывает текущий CREATE INDEX (SQLite откатит его), ранее
+        построенные индексы остаются."""
+        with self._lock:
+            present = {r[0] for r in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        todo = [spec for spec in SEARCH_INDEXES if spec[0] not in present]
+        total = len(todo)
+        if progress:
+            progress(0, total,
+                     "все индексы поиска уже построены" if not todo
+                     else "подготовка к построению индексов…")
+        created = []
+        for i, (name, table, cols) in enumerate(todo):
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if progress:
+                progress(i, total,
+                         "строю индекс %d из %d: %s (может занять время)"
+                         % (i + 1, total, name))
+            with self._lock:
+                if cancel is not None:
+                    self._conn.set_progress_handler(
+                        lambda: 1 if cancel.is_set() else 0, 10000)
+                try:
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS %s ON %s (%s)"
+                        % (name, table, cols))
+                    self._conn.commit()
+                except sqlite3.OperationalError:
+                    try:
+                        self._conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    raise
+                finally:
+                    if cancel is not None:
+                        self._conn.set_progress_handler(None, 0)
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    if self.wal_size() > WAL_SOFT_LIMIT:
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    self._conn.commit()
+                except sqlite3.Error as e:
+                    log("ВНИМАНИЕ: checkpoint после индекса %s: %s" % (name, e))
+            created.append(name)
+            log("построен индекс поиска: %s" % name)
+            if progress:
+                progress(i + 1, total,
+                         "построен индекс %d из %d: %s"
+                         % (i + 1, total, name))
+        status = self.search_indexes_status()
+        return {"created": created, "remaining": status["missing"],
+                "indexes": status}
+
     def wal_size(self):
         if not self._path:
             return 0
@@ -2220,19 +2338,24 @@ def query_file_groups(min_bytes, use_date, excludes=(), sources=None, cancel=Non
             return STORE.q_cancel(sql, args, cancel)
         return STORE.q(sql, args)
 
+    # Группировка идёт по индексу ix_files_search (size, name, mtime, path):
+    # ведущий size даёт range по порогу, path покрывает фильтр источников,
+    # порядок (size, name[, mtime]) избавляет от TEMP B-TREE для GROUP BY.
     if use_date:
-        inner = ("SELECT name, size, mtime FROM files WHERE size > ? AND "
-                 + scope + " GROUP BY name, size, mtime HAVING COUNT(*) >= 2")
+        inner = ("SELECT size, name, mtime FROM files WHERE size > ? AND "
+                 + scope + " GROUP BY size, name, mtime HAVING COUNT(*) >= 2")
         cond = "f.name = g.name AND f.size = g.size AND f.mtime = g.mtime"
         order = "f.name, f.size, f.mtime, f.path"
     else:
-        inner = ("SELECT name, size FROM files WHERE size > ? AND "
-                 + scope + " GROUP BY name, size HAVING COUNT(*) >= 2")
+        inner = ("SELECT size, name FROM files WHERE size > ? AND "
+                 + scope + " GROUP BY size, name HAVING COUNT(*) >= 2")
         cond = "f.name = g.name AND f.size = g.size"
         order = "f.name, f.size, f.path"
+    # CROSS JOIN фиксирует порядок: сначала маленький набор групп g, затем
+    # поиск участников f по индексу (иначе планировщик может сканировать f).
     rows = q(
         "SELECT f.name, f.size, f.mtime, f.path, f.hash, f.hash_mb, "
-        "f.ino, f.dev FROM files f JOIN (" + inner + ") g ON " + cond +
+        "f.ino, f.dev FROM (" + inner + ") g CROSS JOIN files f ON " + cond +
         " WHERE " + scope_f + " ORDER BY " + order,
         (min_bytes,) + tuple(sargs) + tuple(sargs_f))
     groups = {}
@@ -2301,13 +2424,16 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     cands = []
     if ignore_names:
         sig = "dsig" if use_date else "nsig"
+        # ix_dirs_search_{n,d}sig (sig_epoch, size, nsig/dsig, path):
+        # равенство по эпохе + range по size + порядок (size, sig) без
+        # TEMP B-TREE; path в индексе покрывает фильтр источников.
         inner = ("SELECT size, %s FROM dirs WHERE size > ? AND %s IS NOT NULL "
                  "AND sig_epoch = ? AND %s GROUP BY size, %s HAVING COUNT(*) >= 2"
                  % (sig, sig, scope, sig))
         rows = q(
-            "SELECT d.path, d.size, d.count, d.mtime, g.%s FROM dirs d JOIN ("
-            % sig + inner + ") g ON d.size = g.size AND d.%s = g.%s "
-            "AND d.sig_epoch = ? WHERE %s "
+            "SELECT d.path, d.size, d.count, d.mtime, g.%s FROM ("
+            % sig + inner + ") g CROSS JOIN dirs d ON d.size = g.size "
+            "AND d.%s = g.%s AND d.sig_epoch = ? WHERE %s "
             "ORDER BY d.size, g.%s, d.path" % (sig, sig, scope_d, sig),
             (min_bytes, epoch) + tuple(sargs) + (epoch,) + tuple(sargs_d))
         groups = {}
@@ -2328,12 +2454,13 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
                 cands.append(((os.path.basename(members[0][0]), size, None),
                               members))
     elif use_date:
-        inner = ("SELECT name, size, dsig FROM dirs WHERE size > ? "
+        # ix_dirs_search_name_date (sig_epoch, size, name, dsig, path)
+        inner = ("SELECT size, name, dsig FROM dirs WHERE size > ? "
                  "AND dsig IS NOT NULL AND sig_epoch = ? AND " + scope +
-                 " GROUP BY name, size, dsig HAVING COUNT(*) >= 2")
+                 " GROUP BY size, name, dsig HAVING COUNT(*) >= 2")
         rows = q(
             "SELECT d.name, d.size, d.path, d.count, d.mtime, g.dsig "
-            "FROM dirs d JOIN (" + inner + ") g ON d.name = g.name "
+            "FROM (" + inner + ") g CROSS JOIN dirs d ON d.name = g.name "
             "AND d.size = g.size AND d.dsig = g.dsig AND d.sig_epoch = ? "
             "WHERE " + scope_d +
             " ORDER BY d.name, d.size, g.dsig, d.path",
@@ -2354,12 +2481,14 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
             if len(members) >= 2:
                 cands.append(((name, size, None), members))
     else:
-        inner = ("SELECT name, size FROM dirs WHERE size > ? AND " + scope +
-                 " GROUP BY name, size HAVING COUNT(*) >= 2")
+        # ix_dirs_search_name (size, name, path)
+        inner = ("SELECT size, name FROM dirs WHERE size > ? AND " + scope +
+                 " GROUP BY size, name HAVING COUNT(*) >= 2")
         rows = q(
-            "SELECT d.name, d.size, d.path, d.count, d.mtime FROM dirs d "
-            "JOIN (" + inner + ") g ON d.name = g.name AND d.size = g.size "
-            "WHERE " + scope_d + " ORDER BY d.name, d.size, d.path",
+            "SELECT d.name, d.size, d.path, d.count, d.mtime FROM ("
+            + inner + ") g CROSS JOIN dirs d ON d.name = g.name "
+            "AND d.size = g.size WHERE " + scope_d +
+            " ORDER BY d.name, d.size, d.path",
             (min_bytes,) + tuple(sargs) + tuple(sargs_d))
         groups = {}
         for i, (name, size, path, count, mtime) in enumerate(rows):
@@ -3759,6 +3888,19 @@ def _verify_task(t):
     return rep
 
 
+def _build_indexes_task(t):
+    """Явная задача построения поисковых SQL-индексов (кнопка в
+    обслуживании). Прогресс — по числу индексов; отмена прерывает текущий
+    CREATE INDEX, уже построенные индексы остаются."""
+    def progress(done, total, msg):
+        t["phase"] = "indexes"
+        t["hashed"] = done
+        t["total"] = total
+        if msg:
+            t["message"] = msg
+    return STORE.build_search_indexes(progress=progress, cancel=t["cancel"])
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "dedup/" + VERSION
@@ -4085,6 +4227,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/db/info" and method == "GET":
             return self._db_info()
 
+        if p == "/api/db/build-indexes" and method == "POST":
+            return self._db_build_indexes()
+
         if p == "/api/db/check" and method == "POST":
             return self._db_check()
 
@@ -4365,13 +4510,31 @@ class Handler(BaseHTTPRequestHandler):
     # ---- обслуживание базы данных (явные foreground-операции) ----
 
     def _db_info(self):
+        bundle = STORE.state_bundle()
         return self._json(200, {
             "db_bytes": STORE.db_size(),
             "wal_bytes": STORE.wal_size(),
             "db_check": STORE.db_check,
-            "stats_known": STORE.index_stats_known(),
-            "stats": STORE.index_stats(),
+            "stats_known": bundle["stats_known"],
+            "stats": bundle["stats"],
+            "indexes": STORE.search_indexes_status(),
         })
+
+    def _db_build_indexes(self):
+        if _UPDATE_LOCK.locked():
+            return self._err(409, "идёт обновление кода — дождитесь завершения")
+        with _TASKS_LOCK:
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется другая операция")
+            task = _create_task_locked("build_indexes")
+            task["phase"] = "indexes"
+            task["message"] = "подготовка к построению индексов…"
+            task["total"] = 0
+            task["hashed"] = 0
+            task["fn"] = _build_indexes_task
+        log("запуск построения поисковых индексов")
+        start_thread(_build_indexes_task, task)
+        return self._json(200, {"id": task["id"]})
 
     def _db_check(self):
         if _UPDATE_LOCK.locked():
@@ -4865,7 +5028,7 @@ class Handler(BaseHTTPRequestHandler):
         use_hash = bool(body.get("use_hash"))
         # «Игнорировать имена папок» — галочка вкладки dir; для file игнорируется
         ignore_names = bool(body.get("ignore_names"))
-        # M6: «Обновить индекс» — служебный обход: не сохраняет настройки
+        # M6: «Обновить индекс в базе» — служебный обход: не сохраняет настройки
         # пользователя и не затирает последний результат
         refresh_only = bool(body.get("refresh_only"))
         try:
@@ -4878,7 +5041,7 @@ class Handler(BaseHTTPRequestHandler):
         params = {"min_size_mb": min_mb, "use_date": use_date,
                   "use_hash": use_hash, "hash_mb": hash_mb,
                   "ignore_names": ignore_names}
-        # «Обновить индекс» принудительно обходит активные источники; иначе
+        # «Обновить индекс в базе» принудительно обходит активные источники; иначе
         # обходятся только новые источники и источники с изменившимися
         # исключениями. Отключённые источники остаются в индексе — их
         # повторное подключение не требует обхода. Прерванный обход

@@ -121,14 +121,15 @@ const state = {
   bench: { active: false, taskId: null, timer: null, stopping: false },
   benchPicker: { path: null },
   history: { events: [], limit: 500, timer: null },
-  dbBusy: false, dbInfo: null,
+  dbBusy: false, dbInfo: null, indexJob: null,
 };
 
 function anyActive() {
   const vj = (state.jobs.file.verifyJob && state.jobs.file.verifyJob.active) ||
              (state.jobs.dir.verifyJob && state.jobs.dir.verifyJob.active);
   return state.jobs.file.active || state.jobs.dir.active || state.move.active ||
-         state.bench.active || vj || state.dbBusy;
+         state.bench.active || vj || state.dbBusy ||
+         !!(state.indexJob && state.indexJob.active);
 }
 
 function hashField() {
@@ -204,6 +205,9 @@ async function loadState() {
     if (st.tasks && st.tasks["verify_" + kind]) {
       await reconnectVerify(kind, st.tasks["verify_" + kind]);
     }
+  }
+  if (st.tasks && st.tasks.indexes && st.tasks.indexes.state === "running") {
+    await reconnectBuildIndexes(st.tasks.indexes);
   }
   if (st.tasks && st.tasks.hash && st.tasks.hash.state === "running" &&
       !state.bench.active) {
@@ -318,6 +322,11 @@ function updateButtons() {
   if ($("btn-bench")) $("btn-bench").disabled = busy;
   for (const id of ["btn-db-check", "btn-db-wal", "btn-db-recount"]) {
     if ($(id)) $(id).disabled = busy;
+  }
+  const idxReady = !!(state.dbInfo && state.dbInfo.indexes &&
+                      state.dbInfo.indexes.ready);
+  if ($("btn-db-indexes")) {
+    $("btn-db-indexes").disabled = busy || idxReady;
   }
 }
 
@@ -663,8 +672,8 @@ function updateScanButton(kind) {
   btn.disabled = job.active && !job.paused;
 }
 
-// Галочки, мин. размер, пикер источников и кнопки «Обновить индекс»/
-// «Удалить индекс» блокируются, пока есть активная или приостановленная
+// Галочки, мин. размер, пикер источников и кнопки «Обновить индекс в базе»/
+// «Очистить индекс в базе» блокируются, пока есть активная или приостановленная
 // задача (сервер в это время отвечает 409 — клиент не должен до него
 // доводить). Поле N МБ активно всегда: изменение во время задачи её не
 // ломает (задача использует N, зафиксированный на старте).
@@ -682,7 +691,7 @@ function lockUI() {
   }
   $("move-upload").disabled = locked;
   if ($("btn-bench")) $("btn-bench").disabled = locked;
-  for (const id of ["btn-db-check", "btn-db-wal", "btn-db-recount"]) {
+  for (const id of ["btn-db-indexes", "btn-db-check", "btn-db-wal", "btn-db-recount"]) {
     if ($(id)) $(id).disabled = locked;
   }
   updateButtons();
@@ -1375,6 +1384,17 @@ function renderDbInfo(d) {
     const chk = d.db_check ? (" · проверка целостности: " + d.db_check.status) : "";
     line.textContent = `Файл базы: ${fmtDbSize(d.db_bytes)} · WAL: ${fmtDbSize(d.wal_bytes)}` + chk;
   }
+  const iline = $("db-indexes-line");
+  if (iline) {
+    const ix = d.indexes || {};
+    if (ix.ready) {
+      iline.textContent = `Индексы поиска: построены (${ix.present.length} из ${ix.total}) — поиск по файлам и каталогам ускорен.`;
+    } else {
+      const have = (ix.present || []).length;
+      iline.textContent = `Индексы поиска: не построены (${have} из ${ix.total || 0}) — поиск по файлам и каталогам может быть медленным. Нажмите «Построить индексы поиска» (разовая операция).`;
+    }
+  }
+  updateButtons();
 }
 
 async function loadDbInfo() {
@@ -1383,6 +1403,128 @@ async function loadDbInfo() {
     state.dbInfo = d;
     renderDbInfo(d);
   } catch (e) { /* не критично для работы */ }
+}
+
+function setIndexStopVisible(on, stopping) {
+  const b = $("btn-db-indexes-stop");
+  if (!b) return;
+  b.hidden = !on;
+  b.disabled = !!stopping;
+  b.textContent = stopping ? "Останавливаю…" : "Остановить";
+}
+
+function finishIndexBuildUI() {
+  const ij = state.indexJob;
+  if (ij) { ij.active = false; ij.timer = null; }
+  state.indexJob = null;
+  setIndexStopVisible(false, false);
+  lockUI(); updateButtons();
+}
+
+function pollIndexBuild() {
+  const ij = state.indexJob;
+  if (!ij) return;
+  const box = $("db-maint-status");
+  pollTask(ij, {
+    interval: 700,
+    onNet: () => {
+      if (!ij.stopping) box.textContent = "связь с сервером потеряна — повторяю запрос…";
+    },
+    onGone: (e) => {
+      finishIndexBuildUI();
+      box.textContent = "Построение индексов: " + e.message;
+    },
+    onTask: (t) => {
+      if (t.state === "running") {
+        const total = t.total || 0;
+        const done = t.hashed || 0;
+        const msg = t.message || "построение индексов поиска…";
+        box.textContent = msg + (total ? ` · готово ${done} из ${total}` : "");
+        setIndexStopVisible(true, ij.stopping);
+        return false;
+      }
+      finishIndexBuildUI();
+      if (t.state === "done") {
+        const r = t.result || {};
+        const n = (r.created || []).length;
+        box.textContent = n > 0
+          ? `Индексы поиска построены: создано ${n}. Поиск по файлам и каталогам ускорен.`
+          : "Все индексы поиска уже были построены.";
+        loadDbInfo().catch(() => {});
+      } else if (t.state === "cancelled") {
+        box.textContent = "Построение индексов остановлено; уже построенные индексы сохранены.";
+        loadDbInfo().catch(() => {});
+      } else {
+        box.textContent = "Ошибка построения индексов: " + (t.error || "неизвестная");
+        loadDbInfo().catch(() => {});
+      }
+      return true;
+    },
+  });
+}
+
+async function reconnectBuildIndexes(info, attempt) {
+  let t;
+  try { t = await api("/api/task/" + info.id); }
+  catch (e) {
+    if (isTransientApiError(e)) {
+      const n = attempt || 0;
+      state.indexJob = { active: true, taskId: info.id, timer: null, stopping: false };
+      const box = $("db-maint-status");
+      if (box) box.textContent = "связь с сервером потеряна — переподключаюсь к построению индексов…";
+      lockUI(); updateButtons();
+      setTimeout(() => reconnectBuildIndexes(info, n + 1),
+                 Math.min(700 * Math.pow(1.5, Math.min(n, 5)), 5000));
+    }
+    return;
+  }
+  if (t.state === "running") {
+    state.indexJob = { active: true, taskId: t.id, timer: null, stopping: false };
+    lockUI(); updateButtons();
+    const box = $("db-maint-status");
+    if (box) box.textContent = t.message || "построение индексов поиска…";
+    setIndexStopVisible(true, false);
+    pollIndexBuild();
+  } else {
+    loadDbInfo().catch(() => {});
+  }
+}
+
+async function buildSearchIndexes() {
+  if (state.dbBusy || anyActive()) {
+    alert("Дождитесь завершения текущей задачи или операции");
+    return;
+  }
+  const box = $("db-maint-status");
+  state.indexJob = { active: true, taskId: null, timer: null, stopping: false };
+  lockUI(); updateButtons();
+  box.textContent = "Запуск построения индексов поиска…";
+  try {
+    const t = await api("/api/db/build-indexes", "POST", {});
+    state.indexJob.taskId = t.id;
+    setIndexStopVisible(true, false);
+    pollIndexBuild();
+  } catch (e) {
+    state.indexJob = null;
+    setIndexStopVisible(false, false);
+    box.textContent = "Не удалось начать построение индексов: " + e.message;
+    lockUI(); updateButtons();
+  }
+}
+
+async function stopIndexBuild() {
+  const ij = state.indexJob;
+  if (!ij || !ij.active || !ij.taskId || ij.stopping) return;
+  ij.stopping = true;
+  setIndexStopVisible(true, true);
+  const box = $("db-maint-status");
+  if (box) box.textContent = "останавливаю построение индексов…";
+  try {
+    await api("/api/task/" + ij.taskId + "/cancel", "POST", {});
+  } catch (e) {
+    ij.stopping = false;
+    setIndexStopVisible(true, false);
+  }
 }
 
 async function runDbMaintenance(kind) {
@@ -1434,6 +1576,10 @@ function initSettings() {
     $("btn-db-check").onclick = () => runDbMaintenance("check");
     $("btn-db-wal").onclick = () => runDbMaintenance("wal");
     $("btn-db-recount").onclick = () => runDbMaintenance("recount");
+  }
+  if ($("btn-db-indexes")) {
+    $("btn-db-indexes").onclick = buildSearchIndexes;
+    $("btn-db-indexes-stop").onclick = stopIndexBuild;
   }
   $("btn-update").onclick = async () => {
     const btn = $("btn-update");

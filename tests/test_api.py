@@ -2961,6 +2961,123 @@ class TestDedup(unittest.TestCase):
             st.wal_size, st.wal_checkpoint = orig_size, orig_cp
             server.WAL_SOFT_LIMIT, server.WAL_HARD_LIMIT = orig_soft, orig_hard
 
+    def test_search_query_plans_use_covering_indexes(self):
+        # Планы всех режимов поиска: range по size, покрывающий индекс,
+        # без полного скана по path и без TEMP B-TREE для GROUP BY.
+        st = server.STORE
+        self.assertTrue(st.search_indexes_status()["ready"])
+        captured = []
+        orig_qc = st.q_cancel
+
+        def spy(sql, args=(), cancel=None):
+            captured.append((sql, args))
+            return orig_qc(sql, args, cancel)
+
+        st.q_cancel = spy
+        try:
+            ev = threading.Event()
+            for use_date in (False, True):
+                captured.clear()
+                server.query_file_groups(0, use_date, sources=[FIX], cancel=ev)
+                self.assertEqual(len(captured), 1)
+                sql, args = captured[0]
+                plan = "\n".join(
+                    r[-1] for r in st.q("EXPLAIN QUERY PLAN " + sql, args))
+                self.assertIn("USING COVERING INDEX ix_files_search", plan)
+                self.assertIn("size>?", plan)
+                self.assertNotIn("TEMP B-TREE FOR GROUP BY", plan)
+            for use_date in (False, True):
+                for ignore_names in (False, True):
+                    captured.clear()
+                    server.query_dir_groups(
+                        0, use_date, ignore_names=ignore_names,
+                        sources=[FIX], cancel=ev)
+                    self.assertEqual(len(captured), 1)
+                    sql, args = captured[0]
+                    plan = "\n".join(
+                        r[-1] for r in st.q("EXPLAIN QUERY PLAN " + sql, args))
+                    idx = "ix_dirs_search_" + (
+                        ("dsig" if use_date else "nsig") if ignore_names
+                        else ("name_date" if use_date else "name"))
+                    self.assertIn("USING COVERING INDEX " + idx, plan)
+                    self.assertIn("size>?", plan)
+                    self.assertNotIn("TEMP B-TREE FOR GROUP BY", plan)
+        finally:
+            st.q_cancel = orig_qc
+
+    def test_search_indexes_migration_and_build_task(self):
+        # Новая пустая база получает поисковые индексы сразу; старая
+        # накопленная база — только по явной кнопке (задача с прогрессом).
+        db = os.path.join(FIX, "searchidx.db")
+        if os.path.exists(db):
+            os.remove(db)
+        s = server.Store(db)
+        self.assertTrue(s.search_indexes_status()["ready"])
+        self.assertEqual(s.q("PRAGMA user_version")[0][0],
+                         server.SCHEMA_VERSION)
+        s.add("sources", FIX)
+        s.upsert_file(os.path.join(FIX, "files", "d1", "report.pdf"),
+                      "report.pdf", 10, T, T * 10 ** 9, 1.0)
+        with s._lock, s._conn:
+            for name, _table, _cols in server.SEARCH_INDEXES:
+                s._conn.execute("DROP INDEX IF EXISTS %s" % name)
+            s._conn.execute("PRAGMA user_version = %d"
+                            % (server.SCHEMA_VERSION - 1))
+            s._conn.commit()
+        s.close()
+        s2 = server.Store(db)
+        server.STORE = s2
+        self.assertEqual(s2.q("PRAGMA user_version")[0][0],
+                         server.SCHEMA_VERSION)
+        status = s2.search_indexes_status()
+        self.assertFalse(status["ready"])
+        self.assertEqual(len(status["missing"]), len(server.SEARCH_INDEXES))
+        # без индексов поиск остаётся корректным (просто медленнее)
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(server.Cancelled):
+            s2.build_search_indexes(cancel=ev)
+        self.assertFalse(s2.search_indexes_status()["ready"])
+        code, info = self.req("GET", "/api/db/info")
+        self.assertEqual(code, 200, info)
+        self.assertFalse(info["indexes"]["ready"])
+        # запуск построения как задачи + writer-gate на время операции
+        gate = threading.Event()
+        started = threading.Event()
+        orig = s2.build_search_indexes
+
+        def gated(*a, **kw):
+            started.set()
+            gate.wait(10)
+            return orig(*a, **kw)
+
+        s2.build_search_indexes = gated
+        try:
+            code, t = self.req("POST", "/api/db/build-indexes")
+            self.assertEqual(code, 200, t)
+            self.assertTrue(started.wait(5))
+            code, task = self.req("GET", "/api/task/" + t["id"])
+            self.assertEqual(code, 200, task)
+            self.assertEqual(task["state"], "running")
+            code, stt = self.req("GET", "/api/state")
+            self.assertEqual(code, 200, stt)
+            self.assertIn("indexes", stt["tasks"])
+            code, b = self.req("POST", "/api/db/check")
+            self.assertEqual(code, 409, b)
+            gate.set()
+            task = self.wait_task(t["id"], timeout=30)
+        finally:
+            gate.set()
+            s2.build_search_indexes = orig
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(sorted(task["result"]["created"]),
+                         sorted(n for n, _tb, _c in server.SEARCH_INDEXES))
+        self.assertTrue(task["result"]["indexes"]["ready"])
+        code, info = self.req("GET", "/api/db/info")
+        self.assertEqual(code, 200, info)
+        self.assertTrue(info["indexes"]["ready"])
+        self.assertEqual(info["indexes"]["total"], len(server.SEARCH_INDEXES))
+
     def test_p2_03_query_groups_single_join_query(self):
         # P2-03: участники всех групп выбираются одним SQL-запросом
         # (а не N+1 по группе) для файлов и каталогов во всех режимах

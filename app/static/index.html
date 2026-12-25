@@ -185,12 +185,16 @@
       <h2 style="margin-top:22px">Обслуживание индекса в базе данных</h2>
       <div class="hint">Здесь обслуживается только база приложения (индекс и счётчики). Файлы и папки на Synology не удаляются и не изменяются. Операции выполняются только при отсутствии активных задач.</div>
       <div class="hint" id="db-info-line"></div>
+      <div class="hint" id="db-indexes-line"></div>
       <div class="controls">
+        <button class="btn" id="btn-db-indexes" title="Разовая операция: построить SQL-индексы для быстрого поиска дубликатов файлов и каталогов; файлы на Synology не изменяются">Построить индексы поиска</button>
+        <button class="btn small" id="btn-db-indexes-stop" hidden>Остановить</button>
         <button class="btn" id="btn-db-check" title="Явная проверка целостности базы (PRAGMA quick_check); на большой базе может занять время">Проверить целостность базы</button>
         <button class="btn" id="btn-db-wal" title="Слить WAL в основной файл и усечь его (wal_checkpoint TRUNCATE); обычно не требуется">Сжать WAL</button>
         <button class="btn" id="btn-db-recount" title="Явно пересчитать счётчики файлов/каталогов по индексу (COUNT); обычно не требуется">Пересчитать счётчики</button>
       </div>
       <div class="hint" id="db-maint-status"></div>
+      <div class="hint">Индексы поиска строятся один раз после обновления на уже накопленной базе; для новой пустой базы они создаются сразу. После построения SQLite поддерживает их автоматически при обходе и изменении индекса. Построение может занять время и место в базе; файлы и папки на Synology не изменяются.</div>
 
       <h2 style="margin-top:22px">Тестовые данные</h2>
       <div class="hint">Создаёт в выбранной папке подпапки <code>acceptance-files/</code> и <code>acceptance-dirs/</code> с наборами для ручной приёмки. Выберите смонтированный тестовый источник (папка должна быть доступна для записи).</div>
