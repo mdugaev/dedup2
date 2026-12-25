@@ -359,6 +359,7 @@ class Store:
         self._path = None
         self._stats = None  # кэш счётчиков; None — ещё не считали
         self._gen = None     # глобальная версия индекса (P1-03)
+        self._dir_epoch = None  # эпоха кэшей хэшей/подписей каталогов (M5)
         self._mut = 0        # счётчик мутаций индекса в процессе
         self._db_check = None  # проверка целостности после аварии (startup_db_check)
         try:
@@ -397,7 +398,8 @@ class Store:
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS dirs (path TEXT PRIMARY KEY, name TEXT, "
                     "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                    "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER)")
+                    "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER, "
+                    "hash_epoch INTEGER NOT NULL DEFAULT 0, sig_epoch INTEGER NOT NULL DEFAULT 0)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS ix_dirs_name ON dirs (name, size)")
                 self._conn.execute(
@@ -461,6 +463,7 @@ class Store:
         self._stats_dirty = False
         self._stats_epoch = 0
         self._gen = None
+        self._dir_epoch = None
         self._mut = 0
         self._db_check = None
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -478,7 +481,9 @@ class Store:
             self._conn.execute("CREATE INDEX ix_files_parent ON files (parent_path)")
             self._conn.execute("CREATE TABLE dirs (path TEXT PRIMARY KEY, name TEXT, "
                                "size INTEGER, count INTEGER, mtime INTEGER, meta TEXT, "
-                               "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER, parent_path TEXT)")
+                               "hash TEXT, hash_mb INTEGER, hash_scheme TEXT, updated REAL, read_ok INTEGER, "
+                               "hash_epoch INTEGER NOT NULL DEFAULT 0, sig_epoch INTEGER NOT NULL DEFAULT 0, "
+                               "parent_path TEXT)")
             self._conn.execute("CREATE INDEX ix_dirs_name ON dirs (name, size)")
             self._conn.execute("CREATE INDEX ix_dirs_parent ON dirs (parent_path)")
             self._conn.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
@@ -537,6 +542,16 @@ class Store:
                 self._conn.commit()
             if "hash_scheme" not in dcols:
                 self._conn.execute("ALTER TABLE dirs ADD COLUMN hash_scheme TEXT")
+                self._conn.commit()
+            # эпоха кэшей каталогов: смена excludes не обновляет всю таблицу,
+            # а лениво инвалидирует кэши (hash/nsig/dsig)
+            if "hash_epoch" not in dcols:
+                self._conn.execute(
+                    "ALTER TABLE dirs ADD COLUMN hash_epoch INTEGER NOT NULL DEFAULT 0")
+                self._conn.commit()
+            if "sig_epoch" not in dcols:
+                self._conn.execute(
+                    "ALTER TABLE dirs ADD COLUMN sig_epoch INTEGER NOT NULL DEFAULT 0")
                 self._conn.commit()
             # H9: индексируемый ключ родителя — дети выбираются равенством,
             # без префиксного сканирования всего индекса путей (линейный
@@ -757,15 +772,17 @@ class Store:
 
     def set_dir_dsig(self, path, dsig):
         with self._lock:
-            self._conn.execute("UPDATE dirs SET dsig = ? WHERE path = ?",
-                               (dsig, path))
+            self._conn.execute(
+                "UPDATE dirs SET dsig = ?, sig_epoch = ? WHERE path = ?",
+                (dsig, self._dir_cache_epoch_locked(), path))
             self._mut += 1
             self._conn.commit()
 
     def set_dir_nsig(self, path, nsig):
         with self._lock:
-            self._conn.execute("UPDATE dirs SET nsig = ? WHERE path = ?",
-                               (nsig, path))
+            self._conn.execute(
+                "UPDATE dirs SET nsig = ?, sig_epoch = ? WHERE path = ?",
+                (nsig, self._dir_cache_epoch_locked(), path))
             self._mut += 1
             self._conn.commit()
 
@@ -854,12 +871,14 @@ class Store:
             out.sort()
             return out
 
+        epoch = self._dir_cache_epoch_locked()
         for nsig in (False, True):
             h = hashlib.sha256(
                 "\n".join(lines(d, nsig)).encode("utf-8")).hexdigest()
             self._conn.execute(
-                "UPDATE dirs SET %s = ? WHERE path = ?" % ("nsig" if nsig else "dsig"),
-                (h, d))
+                "UPDATE dirs SET %s = ?, sig_epoch = ? WHERE path = ?"
+                % ("nsig" if nsig else "dsig"),
+                (h, epoch, d))
 
     def refresh_agg_chain(self, dirpath):
         """Пересчитать size/count предков dirpath по индексу (M10):
@@ -885,8 +904,9 @@ class Store:
                 self._conn.execute(
                     "UPDATE dirs SET size = ?, count = ? WHERE path = ?", (s, c, p))
                 if self._conn.execute(
-                        "SELECT dsig IS NULL OR nsig IS NULL FROM dirs "
-                        "WHERE path = ?", (p,)).fetchone()[0]:
+                        "SELECT dsig IS NULL OR nsig IS NULL OR sig_epoch != ? "
+                        "FROM dirs WHERE path = ?",
+                        (self._dir_cache_epoch_locked(), p)).fetchone()[0]:
                     self._rebuild_dir_sig(p)
                 nxt = os.path.dirname(p)
                 if nxt == p:
@@ -904,10 +924,11 @@ class Store:
 
     def set_dir_hash(self, path, h, mb, now):
         with self._lock:
+            epoch = self._dir_cache_epoch_locked()
             self._conn.execute(
                 "UPDATE dirs SET hash = ?, hash_mb = ?, hash_scheme = ?, "
-                "updated = ? WHERE path = ?",
-                (h, mb, HASH_SCHEME, now, path))
+                "hash_epoch = ?, updated = ? WHERE path = ?",
+                (h, mb, HASH_SCHEME, epoch, now, path))
             self._mut += 1
             self._conn.commit()
 
@@ -915,11 +936,17 @@ class Store:
         with self._lock:
             r = self._conn.execute(
                 "SELECT name, size, count, mtime, meta, hash, hash_mb, read_ok, "
-                "hash_scheme FROM dirs WHERE path = ?", (path,)).fetchone()
+                "hash_scheme, hash_epoch FROM dirs WHERE path = ?",
+                (path,)).fetchone()
+            if not r:
+                return None
+            hash_ok = r[9] == self._dir_cache_epoch_locked()
             return {"name": r[0], "size": r[1], "count": r[2], "mtime": r[3],
                     "meta": json.loads(r[4]) if r[4] else [],
-                    "hash": r[5], "hash_mb": r[6], "read_ok": r[7],
-                    "hash_scheme": r[8]} if r else None
+                    "hash": r[5] if hash_ok else None,
+                    "hash_mb": r[6] if hash_ok else None,
+                    "read_ok": r[7],
+                    "hash_scheme": r[8] if hash_ok else None}
 
     def set_dir_read_ok(self, path, ok):
         """C1: полнота чтения поддерева (1 — полностью, 0 — есть
@@ -938,8 +965,9 @@ class Store:
         with self._lock:
             self._conn.execute(
                 "UPDATE dirs SET size = ?, count = ?, dsig = ?, nsig = ?, "
-                "read_ok = ? WHERE path = ?",
-                (size, count, dsig, nsig, read_ok, path))
+                "read_ok = ?, sig_epoch = ? WHERE path = ?",
+                (size, count, dsig, nsig, read_ok,
+                 self._dir_cache_epoch_locked(), path))
             self._mut += 1
             self._conn.commit()
 
@@ -1018,21 +1046,40 @@ class Store:
             self._conn.execute("DELETE FROM index_meta")
             self._conn.execute("DELETE FROM paused_jobs")  # M11: черновики ссылаются на индекс
             self._gen = g
+            self._dir_epoch = None
             self._conn.execute(
                 "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?,?)",
                 ("index_generation", str(g)))
             self._mut += 1
             self._conn.commit()
 
-    def clear_dir_hashes(self):
-        """M5: список исключений изменился — кэши хэшей каталогов могли
-        быть посчитаны с другим набором исключений; сбрасываем их. nsig
-        тоже сбрасывается: он зависит от набора исключений (пропущенные
-        при обходе поддерева меняют подпись); до переобхода строки с
-        NULL в безымянную группировку не попадают."""
+    def _dir_cache_epoch_locked(self):
+        if self._dir_epoch is None:
+            r = self._conn.execute(
+                "SELECT value FROM index_meta WHERE key = 'dir_cache_epoch'"
+            ).fetchone()
+            try:
+                self._dir_epoch = int(r[0]) if r else 0
+            except (TypeError, ValueError, OverflowError):
+                self._dir_epoch = 0
+        return self._dir_epoch
+
+    def dir_cache_epoch(self):
         with self._lock:
-            self._conn.execute("UPDATE dirs SET hash = NULL, hash_mb = NULL, "
-                               "hash_scheme = NULL, nsig = NULL")
+            return self._dir_cache_epoch_locked()
+
+    def clear_dir_hashes(self):
+        """M5: список исключений изменился — кэши хэшей и подписей каталогов
+        могли быть посчитаны с другим набором исключений. Вместо UPDATE всей
+        таблицы dirs (на большом индексе блокировал сервер на минуты)
+        увеличиваем эпоху кэша O(1); строки со старой эпохой не используются
+        в поиске/кэше хэшей до пересчёта."""
+        with self._lock:
+            g = self._dir_cache_epoch_locked() + 1
+            self._dir_epoch = g
+            self._conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?,?)",
+                ("dir_cache_epoch", str(g)))
             self._mut += 1
             self._conn.commit()
 
@@ -1792,11 +1839,12 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     """Кандидаты из индекса каталогов.
     use_date — группировка по датовой подписи dsig: mtime ВСЕХ вложенных
     элементов, а не только верхнего каталога (C1); строки со старым
-    индексом (dsig IS NULL) не участвуют до полного переобхода.
+    индексом (dsig IS NULL или устаревшая эпоха кэша) не участвуют до
+    полного переобхода.
     ignore_names — имя корня НЕ входит в ключ («Игнорировать имена папок»):
     группировка по размеру и подписи вложенных элементов (dsig при use_date,
-    nsig — имена+размеры без дат — иначе); строки с NULL-подписью не
-    участвуют. Быстрый режим остаётся генератором КАНДИДАТОВ; равенство
+    nsig — имена+размеры без дат — иначе); строки с NULL-подписью или
+    устаревшей эпохой кэша не участвуют. Быстрый режим остаётся генератором КАНДИДАТОВ; равенство
     содержимого доказывает хэш-путь (hash_mode).
     hash_mode=True — containment на стадии кандидатов НЕ применяется (C2):
     вложенные члены отбрасываются после хэширования по подтверждённым
@@ -1813,6 +1861,7 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     else:
         scope, sargs = "1=1", []
         scope_d, sargs_d = "1=1", []
+    epoch = STORE.dir_cache_epoch()
 
     def q(sql, args=()):
         if cancel is not None:
@@ -1823,13 +1872,14 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
     if ignore_names:
         sig = "dsig" if use_date else "nsig"
         inner = ("SELECT size, %s FROM dirs WHERE size > ? AND %s IS NOT NULL "
-                 "AND %s GROUP BY size, %s HAVING COUNT(*) >= 2"
+                 "AND sig_epoch = ? AND %s GROUP BY size, %s HAVING COUNT(*) >= 2"
                  % (sig, sig, scope, sig))
         rows = q(
             "SELECT d.path, d.size, d.count, d.mtime, g.%s FROM dirs d JOIN ("
-            % sig + inner + ") g ON d.size = g.size AND d.%s = g.%s WHERE %s "
+            % sig + inner + ") g ON d.size = g.size AND d.%s = g.%s "
+            "AND d.sig_epoch = ? WHERE %s "
             "ORDER BY d.size, g.%s, d.path" % (sig, sig, scope_d, sig),
-            (min_bytes,) + tuple(sargs) + tuple(sargs_d))
+            (min_bytes, epoch) + tuple(sargs) + (epoch,) + tuple(sargs_d))
         groups = {}
         for i, (path, size, count, mtime, s) in enumerate(rows):
             if cancel is not None and (i & 1023) == 0 and cancel.is_set():
@@ -1849,14 +1899,15 @@ def query_dir_groups(min_bytes, use_date, excludes=(), hash_mode=False,
                               members))
     elif use_date:
         inner = ("SELECT name, size, dsig FROM dirs WHERE size > ? "
-                 "AND dsig IS NOT NULL AND " + scope +
+                 "AND dsig IS NOT NULL AND sig_epoch = ? AND " + scope +
                  " GROUP BY name, size, dsig HAVING COUNT(*) >= 2")
         rows = q(
             "SELECT d.name, d.size, d.path, d.count, d.mtime, g.dsig "
             "FROM dirs d JOIN (" + inner + ") g ON d.name = g.name "
-            "AND d.size = g.size AND d.dsig = g.dsig WHERE " + scope_d +
+            "AND d.size = g.size AND d.dsig = g.dsig AND d.sig_epoch = ? "
+            "WHERE " + scope_d +
             " ORDER BY d.name, d.size, g.dsig, d.path",
-            (min_bytes,) + tuple(sargs) + tuple(sargs_d))
+            (min_bytes, epoch) + tuple(sargs) + (epoch,) + tuple(sargs_d))
         groups = {}
         for i, (name, size, path, count, mtime, dsig) in enumerate(rows):
             if cancel is not None and (i & 1023) == 0 and cancel.is_set():

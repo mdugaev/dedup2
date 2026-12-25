@@ -2555,6 +2555,100 @@ class TestDedup(unittest.TestCase):
             shutil.rmtree(h)
 
 
+    def test_clear_dir_hashes_lazy_epoch_and_delete_exclude(self):
+        # M5 + производительность: смена исключений не делает UPDATE всей
+        # таблицы dirs (на большом индексе это блокировало сервер), а
+        # увеличивает эпоху кэша; старые хэши/подписи не используются,
+        # после переобхода/пересчёта снова валидны
+        h = os.path.join(FIX, "lazy_epoch")
+        try:
+            for p in ("t1", "t2"):
+                mk(os.path.join(h, p, "data", "keep.bin"), b"K" * ONE_MB)
+                mk(os.path.join(h, p, "data", "junk", "drop.bin"),
+                   b"J" * ONE_MB)
+            self.add_source(h)
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": False,
+                                        "use_hash": True, "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            data = os.path.join(h, "t1", "data")
+            row = server.STORE.get_dir(data)
+            self.assertIsNotNone(row["hash"])
+            raw0 = server.STORE.q(
+                "SELECT hash, hash_epoch, nsig, sig_epoch FROM dirs "
+                "WHERE path = ?", (data,))[0]
+            ep0 = server.STORE.dir_cache_epoch()
+            sql = []
+            server.STORE._conn.set_trace_callback(sql.append)
+            try:
+                server.STORE.clear_dir_hashes()
+            finally:
+                server.STORE._conn.set_trace_callback(None)
+            self.assertFalse(any(st.strip().upper().startswith("UPDATE DIRS")
+                                 for st in sql), sql)
+            self.assertLessEqual(len(sql), 5, sql)
+            self.assertGreater(server.STORE.dir_cache_epoch(), ep0)
+            raw1 = server.STORE.q(
+                "SELECT hash, hash_epoch, nsig, sig_epoch FROM dirs "
+                "WHERE path = ?", (data,))[0]
+            self.assertEqual(raw1[0], raw0[0])  # значение не переписывали
+            self.assertEqual(raw1[1], raw0[1])  # строка не обновлялась
+            self.assertEqual(raw1[3], raw0[3])
+            self.assertNotEqual(server.STORE.dir_cache_epoch(), raw1[1])
+            # кэш хэша не доверяется до пересчёта (в т.ч. после перезапуска:
+            # эпоха хранится в index_meta и переживает новый Store)
+            self.assertIsNone(server.STORE.get_dir(data)["hash"])
+            s2 = server.Store(self.db)
+            try:
+                self.assertEqual(s2.dir_cache_epoch(),
+                                 server.STORE.dir_cache_epoch())
+                self.assertIsNone(s2.get_dir(data)["hash"])
+            finally:
+                s2.close()
+            # старые подписи не участвуют в поиске ignore_names до обновления
+            self.assertEqual(server.query_dir_groups(
+                0, False, ignore_names=True, sources=[h]), [])
+            # исключение через API (тот же путь clear_dir_hashes) не вешает
+            # сервер: сразу отвечает, состояние и новые пути доступны
+            code, b = self.req("POST", "/api/excludes",
+                               {"path": os.path.join(h, "t1", "data", "junk")})
+            self.assertEqual(code, 200, b)
+            code, st = self.req("GET", "/api/state")
+            self.assertEqual(code, 200, st)
+            self.assertIn(os.path.join(h, "t1", "data", "junk"),
+                          st["excludes"])
+            extra = os.path.join(FIX, "lazy_epoch_extra")
+            os.makedirs(extra, exist_ok=True)
+            try:
+                code, b = self.req("POST", "/api/sources", {"path": extra})
+                self.assertEqual(code, 200, b)
+                self.assertIn(extra, self.req("GET", "/api/state")[1]["sources"])
+                code, b = self.req(
+                    "DELETE", "/api/sources?path=" +
+                    urllib.parse.quote(extra, safe=""))
+                self.assertEqual(code, 200, b)
+                self.assertTrue(b["removed"])
+                self.assertNotIn(extra,
+                                 self.req("GET", "/api/state")[1]["sources"])
+            finally:
+                shutil.rmtree(extra, ignore_errors=True)
+            # удаление исключения через API тоже сразу отвечает
+            code, b = self.req(
+                "DELETE", "/api/excludes?path=" +
+                urllib.parse.quote(os.path.join(h, "t1", "data", "junk"),
+                                   safe=""))
+            self.assertEqual(code, 200, b)
+            self.assertTrue(b["removed"])
+            # после переобхода (исключений снова нет) группа снова найдена
+            task = self.start_and_wait({"kind": "dir", "min_size_mb": 0,
+                                        "use_date": False,
+                                        "use_hash": True, "hash_mb": 1})
+            self.assertEqual(task["state"], "done", task.get("error"))
+            self.assertEqual(task["result"]["group_count"], 1,
+                             task["result"]["groups"])
+        finally:
+            shutil.rmtree(h, ignore_errors=True)
+
     def test_p2_03_query_groups_single_join_query(self):
         # P2-03: участники всех групп выбираются одним SQL-запросом
         # (а не N+1 по группе) для файлов и каталогов во всех режимах
