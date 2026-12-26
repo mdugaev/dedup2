@@ -19,6 +19,7 @@
 import hashlib
 import json
 import os
+import resource
 import sqlite3
 import struct
 import threading
@@ -44,6 +45,22 @@ class V4Error(Exception):
 
 class IndexCancelled(Exception):
     pass
+
+
+def _rss_mb():
+    """Текущий RSS процесса в МБ (для счётчика peak_rss_mb)."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    try:
+        v = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return v / (1024.0 * 1024.0) if os.uname().sysname == "Darwin" else v / 1024.0
+    except Exception:
+        return 0.0
 
 
 def normalize_path(path):
@@ -202,6 +219,9 @@ class V4Store:
     def _commit(self):
         self.conn.commit()
         self.counters["sql_commits"] += 1
+        rss = _rss_mb()
+        if rss > self.counters.get("peak_rss_mb", 0.0):
+            self.counters["peak_rss_mb"] = round(rss, 1)
         self._pending_writes = 0
         self._batch_started = time.monotonic()
 
@@ -1755,9 +1775,54 @@ class V4Store:
                      now, r[0]))
                 self._exec_count(
                     "DELETE FROM file_hashes WHERE file_id = ?", (r[0],))
+                self._refresh_path_parent_locked(norm, now)
                 self._commit()
                 return True
-        return False
+            # новый файл внутри проиндексированного каталога
+            parent_path = os.path.dirname(norm)
+            pr = self.conn.execute(
+                "SELECT id, root_id FROM dirs WHERE path = ?",
+                (parent_path,)).fetchone()
+            if not pr:
+                return False
+            cur = self._exec_count(
+                "INSERT INTO files(root_id, parent_id, name, path, size, "
+                "mtime_ns, mtime_sec, ctime_ns, dev, ino, scan_generation, "
+                "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,0,?)",
+                (pr[1], pr[0], name, norm, size, mtime_ns, int(mtime),
+                 ctime_ns, dev, ino, now))
+            self._refresh_path_parent_locked(norm, now)
+            self._commit()
+            return False
+
+    def _refresh_path_parent_locked(self, path, now=None):
+        now = now or time.time()
+        parent_path = os.path.dirname(normalize_path(path))
+        r = self.conn.execute(
+            "SELECT id, parent_id FROM dirs WHERE path = ?",
+            (parent_path,)).fetchone()
+        if not r:
+            return
+        rid, parent = r[0], r[1]
+        chain = [rid]
+        cur = parent
+        while cur:
+            chain.append(cur)
+            pr = self.conn.execute(
+                "SELECT parent_id FROM dirs WHERE id = ?", (cur,)).fetchone()
+            cur = pr[0] if pr else None
+        for did in chain:
+            self._recompute_raw_dir(did, gen=None, now=now)
+        self._recompute_overrides_locked()
+        self._bump_data_generation()
+
+    def refresh_path_parent(self, path):
+        with self._lock:
+            self._refresh_path_parent_locked(path)
+            self._commit()
+
+    def index_mutation_seq(self):
+        return self.data_generation() * 1000000 + self.scope_generation()
 
     def delete_file(self, path):
         norm = normalize_path(path)

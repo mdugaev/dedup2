@@ -609,3 +609,82 @@ class TestV4App(unittest.TestCase):
         # поиск не запускает обход и учитывает исключение
         task = self.start_scan("file", min_size_mb=0)
         self.assertEqual(task["state"], "done", task.get("error"))
+
+
+class TestV4Verify(TestV4App):
+    def test_verify_files_and_dirs_v4(self):
+        for d in ("a", "b"):
+            mk(os.path.join(self.src, d, "dup.bin"), b"V" * 1000)
+            mk(os.path.join(self.src, d, "Album", "f.bin"), b"F" * 1000)
+        self.add_source()
+        # файлы
+        t = self.start_scan("file", min_size_mb=0, use_hash=True, hash_mb=1)
+        self.assertEqual(t["state"], "done", t.get("error"))
+        groups = [{
+            "name": g["name"], "size": g["size"], "date": g.get("date"),
+            "hash": g.get("hash"),
+            "paths": [f["path"] for f in (g.get("all_files") or g["files"])],
+        } for g in t["result"]["groups"]]
+        code, rep = self.req("POST", "/api/index/verify",
+                             {"tab": "file", "groups": groups,
+                              "hash_mb": 1, "use_date": False})
+        self.assertEqual(code, 200, rep)
+        upd = rep["updated_result"]
+        self.assertEqual(upd["group_count"], 2, upd)
+        self.assertEqual(upd["files_total"], 4)
+        # каталоги
+        t = self.start_scan("dir", min_size_mb=0, use_hash=True, hash_mb=1)
+        self.assertEqual(t["state"], "done", t.get("error"))
+        groups = [{
+            "name": g["name"], "size": g["size"], "date": g.get("date"),
+            "hash": g.get("hash"),
+            "paths": [m["path"] for m in g.get("members", [])],
+        } for g in t["result"]["groups"]]
+        code, rep = self.req("POST", "/api/index/verify",
+                             {"tab": "dir", "groups": groups,
+                              "hash_mb": 1, "use_date": False})
+        self.assertEqual(code, 200, rep)
+        self.assertTrue(rep.get("groups"), rep)
+        self.assertIn("updated_result", rep)
+
+
+class TestV4SnapshotCompat(TestV4App):
+    def test_old_snapshot_without_v4_format_blocked(self):
+        import xlsx_io
+        import move_engine
+        for d in ("a", "b"):
+            mk(os.path.join(self.src, d, "f.bin"), b"S" * 1000)
+        self.add_source()
+        t = self.start_scan("file", min_size_mb=0)
+        self.assertEqual(t["state"], "done", t.get("error"))
+        code, raw = self.req("GET", "/api/export?kind=file", raw=True)
+        self.assertEqual(code, 200)
+        marks = xlsx_io.extract_marks(raw)
+        eid = marks["rows"][0]["row_id"].split(":")[0]
+        snap = move_engine.load_snapshot(self.server.STORE, eid)
+        self.assertEqual(snap.get("format"), "v4")
+        snap.pop("format", None)
+        move_engine.save_snapshot(self.server.STORE, snap)
+        target = [r["path"] for r in marks["rows"]
+                  if r["path"].endswith("/b/f.bin")][0]
+        rows = [["1" if r["path"] == target else "", r["path"], "", "", "",
+                 r["row_id"]] for r in marks["rows"]]
+        data = xlsx_io.write_workbook(move_engine.export_headers("file", False),
+                                      rows)
+        import json
+        import urllib.request
+        r = urllib.request.Request(
+            self.base + "/api/move/upload?filename=marked.xlsx", data=data,
+            method="POST", headers={"Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            up = json.loads(resp.read().decode())
+        code, t = self.req("POST", "/api/move/check",
+                           {"upload_id": up["upload_id"]})
+        self.assertEqual(code, 200, t)
+        ck = self.wait_task(t["id"])
+        self.assertEqual(ck["state"], "done", ck.get("error"))
+        rep = ck["result"]
+        self.assertTrue(rep["blocking"], rep)
+        self.assertTrue(any(e["code"] == "incompatible_snapshot"
+                            for e in rep["errors"]), rep["errors"])
+        self.assertFalse(rep["can_move"])

@@ -725,6 +725,13 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     report["kind"] = kind
     plan["kind"] = kind
     report["stale"] = bool(snap.get("stale"))
+    # v4: старые снимки/XLSX 3.4.0 не имеют совместимого маркера формата;
+    # без полной совместимой проверки перемещение блокируется
+    if getattr(store, "is_v4", False) and snap.get("format") != "v4":
+        _err(errors, "incompatible_snapshot",
+             "файл разметки создан старой версией (нет совместимого формата "
+             "v4) — выполните экспорт сканирования заново в v4")
+        return finish(True)
     # P1-03: снимок помнит глобальную версию индекса; если индекс
     # изменился после экспорта, результат устарел
     snap_gen = snap.get("index_generation")

@@ -3356,8 +3356,11 @@ def _verify_index(tab, groups, mb, use_date=False, task=None):
         такие пути вне пользовательских источников."""
         parent = os.path.dirname(p)
         if parent and parent != "/":
-            walk_index([parent], [], st, cancel, local=True)
-            STORE.refresh_agg_chain(parent)
+            if _is_v4():
+                STORE.refresh_path_parent(p)
+            else:
+                walk_index([parent], [], st, cancel, local=True)
+                STORE.refresh_agg_chain(parent)
 
     for g in groups:
         if cancel.is_set():
@@ -3467,8 +3470,11 @@ def _verify_index(tab, groups, mb, use_date=False, task=None):
                 idx_sig = _subtree_sig_index(p)
                 if d is None or idx_sig != disk_sig:
                     # новый или изменившийся — переобход поддерева и хэш
-                    walk_index([p], [], st, cancel, local=True)
-                    STORE.refresh_agg_chain(p)
+                    if _is_v4():
+                        STORE.update_subtree(p)
+                    else:
+                        walk_index([p], [], st, cancel, local=True)
+                        STORE.refresh_agg_chain(p)
                     entry["status"] = "new" if d is None else "changed"
                     try:
                         h = ensure_dir_hash(p, mb, st, cancel, excluded)
@@ -4974,6 +4980,8 @@ class Handler(BaseHTTPRequestHandler):
             "exported_at": exported_at, "kind": kind, "params": params,
             "stale": stale, "index_generation": cur_gen,
         }
+        if _is_v4():
+            meta["format"] = "v4"
         tmp_xlsx = os.path.join(exp_dir, ".export-%s-%s.xlsx"
                                 % (export_id, secrets.token_hex(3)))
         snap = None
