@@ -17,6 +17,7 @@
 """
 
 import hashlib
+import json
 import os
 import sqlite3
 import struct
@@ -132,6 +133,7 @@ class V4Store:
     def __init__(self, path=":memory:", batch_rows=BATCH_ROWS_DEFAULT,
                  batch_seconds=BATCH_SECONDS_DEFAULT, log_fn=None):
         self.path = path
+        self._path = None if path == ":memory:" else path
         self._lock = threading.RLock()
         self.batch_rows = max(1, int(batch_rows))
         self.batch_seconds = float(batch_seconds)
@@ -1221,6 +1223,243 @@ class V4Store:
                 gkey = (key[0], key[1], None)
             result.append((gkey, members))
         return result
+
+    # ------------------------------------------------------------------
+    # совместимый слой пользовательских данных и перемещения
+    # ------------------------------------------------------------------
+
+    def get_setting(self, key):
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if not r:
+            return None
+        try:
+            return json.loads(r[0])
+        except (TypeError, ValueError):
+            return None
+
+    def save_setting(self, key, obj):
+        with self._lock:
+            self._exec_count(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(obj, ensure_ascii=False)))
+            self._commit()
+
+    def save_paused(self, tab, kind, params, payload):
+        with self._lock:
+            self._exec_count(
+                "INSERT OR REPLACE INTO paused_jobs(tab, kind, params, "
+                "payload, created) VALUES (?,?,?,?,?)",
+                (tab, kind, json.dumps(params, ensure_ascii=False),
+                 json.dumps(payload, ensure_ascii=False), time.time()))
+            self._commit()
+
+    def get_paused(self, tab):
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT kind, params, payload, created FROM paused_jobs "
+                "WHERE tab = ?", (tab,)).fetchone()
+        if not r:
+            return None
+        try:
+            return {"kind": r[0], "params": json.loads(r[1]),
+                    "payload": json.loads(r[2]), "created": r[3]}
+        except (TypeError, ValueError):
+            return None
+
+    def delete_paused(self, tab):
+        with self._lock:
+            self._exec_count("DELETE FROM paused_jobs WHERE tab = ?", (tab,))
+            self._commit()
+
+    def history_add(self, ev):
+        with self._lock:
+            self._exec_count(
+                "INSERT INTO move_history (ts, batch_id, status, item_type, "
+                "source_path, dest_path, originals, warnings, reason, "
+                "source_root, export_id, row_id, log_written) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ev.get("ts"), ev.get("batch_id"), ev.get("status"),
+                 ev.get("item_type"), ev.get("source_path"),
+                 ev.get("dest_path"),
+                 json.dumps(ev.get("originals") or [], ensure_ascii=False),
+                 json.dumps(ev.get("warnings") or [], ensure_ascii=False),
+                 ev.get("reason"), ev.get("source_root"), ev.get("export_id"),
+                 ev.get("row_id"), 1 if ev.get("log_written") else 0))
+            self._commit()
+
+    def history_list(self, limit=2000):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, ts, batch_id, status, item_type, source_path, "
+                "dest_path, originals, warnings, reason, source_root, export_id, "
+                "row_id, log_written FROM move_history ORDER BY id DESC "
+                "LIMIT ?", (int(limit),)).fetchall()
+        out = []
+        for r in rows:
+            try:
+                originals = json.loads(r[7]) if r[7] else []
+            except (TypeError, ValueError):
+                originals = []
+            try:
+                warnings = json.loads(r[8]) if r[8] else []
+            except (TypeError, ValueError):
+                warnings = []
+            out.append({
+                "id": r[0], "ts": r[1], "batch_id": r[2], "status": r[3],
+                "item_type": r[4], "source_path": r[5], "dest_path": r[6],
+                "originals": originals, "warnings": warnings,
+                "reason": r[9], "source_root": r[10], "export_id": r[11],
+                "row_id": r[12], "log_written": bool(r[13]),
+            })
+        return out
+
+    def history_has_moved(self, batch_id, source_path):
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT 1 FROM move_history WHERE batch_id = ? AND "
+                "source_path = ? AND status = 'moved' LIMIT 1",
+                (batch_id, source_path)).fetchone()
+        return bool(r)
+
+    def move_run_start(self, run_id, batch_id, plan):
+        with self._lock:
+            self._exec_count(
+                "INSERT OR REPLACE INTO move_runs(id, ts, batch_id, plan, "
+                "state, finished) VALUES (?,?,?,?,?,NULL)",
+                (run_id, time.time(), batch_id,
+                 json.dumps(plan, ensure_ascii=False), "running"))
+            self._commit()
+
+    def move_run_finish(self, run_id, state="finished"):
+        with self._lock:
+            self._exec_count(
+                "UPDATE move_runs SET state=?, finished=?, plan='{}' WHERE id=?",
+                (state, time.time(), run_id))
+            self._commit()
+
+    def open_move_runs(self):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, ts, batch_id, plan FROM move_runs "
+                "WHERE state = 'running' ORDER BY ts").fetchall()
+        out = []
+        for rid, ts, batch_id, raw in rows:
+            try:
+                plan = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                plan = {}
+            if not isinstance(plan, dict):
+                plan = {}
+            out.append({"id": rid, "ts": ts, "batch_id": batch_id,
+                        "plan": plan})
+        return out
+
+    def index_generation(self):
+        """Совместимый составной номер версии для снимков/перемещения."""
+        return self.data_generation() * 1000000 + self.scope_generation()
+
+    def bump_index_generation(self):
+        val = self._bump_data_generation()
+        with self._lock:
+            self._commit()
+        return val
+
+    def file_identities(self, paths):
+        items = list(paths)
+        out = {}
+        with self._lock:
+            for i in range(0, len(items), 500):
+                part = items[i:i + 500]
+                q = ("SELECT path, mtime_ns, ctime_ns, ino, dev FROM files "
+                     "WHERE path IN (%s)" % ",".join("?" * len(part)))
+                for path, mt, ct, ino, dev in self.conn.execute(q, part):
+                    out[path] = {"mtime_ns": mt, "ctime_ns": ct,
+                                 "ino": ino, "dev": dev}
+        return out
+
+    def get_file(self, path):
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT id, root_id, parent_id, name, path, size, mtime_ns, "
+                "mtime_sec, ctime_ns, ino, dev FROM files WHERE path = ?",
+                (normalize_path(path),)).fetchone()
+            if not r:
+                return None
+            h = self.conn.execute(
+                "SELECT hash, hash_mb, hash_scheme FROM file_hashes "
+                "WHERE file_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (r[0],)).fetchone()
+        return {"id": r[0], "name": r[3], "path": r[4], "size": r[5],
+                "mtime": r[7], "mtime_ns": r[6], "ctime_ns": r[8],
+                "ino": r[9], "dev": r[10],
+                "hash": h[0] if h else None,
+                "hash_mb": h[1] if h else None,
+                "hash_scheme": h[2] if h else None}
+
+    def apply_removed_paths(self, items, now=None):
+        """Точечно удалить перемещённые объекты после move и обновить
+        иерархические подписи/активное представление (без обхода NAS)."""
+        now = now or time.time()
+        with self._lock:
+            ancestors = set()
+            for path, kind in items:
+                norm = normalize_path(path)
+                if kind == "dir":
+                    row = self.conn.execute(
+                        "SELECT id, root_id, parent_id FROM dirs WHERE path = ?",
+                        (norm,)).fetchone()
+                    if not row:
+                        continue
+                    cur = row[2]
+                    while cur:
+                        ancestors.add(cur)
+                        pr = self.conn.execute(
+                            "SELECT parent_id FROM dirs WHERE id = ?",
+                            (cur,)).fetchone()
+                        cur = pr[0] if pr else None
+                    clause, args = _path_range_sql("path", norm)
+                    self._exec_count(
+                        "DELETE FROM file_hashes WHERE file_id IN "
+                        "(SELECT id FROM files WHERE " + clause + ")",
+                        tuple(args))
+                    self._exec_count(
+                        "DELETE FROM dir_hashes WHERE dir_id IN "
+                        "(SELECT id FROM dirs WHERE " + clause + ")",
+                        tuple(args))
+                    self._exec_count(
+                        "DELETE FROM files WHERE " + clause, tuple(args))
+                    self._exec_count(
+                        "DELETE FROM dirs WHERE " + clause, tuple(args))
+                else:
+                    row = self.conn.execute(
+                        "SELECT f.id, f.parent_id FROM files f WHERE f.path = ?",
+                        (norm,)).fetchone()
+                    if not row:
+                        continue
+                    cur = row[1]
+                    while cur:
+                        ancestors.add(cur)
+                        pr = self.conn.execute(
+                            "SELECT parent_id FROM dirs WHERE id = ?",
+                            (cur,)).fetchone()
+                        cur = pr[0] if pr else None
+                    self._exec_count(
+                        "DELETE FROM file_hashes WHERE file_id = ?", (row[0],))
+                    self._exec_count(
+                        "DELETE FROM files WHERE id = ?", (row[0],))
+            # снизу вверх пересчитать затронутых предков
+            def depth(did):
+                r = self.conn.execute(
+                    "SELECT path FROM dirs WHERE id = ?", (did,)).fetchone()
+                return r[0].count("/") if r else 0
+            for did in sorted(ancestors, key=depth, reverse=True):
+                self._recompute_raw_dir(did, gen=None, now=now)
+            self._recompute_overrides_locked()
+            self._bump_data_generation()
+            self._commit()
 
     # ------------------------------------------------------------------
     # состояние/диагностика

@@ -374,3 +374,78 @@ class TestV4Core(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestV4Migration(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        import v4_migrate
+        self.mod = v4_migrate
+        self.case = os.path.join(FIX, "mig_" + self._testMethodName)
+        shutil.rmtree(self.case, ignore_errors=True)
+        os.makedirs(self.case, exist_ok=True)
+        self.old = os.path.join(self.case, "dedup.db")
+        self.new = os.path.join(self.case, "dedup-v4.db")
+        self.src = os.path.join(self.case, "src")
+        os.makedirs(self.src, exist_ok=True)
+        conn = sqlite3.connect(self.old)
+        conn.executescript("""
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE sources (id INTEGER PRIMARY KEY, path TEXT UNIQUE);
+        CREATE TABLE excludes (id INTEGER PRIMARY KEY, path TEXT UNIQUE);
+        CREATE TABLE move_history (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL,
+          batch_id TEXT, status TEXT, item_type TEXT, source_path TEXT,
+          dest_path TEXT, originals TEXT, warnings TEXT, reason TEXT,
+          source_root TEXT, export_id TEXT, row_id TEXT, log_written INTEGER);
+        CREATE TABLE move_runs (id TEXT PRIMARY KEY, ts REAL, batch_id TEXT,
+          plan TEXT, state TEXT, finished REAL);
+        """)
+        import json
+        conn.execute("INSERT INTO settings VALUES ('shared', ?)",
+                     (json.dumps({"use_date": True, "hash_mb": 12}),))
+        conn.execute("INSERT INTO sources(path) VALUES (?)", (self.src,))
+        conn.execute("INSERT INTO excludes(path) VALUES (?)",
+                     (os.path.join(self.src, "skip"),))
+        conn.execute("INSERT INTO move_history(ts,batch_id,status,item_type,"
+                     "source_path,originals,warnings,log_written) VALUES "
+                     "(1,'b','moved','f','/src/a','[]','[]',1)")
+        conn.execute("INSERT INTO move_runs VALUES "
+                     "('r1',1,'b1','{\"targets\":[1]}','finished',2)")
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.case, ignore_errors=True)
+
+    def test_preflight_blocks_open_move_runs_and_migration_preserves_data(self):
+        import sqlite3
+        conn = sqlite3.connect(self.old)
+        conn.execute("INSERT INTO move_runs VALUES "
+                     "('r-open',2,'b2','{}','running',NULL)")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(self.mod.MigrationError):
+            self.mod.migrate_v3_to_v4(self.old, self.new)
+        self.assertFalse(os.path.exists(self.new))
+        conn = sqlite3.connect(self.old)
+        conn.execute("DELETE FROM move_runs WHERE id='r-open'")
+        conn.commit()
+        conn.close()
+        summary = self.mod.migrate_v3_to_v4(self.old, self.new)
+        self.assertTrue(os.path.isfile(summary["backup"]))
+        st = v4_store.V4Store(self.new)
+        try:
+            self.assertEqual(st.get_setting("shared")["hash_mb"], 12)
+            self.assertEqual([s["path"] for s in st.list_sources()],
+                             [self.src])
+            self.assertEqual(st.list_exclusions(),
+                             [os.path.join(self.src, "skip")])
+            self.assertEqual(len(st.history_list()), 1)
+            self.assertEqual(st.conn.execute(
+                "SELECT plan FROM move_runs WHERE id='r1'").fetchone()[0],
+                "{}")
+            roots = st.list_roots()
+            self.assertEqual(roots[0]["state"], "NEW")
+            self.assertEqual(roots[0]["path"], self.src)
+        finally:
+            st.close()
