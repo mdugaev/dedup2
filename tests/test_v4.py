@@ -859,8 +859,13 @@ class TestV4Stage2Edge(TestV4App):
         for g in groups:
             for m in g["members"]:
                 paths.add(m["path"])
-        self.assertIn(a, paths)
-        self.assertIn(b, paths)
+        # «только верхний дубликат»: после исключения a/extra активные
+        # подписи a и b совпали, поэтому сверху схлопываются сами a и b,
+        # а вложенные a/Album и b/Album не дублируются отдельной группой
+        self.assertIn(os.path.dirname(a), paths)
+        self.assertIn(os.path.dirname(b), paths)
+        self.assertNotIn(a, paths)
+        self.assertNotIn(b, paths)
         # min_size_mb применяется: порог больше активного размера → пусто
         code, s2 = self.req("POST", "/api/search",
                             {"kind": "dir", "min_size_mb": 10,

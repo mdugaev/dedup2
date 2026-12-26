@@ -342,14 +342,14 @@ class TestStage3GroupsSearchHash(BaseV4):
             "min_size_mb": 0, "use_date": False, "use_hash": True,
             "hash_mb": 1, "ignore_names": True})
         page = self.st.search_page(s["search_id"], limit=50)
-        album = [g for g in page["groups"]
-                 if any(m["path"].endswith("/a/Album")
-                        for m in g.get("members", []))]
-        self.assertEqual(len(album), 1)
-        self.assertEqual(
-            sorted(m["path"] for m in album[0]["members"]),
-            [os.path.join(self.src, "a", "Album"),
-             os.path.join(self.src, "b", "Album")])
+        # «только верхний дубликат»: сверху схлопываются сами a и b,
+        # вложенный Album не показывается отдельной группой
+        top = [g for g in page["groups"]
+               if sorted(m["path"] for m in g.get("members", [])) ==
+               sorted([os.path.join(self.src, "a"),
+                       os.path.join(self.src, "b")])]
+        self.assertEqual(len(top), 1, page["groups"])
+        self.assertEqual(len(page["groups"]), 1, page["groups"])
         # меняем содержимое в a — после обновления поддерева dir_hash не
         # должен вернуться из устаревшего кэша как дубликат b
         mk(os.path.join(self.src, "a", "Album", "f.bin"), b"R" * 300)

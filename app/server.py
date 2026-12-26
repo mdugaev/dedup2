@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "4.4.0"
+VERSION = "4.4.1"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -5435,13 +5435,16 @@ class Handler(BaseHTTPRequestHandler):
         group_idx = 0
         dir_sig_cache = {}
         try:
-            # сначала прочитаем страницы в потоковом режиме; заголовок
-            # строим с учётом stale (ошибки групп пишутся в note)
-            headers = move_engine.export_headers(kind, True)
+            # заголовок «Примечание» — только когда есть сообщение
+            # (устаревший результат); обычный свежий экспорт без лишней
+            # колонки, как и в legacy-пути
+            include_note = bool(stale_note)
+            headers = move_engine.export_headers(kind, include_note)
             widths = [20, 52, 10, 30, 12]
             if kind == "dir":
                 widths.append(9)
-            widths.append(44)
+            if include_note:
+                widths.append(44)
             widths.append(26)
             snap = move_engine.SnapshotStream(STORE, export_id, meta)
             wb = xlsx_io.WorkbookStream(
@@ -5451,7 +5454,7 @@ class Handler(BaseHTTPRequestHandler):
             cursor = None
             while True:
                 page = STORE.search_page(search_id, cursor=cursor, limit=100,
-                                         full_members=True)
+                                         allow_stale=True, full_members=True)
                 for g in page["groups"]:
                     gi = group_idx
                     group_idx += 1
@@ -5500,7 +5503,8 @@ class Handler(BaseHTTPRequestHandler):
                              move_engine.human_size(size) if size is not None else ""]
                         if kind == "dir":
                             r.append(str(cnt) if cnt not in (None, "") else "")
-                        r.append(stale_note)
+                        if include_note:
+                            r.append(stale_note)
                         r.append(rid)
                         wb.add_row(r)
                 if not page["has_more"]:

@@ -163,6 +163,33 @@ class TestStreamingSearch(StreamBase):
             s = self.st.create_search(kind, p)
             sid = s["search_id"]
             old = self.st._page_prepared(kind, p, None, 200)["groups"]
+            if kind == "dir":
+                # старый prepared-путь не делал containment; приводим его
+                # к правилу «только верхний дубликат», как legacy/новая
+                # потоковая выдача
+                confirmed = {m["path"] for g in old
+                             for m in (g.get("members") or [])
+                             if int(g.get("count") or 0) >= 2}
+                def nested(path):
+                    cur = os.path.dirname(path.rstrip("/"))
+                    while cur and cur != "/":
+                        if cur in confirmed:
+                            return True
+                        nxt = os.path.dirname(cur)
+                        if nxt == cur:
+                            break
+                        cur = nxt
+                    return False
+                old2 = []
+                for g in old:
+                    kept = [m for m in (g.get("members") or [])
+                            if not nested(m["path"])]
+                    if len(kept) >= 2:
+                        g = dict(g)
+                        g["members"] = kept
+                        g["count"] = len(kept)
+                        old2.append(g)
+                old = old2
             new = self.all_groups(sid, limit=2)
             def sig(g):
                 arr = g["files"] if kind == "file" else g["members"]

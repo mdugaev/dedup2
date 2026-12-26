@@ -224,6 +224,10 @@ class V4Store:
         self._metrics_enabled = METRICS_ENABLED
         self._dir_hashes_exist = False
         self._init_schema()
+        try:
+            self.cleanup_finished_move_plans()
+        except sqlite3.Error as e:
+            self._log("ВНИМАНИЕ: очистка завершённых планов move_runs: %s" % e)
         if self.persistent:
             try:
                 self._dir_hashes_exist = bool(self.conn.execute(
@@ -2877,10 +2881,166 @@ class V4Store:
             yield (path, int(row[1] or 0), int(row[2] or 0),
                    int(row[3] or 0))
 
+    @staticmethod
+    def _dir_effective_info(conn, path):
+        return conn.execute(
+            "SELECT d.name, COALESCE(o.effective_size, d.raw_size), "
+            "COALESCE(o.effective_nsig, d.raw_nsig), "
+            "COALESCE(o.effective_dsig, d.raw_dsig), o.dir_id "
+            "FROM dirs d LEFT JOIN dir_overrides o ON o.dir_id=d.id "
+            "WHERE d.path=?", (path,)).fetchone()
+
+    @staticmethod
+    def _dir_effective_key(mode, row, min_bytes):
+        if row is None:
+            return None
+        name, size, nsig, dsig, _ov = row
+        size = int(size or 0)
+        if size <= int(min_bytes):
+            return None
+        if mode == MODE_D1:
+            return (size, name)
+        if mode == MODE_D2:
+            if dsig is None:
+                return None
+            return (size, name, bytes(dsig))
+        if mode == MODE_D3:
+            if nsig is None:
+                return None
+            return (size, bytes(nsig))
+        if dsig is None:
+            return None
+        return (size, bytes(dsig))
+
+    def _dir_key_confirmed(self, conn, mode, key, ctx, cache, cancel):
+        ck = ("key", mode, key)
+        if ck in cache:
+            return cache[ck]
+        count, _preview = self._collect_stream_group(
+            conn, "dir", mode, key, True, ctx, 0, False, None, cancel,
+            apply_containment=False)
+        ok = count >= 2
+        cache[ck] = ok
+        return ok
+
+    def _dir_path_confirmed(self, conn, mode, path, ctx, cache, cancel):
+        ck = ("confirmed", path)
+        if ck in cache:
+            return cache[ck]
+        if not ctx["visible"](path):
+            cache[ck] = False
+            return False
+        row = self._dir_effective_info(conn, path)
+        key = self._dir_effective_key(mode, row, ctx["min_bytes"])
+        if key is None:
+            cache[ck] = False
+            return False
+        ok = self._dir_key_confirmed(conn, mode, key, ctx, cache, cancel)
+        cache[ck] = ok
+        return ok
+
+    def _dir_path_nested_confirmed(self, conn, mode, path, ctx, cache,
+                                   cancel):
+        ck = ("nested", path)
+        if ck in cache:
+            return cache[ck]
+        anc = os.path.dirname(path.rstrip("/"))
+        res = False
+        while anc and anc != "/":
+            if self._dir_path_confirmed(conn, mode, anc, ctx, cache, cancel):
+                res = True
+                break
+            nxt = os.path.dirname(anc)
+            if nxt == anc:
+                break
+            anc = nxt
+        cache[ck] = res
+        return res
+
+    def _dir_hash_confirmed_paths(self, conn, mode, key, ctx, params, cache,
+                                  cancel):
+        ck = ("hkey", mode, key)
+        if ck in cache:
+            return cache[ck]
+        members = list(self._iter_visible_members(
+            conn, "dir", mode, key, True, ctx, cancel))
+        if len(members) < 2:
+            cache[ck] = set()
+            return set()
+        buckets = self._hash_members(
+            "dir", members, params, ctx["excluded_fn"])
+        confirmed = set()
+        for _h, bucket in buckets:
+            if len(bucket) >= 2:
+                confirmed.update(m[0] for m in bucket)
+        cache[ck] = confirmed
+        return confirmed
+
+    def _dir_path_confirmed_hash(self, conn, mode, path, ctx, params, cache,
+                                 cancel):
+        ck = ("hconfirmed", path)
+        if ck in cache:
+            return cache[ck]
+        if not ctx["visible"](path):
+            cache[ck] = False
+            return False
+        row = self._dir_effective_info(conn, path)
+        key = self._dir_effective_key(mode, row, ctx["min_bytes"])
+        if key is None:
+            cache[ck] = False
+            return False
+        confirmed = self._dir_hash_confirmed_paths(
+            conn, mode, key, ctx, params, cache, cancel)
+        ok = path in confirmed
+        cache[ck] = ok
+        return ok
+
+    def _dir_path_nested_confirmed_hash(self, conn, mode, path, ctx, params,
+                                        cache, cancel):
+        ck = ("hnested", path)
+        if ck in cache:
+            return cache[ck]
+        anc = os.path.dirname(path.rstrip("/"))
+        res = False
+        while anc and anc != "/":
+            if self._dir_path_confirmed_hash(
+                    conn, mode, anc, ctx, params, cache, cancel):
+                res = True
+                break
+            nxt = os.path.dirname(anc)
+            if nxt == anc:
+                break
+            anc = nxt
+        cache[ck] = res
+        return res
+
     def _collect_stream_group(self, conn, kind, mode, key, override, ctx,
                               preview_limit, full_members, known_count=None,
-                              cancel=None):
-        if full_members or ctx["use_hash"]:
+                              cancel=None, containment_cache=None,
+                              apply_containment=True):
+        if ctx["use_hash"]:
+            members = list(self._iter_visible_members(
+                conn, kind, mode, key, override, ctx, cancel))
+            return len(members), members
+        if kind == "dir" and apply_containment:
+            # «только верхний дубликат»: вложенные в подтверждённый
+            # дубликат каталоги не показываем; проверка по требованию с
+            # кэшем, без материализации всех групп
+            preview = []
+            count = 0
+            if containment_cache is None:
+                containment_cache = {}
+            for member in self._iter_visible_members(
+                    conn, kind, mode, key, override, ctx, cancel):
+                if self._dir_path_nested_confirmed(
+                        conn, mode, member[0], ctx, containment_cache,
+                        cancel):
+                    continue
+                count += 1
+                if full_members or len(preview) < preview_limit:
+                    preview.append(member)
+            return count, preview
+        if full_members:
             members = list(self._iter_visible_members(
                 conn, kind, mode, key, override, ctx, cancel))
             return len(members), members
@@ -2998,18 +3158,31 @@ class V4Store:
         if kind == "dir" and ctx.get("has_overrides"):
             override_keys, override_descs = self._stream_override_descs(
                 conn, mode, ctx, cancel)
+        containment_cache = {} if (kind == "dir" and
+                                   not ctx["use_hash"]) else None
+        hash_containment_cache = {} if (kind == "dir" and
+                                        ctx["use_hash"]) else None
 
         def append_group(key, override, known_count=None):
             base_gid = self._encode_stream_gid(
                 "o" if override else "g", mode, key)
             count, members = self._collect_stream_group(
                 conn, kind, mode, key, override, ctx,
-                self.PREVIEW_MEMBERS, full_members, known_count, cancel)
+                self.PREVIEW_MEMBERS, full_members, known_count, cancel,
+                containment_cache)
             if ctx["use_hash"]:
                 buckets = self._hash_members(
                     kind, members, params, ctx["excluded_fn"])
                 added = 0
                 for h, bucket in buckets:
+                    if len(bucket) < 2:
+                        continue
+                    if kind == "dir":
+                        bucket = [
+                            m for m in bucket
+                            if not self._dir_path_nested_confirmed_hash(
+                                conn, mode, m[0], ctx, params,
+                                hash_containment_cache, cancel)]
                     if len(bucket) < 2:
                         continue
                     out_members = bucket if full_members else \
@@ -3043,7 +3216,8 @@ class V4Store:
                         break
                     if kind == "dir" and key in override_keys:
                         continue
-                    known = cnt if (ctx["trivial_visible"] and
+                    known = cnt if (kind == "file" and
+                                    ctx["trivial_visible"] and
                                     not override_keys) else None
                     append_group(key, False, known)
                     if len(groups_out) >= limit:
@@ -3405,11 +3579,30 @@ class V4Store:
                 ctx = self._stream_context(kind, params, conn)
                 members = list(self._iter_visible_members(
                     conn, kind, mode, key, prefix == "o", ctx))
+                if kind == "dir" and (use_hash or want_hash):
+                    buckets = self._hash_members(
+                        "dir", members, params, excluded_fn)
+                    if want_hash:
+                        members = [m for h, b in buckets if h == want_hash
+                                   for m in b]
+                    else:
+                        members = [m for h, b in buckets for m in b]
+                    hcache = {}
+                    members = [
+                        m for m in members
+                        if not self._dir_path_nested_confirmed_hash(
+                            conn, mode, m[0], ctx, params, hcache, None)]
+                elif kind == "dir":
+                    ccache = {}
+                    members = [
+                        m for m in members
+                        if not self._dir_path_nested_confirmed(
+                            conn, mode, m[0], ctx, ccache, None)]
             finally:
                 if owned:
                     conn.close()
             members.sort(key=lambda m: m[0])
-            if use_hash or want_hash:
+            if kind == "file" and (use_hash or want_hash):
                 buckets = self._hash_members(kind, members, params, excluded_fn)
                 if want_hash:
                     members = [m for h, b in buckets if h == want_hash
@@ -3582,7 +3775,7 @@ class V4Store:
                     total = 0
                     part = []
                     has_more = False
-                elif ctx["trivial_visible"] and not override:
+                elif kind == "file" and ctx["trivial_visible"] and not override:
                     # быстрый путь: видимы все, override отсутствуют
                     total = self._raw_group_count(conn, kind, mode, key)
                     if off >= total:
@@ -3593,29 +3786,25 @@ class V4Store:
                         rows = conn.execute(
                             sql + " LIMIT ? OFFSET ?",
                             tuple(args) + (int(limit), int(off))).fetchall()
-                        part = []
-                        for row in rows:
-                            if kind == "file":
-                                part.append((row[0], int(row[1] or 0),
-                                             int(row[2] or 0), None, None,
-                                             row[3], row[4]))
-                            else:
-                                if row[5] is not None:
-                                    continue
-                                part.append((row[0], int(row[1] or 0),
-                                             int(row[2] or 0),
-                                             int(row[3] or 0)))
+                        part = [
+                            (row[0], int(row[1] or 0), int(row[2] or 0),
+                             None, None, row[3], row[4]) for row in rows]
                         has_more = off + limit < total
                 else:
                     total = 0
                     want_lo = int(off)
                     want_hi = int(off) + int(limit)
                     part = []
+                    containment_cache = {} if kind == "dir" else None
                     for m in self._iter_visible_members(
                             conn, kind, mode, key, override, ctx,
                             cancel=cancel):
                         if cancel is not None and cancel():
                             raise IndexCancelled()
+                        if kind == "dir" and self._dir_path_nested_confirmed(
+                                conn, mode, m[0], ctx, containment_cache,
+                                cancel):
+                            continue
                         if want_lo <= total < want_hi:
                             part.append(m)
                         total += 1
@@ -3903,6 +4092,16 @@ class V4Store:
                 "UPDATE move_runs SET state=?, finished=?, plan='{}' WHERE id=?",
                 (state, time.time(), run_id))
             self._commit()
+
+    def cleanup_finished_move_plans(self):
+        """P2-06: у завершённых партий (в т.ч. перенесённых миграцией)
+        тяжёлый JSON плана не храним; running не трогаем."""
+        with self._lock:
+            self.conn.execute(
+                "UPDATE move_runs SET plan='{}' "
+                "WHERE state != 'running' AND plan IS NOT NULL "
+                "AND plan != '{}'")
+            self.conn.commit()
 
     def open_move_runs(self):
         with self._lock:
