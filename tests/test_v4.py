@@ -1,0 +1,376 @@
+# -*- coding: utf-8 -*-
+"""Тесты ядра v4: физический индекс, иерархические подписи, исключения,
+источники и локальные обновления без обхода NAS."""
+
+import os
+import shutil
+import sys
+import threading
+import time
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "app"))
+
+import v4_store  # noqa: E402
+
+FIX = os.path.join(ROOT, ".runtime", "tmp", "v4fix")
+T = 1700000000
+
+
+def mk(path, data=b"x", mtime=T):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    os.utime(path, (mtime, mtime))
+
+
+class TestV4Core(unittest.TestCase):
+    def setUp(self):
+        self.case = os.path.join(FIX, self._testMethodName)
+        shutil.rmtree(self.case, ignore_errors=True)
+        os.makedirs(self.case, exist_ok=True)
+        self.src = os.path.join(self.case, "src")
+        os.makedirs(self.src, exist_ok=True)
+        self.st = v4_store.V4Store(":memory:", batch_rows=50,
+                                   batch_seconds=0.01)
+
+    def tearDown(self):
+        try:
+            self.st.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.case, ignore_errors=True)
+
+    def add_and_index(self, path=None):
+        path = path or self.src
+        res = self.st.add_source(path)
+        if res["need_index"]:
+            self.st.index_root(res["root_id"])
+        return res
+
+    def dir_row(self, path):
+        r = self.st.conn.execute(
+            "SELECT id, raw_size, raw_files, raw_dirs, raw_nsig, raw_dsig, "
+            "read_ok, incomplete_count FROM dirs WHERE path = ?",
+            (path,)).fetchone()
+        return r
+
+    def effective(self, path):
+        r = self.st.conn.execute(
+            "SELECT d.raw_size, d.raw_files, d.raw_dirs, d.raw_nsig, d.raw_dsig, "
+            "o.effective_size, o.effective_files, o.effective_dirs, "
+            "o.effective_nsig, o.effective_dsig "
+            "FROM dirs d LEFT JOIN dir_overrides o ON o.dir_id = d.id "
+            "WHERE d.path = ?", (path,)).fetchone()
+        if r[5] is not None:
+            return (r[5], r[6], r[7], r[8], r[9])
+        return (r[0], r[1], r[2], r[3], r[4])
+
+    # ---- иерархические подписи и пакетная запись ----
+
+    def test_hierarchical_signature_empty_dirs_and_counts(self):
+        a = os.path.join(self.src, "a", "Album")
+        b = os.path.join(self.src, "b", "Album")
+        for d in (a, b):
+            mk(os.path.join(d, "inner.bin"), b"data")
+            mk(os.path.join(d, "sub", "doc.txt"), b"doc")
+        # пустая подпапка меняет структурную подпись Album
+        os.makedirs(os.path.join(a, "Empty"))
+        os.makedirs(os.path.join(a, "Empty", "Nested"))
+        self.add_and_index()
+        ra = self.dir_row(a)
+        rb = self.dir_row(b)
+        self.assertNotEqual(ra[4], rb[4])  # nsig
+        self.assertNotEqual(ra[5], rb[5])  # dsig
+        self.assertEqual(ra[6], 1)
+        self.assertEqual(ra[1], 7)  # 4 + 3 bytes файлов
+        self.assertEqual(ra[2], 2)  # два файла
+        # Album(1)+sub(1)+Empty(1)+Nested(1) = 4
+        self.assertEqual(ra[3], 4)
+        # одинаковые деревья имеют одинаковые подписи
+        c = os.path.join(self.src, "c", "Album")
+        for rel in ("inner.bin", "sub/doc.txt"):
+            mk(os.path.join(c, rel), b"data" if rel == "inner.bin" else b"doc")
+        self.st.update_subtree(self.src)
+        rc = self.dir_row(c)
+        self.assertEqual(rc[4], rb[4])
+        self.assertEqual(rc[5], rb[5])
+
+    def test_pack_batch_commits_far_less_than_objects(self):
+        for i in range(120):
+            d = os.path.join(self.src, "d%03d" % i)
+            mk(os.path.join(d, "f.txt"), b"x")
+        self.st.batch_rows = 100
+        self.st.batch_seconds = 10.0
+        self.add_and_index()
+        c = self.st.snapshot_counters()
+        self.assertGreaterEqual(c["fs_scandir"], 121)
+        self.assertLess(c["sql_commits"], 30, c)
+
+    # ---- исключения: ноль ФС, разреженные override, вложенность ----
+
+    def test_exclusion_local_update_no_fs_no_mass_writes(self):
+        keep = os.path.join(self.src, "keep")
+        big = os.path.join(self.src, "excluded")
+        mk(os.path.join(keep, "a.bin"), b"A" * 10)
+        for i in range(30):
+            mk(os.path.join(big, "d%02d" % (i % 5), "f%02d.bin" % i), b"B" * 100)
+        other_root = os.path.join(self.case, "other")
+        mk(os.path.join(other_root, "x.bin"), b"C" * 7)
+        r1 = self.add_and_index()
+        r2 = self.add_and_index(other_root)
+        raw_before = self.dir_row(self.src)
+        raw_other_before = self.dir_row(other_root)
+        data_gen0 = self.st.data_generation()
+        scope_gen0 = self.st.scope_generation()
+        self.st.reset_counters()
+        self.st.add_exclusion(big)
+        c = self.st.snapshot_counters()
+        self.assertEqual(c.get("fs_scandir", 0), 0)
+        self.assertEqual(c.get("fs_stat", 0), 0)
+        self.assertEqual(c.get("fs_open", 0), 0)
+        # не массовые UPDATE/DELETE: меняются только override-строки и мета
+        self.assertLess(c["rows_affected"], 20, c)
+        raw_after = self.dir_row(self.src)
+        self.assertEqual(raw_after[1:6], raw_before[1:6])
+        self.assertEqual(self.dir_row(other_root)[1:6],
+                         raw_other_before[1:6])
+        eff = self.effective(self.src)
+        self.assertEqual(eff[1], raw_before[2] - 30)  # файлы исключены
+        self.assertEqual(eff[0], raw_before[1] - 30 * 100)
+        self.assertIsNotNone(self.st.conn.execute(
+            "SELECT 1 FROM dir_overrides WHERE dir_id = ?",
+            (raw_after[0],)).fetchone())
+        self.assertEqual(self.st.data_generation(), data_gen0)
+        self.assertGreater(self.st.scope_generation(), scope_gen0)
+        # снятие исключения возвращает исходное состояние, тоже без ФС
+        self.st.reset_counters()
+        self.st.remove_exclusion(big)
+        c2 = self.st.snapshot_counters()
+        self.assertEqual(c2.get("fs_scandir", 0), 0)
+        self.assertEqual(c2.get("fs_stat", 0), 0)
+        self.assertEqual(self.st.conn.execute(
+            "SELECT COUNT(*) FROM dir_overrides").fetchone()[0], 0)
+        self.assertEqual(self.effective(self.src)[:3], raw_before[1:4])
+
+    def test_nested_exclusions_and_new_duplicate(self):
+        a = os.path.join(self.src, "a", "Album")
+        b = os.path.join(self.src, "b", "Album")
+        mk(os.path.join(a, "same.bin"), b"S" * 20)
+        mk(os.path.join(b, "same.bin"), b"S" * 20)
+        mk(os.path.join(a, "extra", "unique.bin"), b"U" * 50)
+        self.add_and_index()
+        # без исключения размеры Album различаются
+        self.assertFalse(self.st.search_dir_groups(min_bytes=0))
+        self.st.reset_counters()
+        self.st.add_exclusion(os.path.join(a, "extra"))
+        self.assertEqual(self.st.snapshot_counters().get("fs_scandir", 0), 0)
+        groups = self.st.search_dir_groups(min_bytes=0)
+        self.assertEqual(len(groups), 1, groups)
+        self.assertEqual(sorted(m[0] for m in groups[0][1]), sorted([a, b]))
+        # вложенное исключение переживает снятие внешнего
+        outer = os.path.join(a, "extra")
+        inner = os.path.join(a, "extra", "unique.bin")
+        self.st.add_exclusion(inner)
+        self.assertEqual(sorted(self.st.list_exclusions()), [outer, inner])
+        self.st.remove_exclusion(outer)
+        self.assertEqual(self.st.list_exclusions(), [inner])
+        # файл extra/unique.bin остаётся исключённым по внутреннему правилу;
+        # структура Album отличается пустым каталогом extra
+        self.assertFalse(self.st.search_dir_groups(min_bytes=0,
+                                                   ignore_names=True))
+        self.st.add_exclusion(outer)
+        groups = self.st.search_dir_groups(min_bytes=0, ignore_names=True)
+        album = [g for g in groups
+                 if sorted(m[0] for m in g[1]) == sorted([a, b])]
+        self.assertEqual(len(album), 1, groups)
+        self.st.remove_exclusion(outer)
+        self.assertEqual(self.st.list_exclusions(), [inner])
+        self.st.remove_exclusion(inner)
+        self.assertFalse(self.st.search_dir_groups(min_bytes=0,
+                                                   ignore_names=True))
+
+    # ---- источники ----
+
+    def test_add_second_source_indexes_only_it_and_nested_reuses(self):
+        d1 = os.path.join(self.src, "one")
+        mk(os.path.join(d1, "f.bin"), b"1")
+        r1 = self.add_and_index(self.src)
+        other = os.path.join(self.case, "second")
+        mk(os.path.join(other, "g.bin"), b"2")
+        seen = []
+        orig_scandir = v4_store.os.scandir
+
+        def spy(path):
+            seen.append(path)
+            return orig_scandir(path)
+
+        v4_store.os.scandir = spy
+        try:
+            r2 = self.add_and_index(other)
+        finally:
+            v4_store.os.scandir = orig_scandir
+        self.assertTrue(r2["need_index"])
+        self.assertTrue(seen)
+        self.assertFalse(any(p.startswith(self.src + "/") or p == self.src
+                             for p in seen), seen)
+        # вложенный источник внутри готового корня не требует обхода
+        nested = os.path.join(self.src, "one")
+        before = self.st.snapshot_counters().get("fs_scandir", 0)
+        rn = self.st.add_source(nested)
+        self.assertFalse(rn["need_index"])
+        self.assertEqual(rn["root_id"], r1["root_id"])
+        self.assertEqual(self.st.snapshot_counters().get("fs_scandir", 0),
+                         before)
+        # отключение источника: без ФС, без удаления файлов/каталогов
+        self.st.reset_counters()
+        self.st.deactivate_source(nested)
+        c = self.st.snapshot_counters()
+        self.assertEqual(c.get("fs_scandir", 0), 0)
+        self.assertLessEqual(c["rows_affected"], 5, c)
+        self.assertEqual(self.st.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 2)
+        # admin-очистка удаляет только корень без активных источников
+        # пока исходный источник src активен, корень src не удаляется
+        self.st.cleanup_disabled_sources()
+        self.assertEqual(len(self.st.list_roots()), 2)
+        self.st.deactivate_source(self.src)
+        self.st.cleanup_disabled_sources()
+        roots = self.st.list_roots()
+        self.assertEqual([r["path"] for r in roots], [other])
+        self.assertEqual(self.st.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
+    # ---- локальное обновление ----
+
+    def test_update_subtree_touches_only_subtree_and_updates_ancestors(self):
+        a = os.path.join(self.src, "a")
+        b = os.path.join(self.src, "b")
+        mk(os.path.join(a, "sub", "f.bin"), b"A" * 10)
+        mk(os.path.join(b, "g.bin"), b"B" * 20)
+        self.add_and_index()
+        root_before = self.dir_row(self.src)
+        b_before = self.dir_row(b)
+        a_before = self.dir_row(a)
+        data_gen0 = self.st.data_generation()
+        # меняем содержимое поддерева и добавляем файл
+        mk(os.path.join(a, "sub", "f.bin"), b"A" * 15)
+        mk(os.path.join(a, "sub", "new.txt"), b"N" * 5)
+        seen = []
+        orig_scandir = v4_store.os.scandir
+
+        def spy(path):
+            seen.append(path)
+            return orig_scandir(path)
+
+        v4_store.os.scandir = spy
+        try:
+            self.st.update_subtree(a)
+        finally:
+            v4_store.os.scandir = orig_scandir
+        self.assertTrue(seen)
+        self.assertTrue(all(p == a or p.startswith(a + "/") for p in seen),
+                        seen)
+        a_after = self.dir_row(a)
+        b_after = self.dir_row(b)
+        root_after = self.dir_row(self.src)
+        self.assertNotEqual(a_after[1], a_before[1])
+        self.assertEqual(a_after[2], 2)
+        self.assertEqual(b_after[4], b_before[4])
+        self.assertEqual(b_after[5], b_before[5])
+        self.assertNotEqual(root_after[4], root_before[4])
+        self.assertEqual(root_after[2], root_before[2] + 1)
+        self.assertGreater(self.st.data_generation(), data_gen0)
+        # удаление файла внутри поддерева
+        os.remove(os.path.join(a, "sub", "new.txt"))
+        self.st.update_subtree(a)
+        self.assertEqual(self.dir_row(a)[2], 1)
+        self.assertEqual(self.st.conn.execute(
+            "SELECT COUNT(*) FROM files WHERE path = ?",
+            (os.path.join(a, "sub", "new.txt"),)).fetchone()[0], 0)
+
+    def test_remove_subtree_updates_parent_and_root(self):
+        a = os.path.join(self.src, "a")
+        mk(os.path.join(a, "f.bin"), b"A" * 10)
+        mk(os.path.join(self.src, "b", "g.bin"), b"B" * 20)
+        self.add_and_index()
+        before = self.dir_row(self.src)
+        self.assertIsNotNone(self.dir_row(a))
+        shutil.rmtree(a)
+        res = self.st.update_subtree(a)
+        self.assertTrue(res.get("removed"))
+        self.assertIsNone(self.dir_row(a))
+        after = self.dir_row(self.src)
+        self.assertEqual(after[1], before[1] - 10)
+        self.assertEqual(after[2], before[2] - 1)
+        self.assertNotEqual(after[4], before[4])
+
+    def test_update_source_and_update_all(self):
+        s1 = os.path.join(self.src, "s1")
+        s2 = os.path.join(self.src, "s2")
+        mk(os.path.join(s1, "a.bin"), b"A")
+        mk(os.path.join(s2, "b.bin"), b"B")
+        self.add_and_index()
+        mk(os.path.join(s2, "new.bin"), b"N")
+        rec = self.st.run_index_job(
+            "UPDATE_SOURCE",
+            source_id=self.st.list_sources()[0]["id"])
+        self.assertEqual(rec["state"], "done")
+        self.assertEqual(self.st.conn.execute(
+            "SELECT COUNT(*) FROM files WHERE path = ?",
+            (os.path.join(s2, "new.bin"),)).fetchone()[0], 1)
+        rec2 = self.st.run_index_job("UPDATE_ALL")
+        self.assertEqual(rec2["state"], "done")
+        self.assertEqual(rec2["result"]["data_generation"],
+                         self.st.data_generation())
+        # отмена задания
+        block = threading.Event()
+        block.set()
+        rec3 = self.st.run_index_job("UPDATE_ALL", cancel=block.is_set)
+        self.assertEqual(rec3["state"], "cancelled")
+
+    # ---- поиск этапа 1 ----
+
+    def test_search_files_dirs_exclusions_and_ignore_names(self):
+        for d in ("a", "b", "c"):
+            mk(os.path.join(self.src, d, "dup.bin"), b"D" * 100, T)
+        mk(os.path.join(self.src, "d", "dup.bin"), b"D" * 100, T + 1)
+        x = os.path.join(self.src, "x", "Album")
+        y = os.path.join(self.src, "y", "Other")
+        for p in (x, y):
+            mk(os.path.join(p, "f.bin"), b"F" * 50)
+            mk(os.path.join(p, "sub", "g.bin"), b"G" * 60)
+        self.add_and_index()
+        files_all = self.st.search_file_groups(0, use_date=False)
+        by_name = {g[0][0]: g for g in files_all}
+        self.assertEqual(len(by_name), 3)
+        self.assertEqual(len(by_name["dup.bin"][1]), 4)
+        self.assertEqual(len(by_name["f.bin"][1]), 2)
+        files_date = self.st.search_file_groups(0, use_date=True)
+        dup_date = [g for g in files_date if g[0][0] == "dup.bin"][0]
+        self.assertEqual(len(dup_date[1]), 3)  # дата T у трёх
+        dirs_d1 = self.st.search_dir_groups(0, use_date=False)
+        names_d1 = {g[0][0] for g in dirs_d1}
+        self.assertIn("sub", names_d1)
+        self.assertNotIn("Album", names_d1)
+        self.assertNotIn("Other", names_d1)
+        # D3 ignore_names — находит и Album/Other, и их sub
+        self.st.add_exclusion(os.path.join(self.src, "x"))
+        files_excl = self.st.search_file_groups(0, use_date=False)
+        self.assertFalse(any(g[0][0] in ("f.bin", "g.bin")
+                             for g in files_excl), files_excl)
+        dirs_excl = self.st.search_dir_groups(0, ignore_names=True)
+        for _g, members in dirs_excl:
+            for m in members:
+                self.assertFalse(m[0].startswith(os.path.join(self.src, "x") + "/"))
+        self.st.remove_exclusion(os.path.join(self.src, "x"))
+        dirs_ignore = self.st.search_dir_groups(0, ignore_names=True)
+        flat = sorted(sorted(m[0] for m in g[1]) for g in dirs_ignore)
+        self.assertIn(sorted([os.path.join(x, "sub"), os.path.join(y, "sub")]),
+                      flat)
+        self.assertIn(sorted([x, y]), flat)
+
+
+if __name__ == "__main__":
+    unittest.main()
