@@ -88,7 +88,7 @@ function pollTask(job, opts) {
     if (!job.active) return;
     let t;
     try {
-      t = await api("/api/task/" + job.taskId);
+      t = await api("/api/task/" + job.taskId, undefined, undefined, 12000);
     } catch (e) {
       if (isTransientApiError(e)) {
         job.netRetries = (job.netRetries || 0) + 1;
@@ -197,7 +197,7 @@ function syncStaleFromIndex() {
 }
 
 async function loadState() {
-  const st = await api("/api/state");
+  const st = await api("/api/state", undefined, undefined, 12000);
   renderList("sources", st.sources);
   renderList("excludes", st.excludes);
   $("db-warn").hidden = !!st.db_persistent;
@@ -307,7 +307,7 @@ function scheduleStatsRefresh() {
   statsTimer = setTimeout(async () => {
     statsTimer = null;
     try {
-      const st = await api("/api/state");
+      const st = await api("/api/state", "GET", undefined, 12000);
       state.index = st.index || state.index;
       renderFresh();
       if (state.index.stats_pending) scheduleStatsRefresh();
@@ -405,7 +405,7 @@ function updateButtons() {
 async function reconnect(kind, info, attempt) {
   const job = state.jobs[kind];
   let t;
-  try { t = await api("/api/task/" + info.id); }
+  try { t = await api("/api/task/" + info.id, undefined, undefined, 12000); }
   catch (e) {
     if (isTransientApiError(e)) {
       // P1-08: после перезагрузки страницы связь может вернуться позже —
@@ -1123,7 +1123,7 @@ async function cancelActiveTask() {
 // отдельного обработчика вкладки (например, move_check/verify_search).
 async function reconnectGenericTask(active, attempt) {
   let t;
-  try { t = await api("/api/task/" + active.id); }
+  try { t = await api("/api/task/" + active.id, undefined, undefined, 12000); }
   catch (e) {
     if (isTransientApiError(e)) {
       const n = attempt || 0;
@@ -1143,7 +1143,7 @@ async function reconnectGenericTask(active, attempt) {
 }
 
 function refreshStateAfterDetached() {
-  api("/api/state").then((st) => {
+  api("/api/state", "GET", undefined, 12000).then((st) => {
     state.index = st.index || state.index;
     renderFresh();
     syncStaleFromIndex();
@@ -1259,7 +1259,7 @@ async function waitSimpleTask(tid, statusCb) {
   let delay = 250;
   for (;;) {
     let t;
-    try { t = await api("/api/task/" + tid); }
+    try { t = await api("/api/task/" + tid, undefined, undefined, 12000); }
     catch (e) {
       if (isTransientApiError(e)) {
         if (statusCb) statusCb(null, "связь потеряна — повторяю…");
@@ -1307,21 +1307,6 @@ async function startScanV4(kind, params) {
   showProgress(kind, true, "подготовка поиска…");
   updateSlot(kind);
   try {
-    if (!state.groupsReady) {
-      showProgress(kind, true, "построение подготовленных групп дубликатов…");
-      const gt = await api("/api/groups/build", "POST", {});
-      job.taskId = gt.id;
-      const done = await waitSimpleTask(gt.id, (task, netText) => {
-        if (netText) setProgressText(kind, netText);
-        else if (task) publishActiveTask(task, kind);
-      });
-      job.taskId = null;
-      clearActiveTask(gt.id);
-      if (done.state !== "done") {
-        throw new Error(done.error || "построение групп не завершено");
-      }
-      state.groupsReady = true;
-    }
     resetProgress(kind);
     showProgress(kind, true, "поиск по индексу…");
     const s = await api("/api/search", "POST", params);
@@ -1337,7 +1322,6 @@ async function startScanV4(kind, params) {
     resetProgress(kind);
     updateScanButton(kind); lockUI(); updateButtons();
     renderResults(kind);
-    loadSearchTotals(kind);
   } catch (e) {
     job.active = false;
     job.searchId = null;
@@ -1350,12 +1334,13 @@ async function startScanV4(kind, params) {
   }
 }
 
-async function loadSearchTotals(kind) {
+async function loadSearchTotals(kind, rethrow) {
   const job = state.jobs[kind];
   const res = job.scanResult;
   if (!res || !res.paginated || !res.search_id) return;
   try {
-    const t = await api("/api/search/" + res.search_id + "/totals");
+    const t = await api("/api/search/" + res.search_id + "/totals",
+                        undefined, undefined, 0);
     if (job.scanResult !== res) return;
     res.totals_state = "done";
     res.totals = t.totals || null;
@@ -1369,7 +1354,23 @@ async function loadSearchTotals(kind) {
       }
     }
     renderResults(kind);
-  } catch (e) { /* итоги не критичны для первой страницы */ }
+  } catch (e) {
+    if (rethrow) throw e;
+    /* итоги не критичны для первой страницы */
+  }
+}
+
+async function requestSearchTotals(kind, btn) {
+  const job = state.jobs[kind];
+  const res = job.scanResult;
+  if (!res || !res.search_id) return;
+  if (btn) { btn.disabled = true; btn.textContent = "Считаю итоги…"; }
+  try {
+    await loadSearchTotals(kind, true);
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = "Посчитать точные итоги"; }
+    alert("Не удалось посчитать точные итоги: " + e.message);
+  }
 }
 
 async function loadMoreSearch(kind) {
@@ -1412,7 +1413,6 @@ async function reloadV4SearchPage(kind) {
   });
   job.stale = false;
   renderResults(kind);
-  loadSearchTotals(kind);
 }
 
 async function loadGroupMembers(kind, g) {
@@ -1618,7 +1618,7 @@ function pollVerify(kind, vj) {
           renderResults(kind);
         }
         renderRelevance(kind, rep);
-        api("/api/state").then((st) => {
+        api("/api/state", "GET", undefined, 12000).then((st) => {
           state.index = st.index || state.index;
           renderFresh();
           syncStaleFromIndex();
@@ -1637,7 +1637,7 @@ function pollVerify(kind, vj) {
 
 async function reconnectVerify(kind, info, attempt) {
   let t;
-  try { t = await api("/api/task/" + info.id); }
+  try { t = await api("/api/task/" + info.id, undefined, undefined, 12000); }
   catch (e) {
     if (isTransientApiError(e)) {
       const n = attempt || 0;
@@ -1929,7 +1929,7 @@ function poll(kind) {
       }
       // подсказку свежести обновляем при любом исходе: прерванный обход
       // помечает индекс неполным, и это должно быть видно сразу
-      api("/api/state").then((st) => {
+      api("/api/state", "GET", undefined, 12000).then((st) => {
         state.index = st.index;
         renderFresh();
         syncStaleFromIndex();
@@ -2005,13 +2005,23 @@ function renderResults(kind) {
   const sum = document.createElement("div");
   sum.className = "summary";
   if (res.paginated) {
-    const totalTxt = res.totals_state === "done" && res.totals
+    const totalsReady = res.totals_state === "done" && res.totals;
+    const totalTxt = totalsReady
       ? `Всего групп: <b>${res.totals.groups}</b>` +
         (res.kind === "file"
           ? ` · файлов: <b>${res.totals.files_total}</b> · лишний объём: <b>${fmtSize(res.totals.wasted_bytes || 0)}</b>`
           : ` · каталогов: <b>${res.totals.dirs_total}</b>`)
-      : "Точные итоги досчитываются…";
-    sum.innerHTML = `${totalTxt} · показано групп: <b>${res.groups.length}</b>`;
+      : `Точные итоги не запрошены · показано групп: <b>${res.groups.length}</b>`;
+    if (totalsReady) {
+      sum.innerHTML = `${totalTxt} · показано групп: <b>${res.groups.length}</b>`;
+    } else {
+      sum.innerHTML = totalTxt + " ";
+      const tb = document.createElement("button");
+      tb.className = "btn small";
+      tb.textContent = "Посчитать точные итоги";
+      tb.onclick = () => requestSearchTotals(kind, tb);
+      sum.appendChild(tb);
+    }
     box.appendChild(sum);
   } else if (res.kind === "file") {
     sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · файлов: <b>${res.files_total}</b>` +
@@ -2278,7 +2288,7 @@ function pollIndexBuild() {
 
 async function reconnectBuildIndexes(info, attempt) {
   let t;
-  try { t = await api("/api/task/" + info.id); }
+  try { t = await api("/api/task/" + info.id, undefined, undefined, 12000); }
   catch (e) {
     if (isTransientApiError(e)) {
       const n = attempt || 0;
@@ -2428,7 +2438,7 @@ function pollIndexRefresh() {
       if (t.state === "done") box.textContent = "Обновление индекса завершено.";
       else if (t.state === "cancelled") box.textContent = "Обновление индекса остановлено; индекс помечен неполным.";
       else box.textContent = "Ошибка обновления индекса: " + (t.error || "неизвестная");
-      api("/api/state").then((st) => {
+      api("/api/state", "GET", undefined, 12000).then((st) => {
         state.index = st.index || state.index;
         renderFresh(); syncStaleFromIndex();
         if (st.v4 && $("index-source-select")) {
@@ -2449,7 +2459,7 @@ function pollIndexRefresh() {
 
 async function reconnectIndexRefresh(info, attempt) {
   let t;
-  try { t = await api("/api/task/" + info.id); }
+  try { t = await api("/api/task/" + info.id, undefined, undefined, 12000); }
   catch (e) {
     if (isTransientApiError(e)) {
       const n = attempt || 0;

@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "4.3.0"
+VERSION = "4.4.0"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -3181,8 +3181,14 @@ def _v4_verify_search_task(t):
             while True:
                 if t["cancel"].is_set():
                     raise Cancelled()
-                mp = STORE.get_group_members(sid, g["group_id"],
-                                             cursor=cur, limit=200)
+                try:
+                    mp = STORE.get_group_members(
+                        sid, g["group_id"], cursor=cur, limit=200,
+                        cancel=lambda: bool(t["cancel"].is_set()))
+                except Exception as e:
+                    if type(e).__name__ == "IndexCancelled":
+                        raise Cancelled()
+                    raise
                 paths.extend(x["path"] for x in mp.get("members") or [])
                 if not mp.get("has_more"):
                     break
@@ -3230,8 +3236,15 @@ def _v4_verify_search_task(t):
     while True:
         if t["cancel"].is_set():
             raise Cancelled()
-        page = STORE.search_page(sid, cursor=cursor, limit=20,
-                                 allow_stale=True, full_members=False)
+        try:
+            page = STORE.search_page(
+                sid, cursor=cursor, limit=20, allow_stale=True,
+                full_members=False,
+                cancel=lambda: bool(t["cancel"].is_set()))
+        except Exception as e:
+            if type(e).__name__ == "IndexCancelled":
+                raise Cancelled()
+            raise
         for g in page["groups"]:
             if t["cancel"].is_set():
                 raise Cancelled()
