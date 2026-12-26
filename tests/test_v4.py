@@ -920,3 +920,92 @@ class TestV4Stage2Edge(TestV4App):
         self.assertEqual(code, 200)
         self.assertIn("peak_rss_mb", st["v4"]["counters"])
         self.assertGreater(st["v4"]["counters"]["peak_rss_mb"], 0)
+
+
+class TestV4LazyMembersAndMemory(TestV4App):
+    def _build_groups(self, kind="file", **params):
+        code, t = self.req("POST", "/api/groups/build")
+        self.assertEqual(code, 200, t)
+        self.assertEqual(self.wait_task(t["id"])["state"], "done")
+        body = {"kind": kind, "min_size_mb": 0, "use_date": False,
+                "use_hash": False, "hash_mb": 1, "ignore_names": False}
+        body.update(params)
+        code, s = self.req("POST", "/api/search", body)
+        self.assertEqual(code, 200, s)
+        return s["search_id"]
+
+    def test_lazy_group_members_file_and_dir(self):
+        for i in range(15):
+            mk(os.path.join(self.src, "d%02d" % i, "same.bin"),
+               b"L" * 1000)
+        for i in range(15):
+            d = os.path.join(self.src, "dir%02d" % i, "Album")
+            mk(os.path.join(d, "inner.bin"), b"D" * 1000)
+        self.add_source()
+        sid = self._build_groups("file")
+        code, page = self.req("GET", "/api/search/" + sid + "?limit=50")
+        self.assertEqual(code, 200, page)
+        g = page["groups"][0]
+        self.assertEqual(g["count"], 15)
+        self.assertEqual(len(g["files"]), 10)
+        self.assertTrue(g["has_more_members"])
+        q = ("/api/search/%s/groups/%s/members?cursor=10&limit=100"
+             % (sid, __import__("urllib.parse").parse.quote(g["group_id"], safe="")))
+        code, mp = self.req("GET", q)
+        self.assertEqual(code, 200, mp)
+        self.assertEqual(len(mp["members"]), 5)
+        self.assertFalse(mp["has_more"])
+        self.assertEqual(mp["count"], 15)
+        # каталоги: 15 одинаковых Album, ленивая догрузка
+        sid2 = self._build_groups("dir", ignore_names=True)
+        code, page2 = self.req("GET", "/api/search/" + sid2 + "?limit=50")
+        self.assertEqual(code, 200, page2)
+        gd = [x for x in page2["groups"] if x["count"] == 15][0]
+        self.assertEqual(len(gd["members"]), 10)
+        self.assertTrue(gd["has_more_members"])
+        q = ("/api/search/%s/groups/%s/members?cursor=10&limit=100"
+             % (sid2, __import__("urllib.parse").parse.quote(gd["group_id"], safe="")))
+        code, mp2 = self.req("GET", q)
+        self.assertEqual(code, 200, mp2)
+        self.assertEqual(len(mp2["members"]), 5)
+        self.assertFalse(mp2["has_more"])
+
+    def test_verify_streams_to_db_and_does_not_keep_result_in_memory(self):
+        import tracemalloc
+        for i in range(60):
+            for d in ("a", "b"):
+                mk(os.path.join(self.src, "g%03d" % i, d, "f.bin"),
+                   bytes([(i % 250) + 1]) * (1000 + i))
+        self.add_source()
+        sid = self._build_groups("file", use_hash=False)
+        tracemalloc.start()
+        try:
+            base, _ = tracemalloc.get_traced_memory()
+            code, t = self.req("POST", "/api/search/%s/verify" % sid)
+            self.assertEqual(code, 200, t)
+            vt = self.wait_task(t["id"])
+            current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(vt["state"], "done", vt.get("error"))
+        rep = vt["result"]
+        # полный результат не возвращается в памяти task-результата
+        self.assertEqual(rep.get("groups"), [])
+        self.assertNotIn("groups", rep["updated_result"])
+        self.assertEqual(rep["updated_result"]["group_count"], 60)
+        # подтверждённые и отчётные группы записаны в SQLite потоково
+        n_res = self.server.STORE.conn.execute(
+            "SELECT COUNT(*) FROM verified_groups WHERE search_id=? AND "
+            "kind='result'", (sid,)).fetchone()[0]
+        n_rep = self.server.STORE.conn.execute(
+            "SELECT COUNT(*) FROM verified_groups WHERE search_id=? AND "
+            "kind='report'", (sid,)).fetchone()[0]
+        self.assertEqual(n_res, 60)
+        self.assertEqual(n_rep, 60)
+        # пик памяти ограничен (не пропорционален размеру результата)
+        self.assertLess(peak - base, 25 * 1024 * 1024, (base, current, peak))
+        # после verify search_page отдаёт обновлённый результат постранично
+        code, page = self.req("GET", "/api/search/" + sid + "?limit=10")
+        self.assertEqual(code, 200, page)
+        self.assertEqual(len(page["groups"]), 10)
+        self.assertTrue(page["has_more"])

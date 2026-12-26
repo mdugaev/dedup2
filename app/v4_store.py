@@ -1848,7 +1848,7 @@ class V4Store:
                         files = [{"path": m[0], "size": m[1], "mtime": m[2]}
                                  for m in bucket]
                         groups_out.append({
-                            "group_id": "%s:%s" % (gid, h[:12]),
+                            "group_id": "g%s|%s" % (gid, h),
                             "name": name, "size": size, "date": date,
                             "count": len(files), "files": files,
                             "all_files": files, "truncated": False,
@@ -1858,7 +1858,7 @@ class V4Store:
                         mem = [{"path": m[0], "size": m[1], "files": m[2],
                                 "mtime": m[3]} for m in bucket]
                         groups_out.append({
-                            "group_id": "%s:%s" % (gid, h[:12]),
+                            "group_id": "g%s|%s" % (gid, h),
                             "name": name, "size": size, "date": None,
                             "count": len(mem), "members": mem,
                             "hash": h, "hash_mode": True,
@@ -1868,7 +1868,7 @@ class V4Store:
                     files = [{"path": m[0], "size": m[1], "mtime": m[2]}
                              for m in members]
                     groups_out.append({
-                        "group_id": gid, "name": name, "size": size,
+                        "group_id": "g%s" % gid, "name": name, "size": size,
                         "date": date, "count": len(files), "files": files,
                         "all_files": files, "truncated": False,
                     })
@@ -1876,7 +1876,7 @@ class V4Store:
                     mem = [{"path": m[0], "size": m[1], "files": m[2],
                             "mtime": m[3]} for m in members]
                     groups_out.append({
-                        "group_id": gid, "name": name, "size": size,
+                        "group_id": "g%s" % gid, "name": name, "size": size,
                         "date": None, "count": len(mem), "members": mem,
                     })
 
@@ -1944,7 +1944,7 @@ class V4Store:
                 og = override_groups[ov_idx]
                 ov_idx += 1
                 emit(og["size"], os.path.basename(og["members"][0][0]),
-                     None, og["members"], "ov-%d" % ov_idx, og["key"])
+                     None, og["members"], "o" + og["key"].hex(), og["key"])
                 if len(groups_out) >= limit and ov_idx < len(override_groups):
                     has_more = True
                     next_cursor = base64.urlsafe_b64encode(
@@ -1959,7 +1959,238 @@ class V4Store:
         return {"groups": groups_out, "has_more": has_more,
                 "next_cursor": next_cursor}
 
-    def search_page(self, search_id, cursor=None, limit=50, allow_stale=False):
+    # ---- ленивая догрузка участников и потоковые результаты verify ----
+
+    PREVIEW_MEMBERS = 10
+
+    def _slice_group(self, g, kind, full_members=False, preview=None):
+        if full_members:
+            return g
+        preview = preview or self.PREVIEW_MEMBERS
+        g = dict(g)
+        key = "files" if kind == "file" else "members"
+        arr = g.get("all_files") if kind == "file" and g.get("all_files") is not None else g.get(key)
+        arr = list(arr or [])
+        total = int(g.get("count") or len(arr))
+        g[key] = arr[:preview]
+        g.pop("all_files", None)
+        g["count"] = total
+        g["members_loaded"] = len(g[key])
+        g["has_more_members"] = total > len(g[key])
+        return g
+
+    def verified_clear(self, search_id):
+        with self._lock:
+            self._exec_count("DELETE FROM verified_groups WHERE search_id = ?",
+                             (search_id,))
+            self._exec_count("DELETE FROM verified_meta WHERE search_id = ?",
+                             (search_id,))
+            self._commit()
+
+    def verified_append(self, search_id, kind, seq, group, commit=False):
+        with self._lock:
+            self._exec_count(
+                "INSERT OR REPLACE INTO verified_groups(search_id, kind, seq, "
+                "group_json) VALUES (?,?,?,?)",
+                (search_id, kind, int(seq),
+                 json.dumps(group, ensure_ascii=False)))
+            if commit:
+                self._commit()
+
+    def verified_finish(self, search_id, summary, total_groups):
+        with self._lock:
+            self._exec_count(
+                "INSERT INTO verified_meta(search_id, state, summary_json, "
+                "total_groups, completed_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(search_id) DO UPDATE SET state=excluded.state, "
+                "summary_json=excluded.summary_json, "
+                "total_groups=excluded.total_groups, "
+                "completed_at=excluded.completed_at",
+                (search_id, "done", json.dumps(summary, ensure_ascii=False),
+                 int(total_groups), time.time()))
+            self._commit()
+
+    def verified_meta(self, search_id):
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT state, summary_json, total_groups, completed_at "
+                "FROM verified_meta WHERE search_id = ?",
+                (search_id,)).fetchone()
+        if not r:
+            return None
+        try:
+            summary = json.loads(r[1]) if r[1] else None
+        except (TypeError, ValueError):
+            summary = None
+        return {"state": r[0], "summary": summary,
+                "total_groups": r[2], "completed_at": r[3]}
+
+    def _verified_page(self, search_id, kind, cursor, limit, full_members):
+        off = 0
+        if cursor:
+            try:
+                off = int(cursor)
+            except (TypeError, ValueError):
+                raise V4Error("некорректный курсор")
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT seq, group_json FROM verified_groups WHERE "
+                "search_id=? AND kind='result' AND seq >= ? "
+                "ORDER BY seq LIMIT ?",
+                (search_id, off, limit + 1)).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        groups = []
+        for seq, raw in rows:
+            try:
+                g = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            g.setdefault("group_id", "v%d" % seq)
+            groups.append(self._slice_group(g, kind, full_members=full_members))
+        nxt = None
+        if has_more and rows:
+            nxt = str(rows[-1][0] + 1)
+        return {"groups": groups, "has_more": has_more, "next_cursor": nxt}
+
+    def _resolve_group_members(self, s, group_id):
+        """Полный список участников группы по её group_id."""
+        import json as _json
+        kind = s["kind"]
+        params = s["params"]
+        sources = self._active_sources()
+        excludes = self.list_exclusions()
+        visible = self._search_visible(sources, excludes)
+        excluded_fn = make_excluder(excludes)
+        use_date = bool(params.get("use_date"))
+        ignore_names = bool(params.get("ignore_names"))
+        use_hash = bool(params.get("use_hash"))
+        gid_full = group_id
+        want_hash = None
+        if "|" in group_id:
+            group_id, want_hash = group_id.split("|", 1)
+        if kind == "file":
+            mode = MODE_F2 if use_date else MODE_F1
+            if group_id.startswith("g"):
+                try:
+                    gid = int(group_id[1:])
+                except ValueError:
+                    raise V4Error("некорректный group_id")
+                row = self.conn.execute(
+                    "SELECT mode, size, comparison_key FROM search_groups "
+                    "WHERE id=?", (gid,)).fetchone()
+                if not row:
+                    raise V4Error("группа не найдена")
+                mem = self.conn.execute(
+                    "SELECT f.path, f.size, f.mtime_sec, f.ino, f.dev "
+                    "FROM search_members sm JOIN files f ON f.id=sm.object_id "
+                    "WHERE sm.group_id=? AND sm.object_type='f'", (gid,)).fetchall()
+                members = []
+                for path, fsize, mt, ino, dev in mem:
+                    if not visible(path):
+                        continue
+                    members.append((path, int(fsize), int(mt or 0), None, None,
+                                    ino, dev))
+            else:
+                raise V4Error("группа не найдена")
+            members.sort(key=lambda m: m[0])
+            if use_hash or want_hash:
+                buckets = self._hash_members("file", members, params, excluded_fn)
+                if want_hash:
+                    members = [m for h, b in buckets if h == want_hash for m in b]
+                else:
+                    members = [m for h, b in buckets for m in b]
+            return "file", members
+        else:
+            if ignore_names:
+                mode = MODE_D4 if use_date else MODE_D3
+            else:
+                mode = MODE_D2 if use_date else MODE_D1
+            if group_id.startswith("g"):
+                try:
+                    gid = int(group_id[1:])
+                except ValueError:
+                    raise V4Error("некорректный group_id")
+                mem = self.conn.execute(
+                    "SELECT d.path, COALESCE(o.effective_size,d.raw_size), "
+                    "COALESCE(o.effective_files,d.raw_files), d.mtime_sec, "
+                    "o.dir_id FROM search_members sm JOIN dirs d ON "
+                    "d.id=sm.object_id LEFT JOIN dir_overrides o ON "
+                    "o.dir_id=d.id WHERE sm.group_id=? AND sm.object_type='d'",
+                    (gid,)).fetchall()
+                members = []
+                for path, esize, efiles, mt, ov in mem:
+                    if ov is not None or not visible(path):
+                        continue
+                    members.append((path, int(esize), int(efiles or 0),
+                                    int(mt or 0)))
+            elif group_id.startswith("o"):
+                try:
+                    want_key = bytes.fromhex(group_id[1:])
+                except ValueError:
+                    raise V4Error("некорректный group_id")
+                groups = self._override_dir_groups(mode, params, visible)
+                members = []
+                for og in groups:
+                    if og["key"] == want_key:
+                        members = list(og["members"])
+                        break
+            else:
+                raise V4Error("группа не найдена")
+            members.sort(key=lambda m: m[0])
+            if use_hash or want_hash:
+                buckets = self._hash_members("dir", members, params, excluded_fn)
+                if want_hash:
+                    members = [m for h, b in buckets if h == want_hash for m in b]
+                else:
+                    members = [m for h, b in buckets for m in b]
+            return "dir", members
+
+    def get_group_members(self, search_id, group_id, cursor=None, limit=100):
+        s = self.get_search(search_id)
+        if not s:
+            raise V4Error("поиск не найден")
+        limit = max(1, min(int(limit), 500))
+        off = 0
+        if cursor:
+            try:
+                off = int(cursor)
+            except (TypeError, ValueError):
+                raise V4Error("некорректный курсор")
+        vm = self.verified_meta(search_id)
+        if vm and vm["state"] == "done" and group_id.startswith("v"):
+            try:
+                seq = int(group_id[1:])
+            except ValueError:
+                raise V4Error("некорректный group_id")
+            with self._lock:
+                r = self.conn.execute(
+                    "SELECT group_json FROM verified_groups WHERE search_id=? "
+                    "AND kind='result' AND seq=?", (search_id, seq)).fetchone()
+            if not r:
+                raise V4Error("группа не найдена")
+            g = json.loads(r[0])
+            key = "files" if s["kind"] == "file" else "members"
+            arr = g.get("all_files") if s["kind"] == "file" and g.get("all_files") is not None else g.get(key) or []
+            total = len(arr)
+            part = arr[off:off + limit]
+            has_more = off + limit < total
+            return {"members": part, "count": total, "has_more": has_more,
+                    "next_cursor": str(off + limit) if has_more else None}
+        kind, members = self._resolve_group_members(s, group_id)
+        total = len(members)
+        part = members[off:off + limit]
+        if kind == "file":
+            out = [{"path": m[0], "size": m[1], "mtime": m[2]} for m in part]
+        else:
+            out = [{"path": m[0], "size": m[1], "files": m[2],
+                    "mtime": m[3]} for m in part]
+        has_more = off + limit < total
+        return {"members": out, "count": total, "has_more": has_more,
+                "next_cursor": str(off + limit) if has_more else None}
+
+    def search_page(self, search_id, cursor=None, limit=50, allow_stale=False,
+                    full_members=False):
         s = self.get_search(search_id)
         if not s:
             raise V4Error("поиск не найден")
@@ -1968,11 +2199,19 @@ class V4Store:
                 s["data_generation"] != self.data_generation() or
                 s["scope_generation"] != self.scope_generation()):
             raise V4Error("результат поиска устарел — выполните поиск заново")
+        limit = max(1, min(int(limit), 200))
+        vm = self.verified_meta(search_id)
+        if vm and vm["state"] == "done":
+            return self._verified_page(search_id, s["kind"], cursor, limit,
+                                       full_members)
         if not self._groups_ready():
             raise V4Error("подготовленные группы не построены — выполните "
                           "построение групп")
-        limit = max(1, min(int(limit), 200))
-        return self._page_prepared(s["kind"], params, cursor, limit)
+        page = self._page_prepared(s["kind"], params, cursor, limit)
+        if not full_members:
+            page["groups"] = [self._slice_group(g, s["kind"], False)
+                              for g in page["groups"]]
+        return page
 
     def groups_status(self):
         with self._lock:
@@ -2800,5 +3039,19 @@ CREATE TABLE IF NOT EXISTS searches (
     totals TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verified_groups (
+    search_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    group_json TEXT NOT NULL,
+    PRIMARY KEY(search_id, kind, seq)
+);
+CREATE TABLE IF NOT EXISTS verified_meta (
+    search_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    summary_json TEXT,
+    total_groups INTEGER NOT NULL DEFAULT 0,
+    completed_at REAL
 );
 """

@@ -3037,8 +3037,9 @@ def _v4_groups_task(t):
 
 
 def _v4_verify_search_task(t):
-    """Потоковая сверка всего результата search_id: страницы читаются и
-    проверяются частями, без накопления всех входных групп в памяти."""
+    """Потоковая сверка всего search_id: страницы и участники читаются
+    порциями, подтверждённые/отчётные группы сразу пишутся в SQLite, без
+    накопления полного результата в памяти."""
     sid = t["search_id"]
     s = STORE.get_search(sid)
     if not s:
@@ -3047,33 +3048,73 @@ def _v4_verify_search_task(t):
     params = s["params"]
     mb = int(params.get("hash_mb", 1))
     use_date = bool(params.get("use_date"))
-    report_groups = []
-    result_groups = []
+    STORE.verified_clear(sid)
+    report_seq = 0
+    result_seq = 0
+    result_groups_count = 0
+    files_total = 0
+    dirs_total = 0
+    wasted = 0
+    freed = 0
     cursor = None
     chunk = []
 
+    def group_paths(g):
+        arr = (g.get("all_files") if tab == "file" and g.get("all_files")
+               is not None else (g.get("files") if tab == "file"
+                                 else g.get("members")))
+        paths = [x["path"] for x in (arr or [])]
+        if g.get("has_more_members"):
+            cur = str(len(paths))
+            while True:
+                if t["cancel"].is_set():
+                    raise Cancelled()
+                mp = STORE.get_group_members(sid, g["group_id"],
+                                             cursor=cur, limit=200)
+                paths.extend(x["path"] for x in mp.get("members") or [])
+                if not mp.get("has_more"):
+                    break
+                cur = mp.get("next_cursor")
+        return paths
+
     def flush():
+        nonlocal report_seq, result_seq, result_groups_count
+        nonlocal files_total, dirs_total, wasted, freed
         if not chunk:
             return
         rep = verify_index(tab, list(chunk), mb, use_date=use_date, task=t)
         chunk.clear()
-        report_groups.extend(rep.get("groups") or [])
+        for rg in rep.get("groups") or []:
+            STORE.verified_append(sid, "report", report_seq, rg)
+            report_seq += 1
         upd = rep.get("updated_result") or {}
-        result_groups.extend(upd.get("groups") or [])
+        for ug in upd.get("groups") or []:
+            ug = dict(ug)
+            ug["group_id"] = "v%d" % result_seq
+            STORE.verified_append(sid, "result", result_seq, ug)
+            result_seq += 1
+            result_groups_count += 1
+            if tab == "file":
+                c = int(ug.get("count") or 0)
+                files_total += c
+                wasted += int(ug.get("size") or 0) * max(0, c - 1)
+                freed += int(ug.get("freed_bytes") or 0)
+            else:
+                dirs_total += int(ug.get("count") or 0)
+        with STORE._lock:
+            STORE._commit()
 
     while True:
         if t["cancel"].is_set():
             raise Cancelled()
         page = STORE.search_page(sid, cursor=cursor, limit=20,
-                                 allow_stale=True)
+                                 allow_stale=True, full_members=False)
         for g in page["groups"]:
-            if tab == "file":
-                paths = [f["path"] for f in (g.get("all_files") or g["files"])]
-            else:
-                paths = [m["path"] for m in (g.get("members") or [])]
+            if t["cancel"].is_set():
+                raise Cancelled()
             chunk.append({"name": g.get("name"), "size": g.get("size"),
                           "date": g.get("date"), "hash": g.get("hash"),
-                          "paths": paths})
+                          "paths": group_paths(g)})
             if len(chunk) >= 10:
                 flush()
                 if t["cancel"].is_set():
@@ -3082,30 +3123,23 @@ def _v4_verify_search_task(t):
             break
         cursor = page["next_cursor"]
     flush()
-    # Итоговый updated_result того же формата, что build_verified_result
     if tab == "file":
-        files_total = sum(len(g.get("all_files") or g.get("files") or [])
-                          for g in result_groups)
-        wasted = sum((g.get("size") or 0) * max(0, (g.get("count") or 1) - 1)
-                     for g in result_groups)
-        updated = {"kind": "file", "groups": result_groups,
-                   "group_count": len(result_groups),
+        updated = {"kind": "file", "group_count": result_groups_count,
                    "files_total": files_total, "wasted_bytes": wasted,
-                   "freed_bytes": sum(g.get("freed_bytes", 0)
-                                      for g in result_groups)}
+                   "freed_bytes": freed}
     else:
-        dirs_total = sum(len(g.get("members") or []) for g in result_groups)
-        updated = {"kind": "dir", "groups": result_groups,
-                   "group_count": len(result_groups),
+        updated = {"kind": "dir", "group_count": result_groups_count,
                    "dirs_total": dirs_total}
     updated.update({
         "hash_mode": True, "prefix_mb": mb, "inaccessible": [],
         "errors": {}, "incomplete_groups": [], "verified": True,
         "verified_at": time.time(), "verified_hash_mb": mb,
         "verified_hash_scheme": HASH_SCHEME,
+        "search_id": sid,
         "index_generation": STORE.index_generation(),
     })
-    rep = {"tab": tab, "groups": report_groups,
+    STORE.verified_finish(sid, updated, result_seq)
+    rep = {"tab": tab, "groups": [], "groups_count": report_seq,
            "checked_at": time.time(), "hash_mb": mb,
            "use_date": use_date, "updated_result": updated,
            "index_changed": True,
@@ -4502,6 +4536,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, str(e))
             return self._json(200, res)
 
+        m = re.fullmatch(r"/api/search/([\w-]+)/groups/([^/]+)/members", p)
+        if m and method == "GET" and _is_v4():
+            sid, gid_raw = m.group(1), m.group(2)
+            try:
+                limit = int(qs.get("limit", ["100"])[0])
+            except (TypeError, ValueError):
+                limit = 100
+            cursor = qs.get("cursor", [None])[0]
+            try:
+                res = STORE.get_group_members(sid, gid_raw,
+                                              cursor=cursor, limit=limit)
+            except Exception as e:
+                return self._err(404 if "не найден" in str(e) else 400,
+                                 str(e))
+            return self._json(200, {"search_id": sid, "group_id": gid_raw,
+                                    **res})
+
         m = re.fullmatch(r"/api/search/([\w-]+)/verify", p)
         if m and method == "POST" and _is_v4():
             sid = m.group(1)
@@ -5181,7 +5232,8 @@ class Handler(BaseHTTPRequestHandler):
                 col_widths=widths, hidden_cols=[len(headers)])
             cursor = None
             while True:
-                page = STORE.search_page(search_id, cursor=cursor, limit=100)
+                page = STORE.search_page(search_id, cursor=cursor, limit=100,
+                                         full_members=True)
                 for g in page["groups"]:
                     gi = group_idx
                     group_idx += 1

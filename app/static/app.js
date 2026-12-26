@@ -888,6 +888,40 @@ async function loadMoreSearch(kind) {
   }
 }
 
+async function reloadV4SearchPage(kind) {
+  const job = state.jobs[kind];
+  if (!job.searchId) return;
+  const page = await api("/api/search/" + job.searchId + "?limit=50");
+  job.scanResult = v4GroupsResult(kind, page.groups || [], {
+    search_id: job.searchId, has_more: !!page.has_more,
+    next_cursor: page.next_cursor || null,
+  });
+  job.stale = false;
+  renderResults(kind);
+  loadSearchTotals(kind);
+}
+
+async function loadGroupMembers(kind, g) {
+  const job = state.jobs[kind];
+  const res = job.scanResult;
+  if (!res || !res.search_id || !g.group_id) return;
+  const key = kind === "file" ? "files" : "members";
+  const loaded = (g[key] || []).length;
+  try {
+    const q = "/api/search/" + encodeURIComponent(res.search_id) +
+      "/groups/" + encodeURIComponent(g.group_id) +
+      "/members?cursor=" + encodeURIComponent(String(loaded)) + "&limit=100";
+    const page = await api(q);
+    g[key] = (g[key] || []).concat(page.members || []);
+    g.members_loaded = g[key].length;
+    g.has_more_members = !!page.has_more;
+    if (page.count !== undefined) g.count = page.count;
+    renderResults(kind);
+  } catch (e) {
+    alert("Не удалось загрузить участников: " + e.message);
+  }
+}
+
 async function startScan(kind) {
   const job = state.jobs[kind];
   if (job.timer || (job.active && !job.paused)) return; // уже идёт
@@ -1064,7 +1098,9 @@ function pollVerify(kind, vj) {
       finishVerifyUI(kind, vj);
       if (t.state === "done" && t.result) {
         const rep = t.result;
-        if (rep.updated_result) {
+        if (state.isV4 && job.searchId) {
+          reloadV4SearchPage(kind).catch(() => {});
+        } else if (rep.updated_result) {
           job.scanResult = rep.updated_result;
           job.searchId = null;
           job.stale = false;
@@ -1138,6 +1174,17 @@ function renderRelevance(kind, rep) {
   if (old) old.remove();
   const div = document.createElement("div");
   div.className = "warnbox relev";
+  if (state.isV4) {
+    const a = rep.updated_result || {};
+    div.textContent = "Сверка всего результата завершена" +
+      (rep.groups_count ? `; проверено групп: ${rep.groups_count}` : "") +
+      (a.group_count !== undefined ? `; подтверждённых групп: ${a.group_count}` : "") +
+      (a.files_total !== undefined ? `, файлов: ${a.files_total}` : "") +
+      (a.dirs_total !== undefined ? `, каталогов: ${a.dirs_total}` : "") +
+      ". Список и экспорт обновлены.";
+    box.prepend(div);
+    return;
+  }
   const counts = { ok: 0, changed: 0, deleted: 0, new: 0 };
   let n_err = 0;  // L2: ошибки приходят полем error, а не статусом
   const non_ok = [];
@@ -1529,6 +1576,14 @@ function renderResults(kind) {
       e.className = "errlines";
       e.textContent = "Ошибки чтения: " + g.errors.map((x) => x.path + " (" + x.error + ")").join("; ");
       div.appendChild(e);
+    }
+    if (g.has_more_members) {
+      const key = kind === "file" ? "files" : "members";
+      const mb = document.createElement("button");
+      mb.className = "btn small";
+      mb.textContent = `Показать ещё участников (загружено ${(g[key] || []).length} из ${g.count})`;
+      mb.onclick = () => loadGroupMembers(kind, g);
+      div.appendChild(mb);
     }
     box.appendChild(div);
   }
