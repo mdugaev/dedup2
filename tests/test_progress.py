@@ -319,6 +319,40 @@ class TestApiTaskProgress(unittest.TestCase):
         self.assertEqual(p["done"], p["total"])
         self.assertEqual(p["percent"], 100.0)
 
+    def test_state_exposes_single_active_task(self):
+        t = {
+            "id": "99999", "kind": "index_refresh", "state": "running",
+            "created": time.time(), "phase": "walk", "message": "/data/x",
+            "files_seen": 3, "dirs_seen": 1,
+            "cancel": threading.Event(), "pause": threading.Event(),
+        }
+        progress_mod.start(t, "walk", "objects", total=10, estimated=True,
+                           source="sample", done=4, files_done=3, dirs_done=1,
+                           message="/data/x")
+        with self.server._TASKS_LOCK:
+            self.server.TASKS["99999"] = t
+        try:
+            code, st = self._req("GET", "/api/state")
+            self.assertEqual(code, 200, st)
+            at = st.get("active_task")
+            self.assertIsNotNone(at, st)
+            self.assertEqual(at["id"], "99999")
+            self.assertEqual(at["kind"], "index_refresh")
+            self.assertEqual(at["state"], "running")
+            p = at["progress"]
+            self.assertEqual(p["phase"], "walk")
+            self.assertTrue(p["known"])
+            self.assertTrue(p["estimated"])
+            self.assertEqual(p["done"], 4)
+            # завершённая задача не считается активной
+            t["state"] = "done"
+            code, st = self._req("GET", "/api/state")
+            self.assertEqual(code, 200)
+            self.assertIsNone(st.get("active_task"))
+        finally:
+            with self.server._TASKS_LOCK:
+                self.server.TASKS.pop("99999", None)
+
     def test_index_refresh_progress_fields(self):
         for d in ("a", "b"):
             mk(os.path.join(self.src, d, "f.bin"), b"Y" * 50)

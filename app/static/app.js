@@ -136,13 +136,15 @@ const state = {
   benchPicker: { path: null },
   history: { events: [], limit: 500, timer: null },
   dbBusy: false, dbInfo: null, indexJob: null, refreshJob: null,
+  activeTask: null,
   isV4: false, groupsReady: false,
 };
 
 function anyActive() {
   const vj = (state.jobs.file.verifyJob && state.jobs.file.verifyJob.active) ||
              (state.jobs.dir.verifyJob && state.jobs.dir.verifyJob.active);
-  return state.jobs.file.active || state.jobs.dir.active || state.move.active ||
+  return !!state.activeTask ||
+         state.jobs.file.active || state.jobs.dir.active || state.move.active ||
          state.bench.active || vj || state.dbBusy ||
          !!(state.indexJob && state.indexJob.active) ||
          !!(state.refreshJob && state.refreshJob.active);
@@ -252,6 +254,16 @@ async function loadState() {
     setBenchSlot("Остановить", false, cancelBench);
     pollBench();
   }
+  const active = st.active_task;
+  if (active && active.state === "running") {
+    const handled = ["scan_file", "scan_dir", "verify_file", "verify_dir",
+                     "index_refresh", "bench_hash", "build_indexes"];
+    const inTasks = Object.values(st.tasks || {})
+      .some((x) => x && x.id === active.id);
+    if (!handled.includes(active.kind) || !inTasks) {
+      reconnectGenericTask(active);
+    }
+  }
   lockUI();
   updateButtons();
 }
@@ -303,11 +315,31 @@ function scheduleStatsRefresh() {
   }, 800);
 }
 
+function indexRefreshRunning() {
+  const at = state.activeTask;
+  if (at && at.kind === "index_refresh") return true;
+  if (state.refreshJob && state.refreshJob.active) return true;
+  for (const kind of ["file", "dir"]) {
+    const j = state.jobs[kind];
+    if (j.active && j.refreshOnly) return true;
+  }
+  return false;
+}
+
 // Пометка свежести индекса
 function renderFresh() {
+  const indexBusy = indexRefreshRunning();
   for (const kind of ["file", "dir"]) {
     const box = $(kind + "-fresh");
     const ix = state.index;
+    if (indexBusy) {
+      box.hidden = false;
+      box.className = "hint";
+      box.textContent = ix.last_walk
+        ? "Идёт обновление индекса в базе… Текущий прогресс показан ниже."
+        : "Идёт первичное построение индекса в базе… Текущий прогресс показан ниже.";
+      continue;
+    }
     if (ix.walk_incomplete) {
       box.hidden = false;
       box.className = "warnbox";
@@ -346,7 +378,8 @@ function updateButtons() {
   const busy = anyActive();
   for (const kind of ["file", "dir"]) {
     $(kind + "-check").disabled = !state.jobs[kind].scanResult || busy;
-    $(kind + "-export").disabled = !state.jobs[kind].scanResult;
+    $(kind + "-export").disabled = !state.jobs[kind].scanResult || busy;
+    updateScanButton(kind);
   }
   $("move-check").disabled = !state.move.uploadId || busy;
   const cr = state.move.checkResult;
@@ -409,6 +442,7 @@ async function reconnect(kind, info, attempt) {
     resetProgress(kind);
     showProgress(kind, true, "Пауза: прогресс сохранён. «Продолжить» — с этого места.");
   } else {
+    if (t.state === "running") publishActiveTask(t, kind);
     poll(kind);
   }
 }
@@ -627,6 +661,8 @@ function initTabs() {
       document.querySelectorAll(".tabpanel").forEach((p) => {
         p.hidden = p.id !== "tab-" + state.tab;
       });
+      syncGlobalBanner();
+      if (state.tab === "settings") loadDbInfo().catch(() => {});
       if (state.tab === "history") loadHistory();
     };
   });
@@ -871,6 +907,269 @@ function renderTaskProgress(kind, t, opts) {
   }
 }
 
+const TASK_TITLES = {
+  index_refresh: "обновление индекса",
+  scan_file: "поиск дубликатов файлов",
+  scan_dir: "поиск дубликатов каталогов",
+  verify_file: "сверка актуальности файлов",
+  verify_dir: "сверка актуальности каталогов",
+  verify_search: "сверка актуальности результата",
+  groups_build: "построение групп дубликатов",
+  move_check: "проверка файла разметки",
+  move_exec: "перемещение в корзину",
+  bench_hash: "диагностика SHA-256",
+  build_indexes: "построение индексов поиска",
+};
+
+function taskKindTitle(kind) {
+  return TASK_TITLES[kind] || "выполнение задачи";
+}
+
+function busyReason() {
+  const at = state.activeTask;
+  if (at) return "Идёт " + taskKindTitle(at.kind) + " — дождитесь завершения";
+  if ((state.refreshJob && state.refreshJob.active) ||
+      (state.jobs.file.active && state.jobs.file.refreshOnly) ||
+      (state.jobs.dir.active && state.jobs.dir.refreshOnly)) {
+    return "Идёт обновление индекса — дождитесь завершения";
+  }
+  if (state.jobs.file.active && !state.jobs.file.paused) {
+    return "Идёт поиск дубликатов файлов — дождитесь завершения";
+  }
+  if (state.jobs.dir.active && !state.jobs.dir.paused) {
+    return "Идёт поиск дубликатов каталогов — дождитесь завершения";
+  }
+  if (state.move.active) return "Идёт операция с файлом разметки — дождитесь завершения";
+  if (state.bench.active) return "Идёт диагностика SHA-256 — дождитесь завершения";
+  if (state.indexJob && state.indexJob.active) {
+    return "Идёт построение индексов поиска — дождитесь завершения";
+  }
+  if (state.dbBusy) return "Выполняется обслуживание базы — дождитесь завершения";
+  return "Выполняется задача — дождитесь завершения";
+}
+
+function prefixToTab(prefix) {
+  if (prefix === "file") return "file";
+  if (prefix === "dir") return "dir";
+  if (prefix === "move") return "delete";
+  if (prefix === "index" || prefix === "bench" || prefix === "dbm") return "settings";
+  return null;
+}
+
+function taskTargets(kind, ownerKind) {
+  if (kind === "index_refresh") return ["file", "dir", "index"];
+  if (kind === "scan_file") return ["file"];
+  if (kind === "scan_dir") return ["dir"];
+  if (kind === "verify_file") return ["file"];
+  if (kind === "verify_dir") return ["dir"];
+  if (kind === "verify_search") return ownerKind ? [ownerKind] : [];
+  if (kind === "groups_build") return ownerKind ? [ownerKind] : [];
+  if (kind === "move_check" || kind === "move_exec") return ["move"];
+  if (kind === "bench_hash") return ["bench"];
+  if (kind === "build_indexes") return ["dbm"];
+  return ownerKind ? [ownerKind] : [];
+}
+
+// Единый источник правды для активной задачи: обновляет прогресс во всех
+// закладках/панелях, где он уместен, а также общий баннер для остальных.
+function publishActiveTask(t, ownerKind, opts) {
+  if (!t || !t.id) return;
+  opts = opts || {};
+  const prev = state.activeTask;
+  const same = !!(prev && prev.id === t.id);
+  const stopping = !!(opts.stopping || (same && prev.stopping));
+  const owner = ownerKind || (same ? prev.ownerKind : null);
+  const targets = taskTargets(t.kind, owner);
+  state.activeTask = {
+    id: t.id, kind: t.kind, ownerKind: owner,
+    stopping: stopping, targets: targets, task: t,
+  };
+  const override = stopping ? "останавливаю…" : null;
+  for (const prefix of targets) {
+    renderTaskProgress(prefix, t, { textOverride: override });
+  }
+  updateProgressSlots();
+  syncGlobalBanner();
+  lockUI();
+  renderFresh();
+  syncStaleFromIndex();
+}
+
+function syncGlobalBanner() {
+  const gp = $("global-progress");
+  if (!gp) return;
+  const at = state.activeTask;
+  if (!at) { gp.hidden = true; return; }
+  const currentHas = (at.targets || []).some((p) => prefixToTab(p) === state.tab);
+  if (currentHas) { gp.hidden = true; return; }
+  gp.hidden = false;
+  if (at.task) {
+    renderTaskProgress("global", at.task, {
+      textOverride: at.stopping ? "останавливаю…" : null,
+    });
+  }
+}
+
+function updateProgressSlots() {
+  const at = state.activeTask;
+  for (const kind of ["file", "dir"]) {
+    const job = state.jobs[kind];
+    const btn = $(kind + "-slot");
+    if (!btn) continue;
+    const shown = !!(at && (at.targets || []).includes(kind));
+    const ownV = !!(job.verifyJob && job.verifyJob.active);
+    if (shown && at.stopping) {
+      btn.disabled = true;
+      btn.textContent = "Останавливаю…";
+      btn.onclick = null;
+    } else if (shown && !job.active && !ownV) {
+      btn.disabled = false;
+      btn.textContent = "Остановить";
+      btn.onclick = () => cancelActiveTask();
+    } else if (job.active || ownV) {
+      updateSlot(kind);
+    }
+  }
+  const gs = $("global-slot");
+  if (gs && at) {
+    gs.disabled = !!at.stopping;
+    gs.textContent = at.stopping ? "Останавливаю…" : "Остановить";
+    gs.onclick = at.stopping ? null : () => cancelActiveTask();
+  }
+  const ms = $("move-slot");
+  if (ms && at && (at.targets || []).includes("move")) {
+    if (at.stopping) {
+      ms.disabled = true; ms.textContent = "Останавливаю…"; ms.onclick = null;
+    } else if (!state.move.active) {
+      ms.disabled = false; ms.textContent = "Остановить";
+      ms.onclick = () => cancelActiveTask();
+    }
+  }
+  const bs = $("bench-slot");
+  if (bs && at && (at.targets || []).includes("bench")) {
+    if (at.stopping) {
+      bs.disabled = true; bs.textContent = "Останавливаю…"; bs.onclick = null;
+    } else if (!state.bench.active) {
+      bs.disabled = false; bs.textContent = "Остановить";
+      bs.onclick = () => cancelActiveTask();
+    }
+  }
+  if (at && at.kind === "build_indexes") {
+    setIndexStopVisible(true, at.stopping);
+  }
+  if (at && at.kind === "index_refresh") {
+    setIndexRefreshStop(true, at.stopping);
+  }
+}
+
+function clearActiveStopping(id) {
+  const at = state.activeTask;
+  if (!at || (id && at.id !== id)) return;
+  at.stopping = false;
+  for (const prefix of at.targets || []) {
+    if (at.task) renderTaskProgress(prefix, at.task);
+  }
+  updateProgressSlots();
+  syncGlobalBanner();
+}
+
+function clearActiveTask(id) {
+  const at = state.activeTask;
+  if (!at) return;
+  if (id && at.id !== id) return;
+  for (const prefix of at.targets || []) {
+    showProgress(prefix, false);
+    resetProgress(prefix);
+  }
+  showProgress("global", false);
+  resetProgress("global");
+  state.activeTask = null;
+  if (at.kind === "index_refresh") setIndexRefreshStop(false, false);
+  syncGlobalBanner();
+  lockUI();
+  renderFresh();
+  syncStaleFromIndex();
+}
+
+async function cancelActiveTask() {
+  const at = state.activeTask;
+  if (!at || at.stopping) return;
+  at.stopping = true;
+  for (const prefix of at.targets || []) {
+    if (at.task) {
+      renderTaskProgress(prefix, at.task, {
+        textOverride: "останавливаю…",
+      });
+    }
+  }
+  updateProgressSlots();
+  syncGlobalBanner();
+  try {
+    await api("/api/task/" + at.id + "/cancel", "POST", {});
+  } catch (e) {
+    if (state.activeTask === at) {
+      at.stopping = false;
+      for (const prefix of at.targets || []) {
+        if (at.task) renderTaskProgress(prefix, at.task);
+      }
+      updateProgressSlots();
+      syncGlobalBanner();
+    }
+  }
+}
+
+// Восстановление после перезагрузки страницы для задач, у которых нет
+// отдельного обработчика вкладки (например, move_check/verify_search).
+async function reconnectGenericTask(active, attempt) {
+  let t;
+  try { t = await api("/api/task/" + active.id); }
+  catch (e) {
+    if (isTransientApiError(e)) {
+      const n = attempt || 0;
+      setTimeout(() => reconnectGenericTask(active, n + 1),
+                 Math.min(700 * Math.pow(1.5, Math.min(n, 5)), 5000));
+    }
+    return;
+  }
+  if (t.state === "running") {
+    publishActiveTask(t, null);
+    const job = { active: true, taskId: t.id, timer: null,
+                  stopping: false, netRetries: 0 };
+    pollDetachedTask(job);
+  } else {
+    refreshStateAfterDetached();
+  }
+}
+
+function refreshStateAfterDetached() {
+  api("/api/state").then((st) => {
+    state.index = st.index || state.index;
+    renderFresh();
+    syncStaleFromIndex();
+  }).catch(() => {});
+}
+
+function pollDetachedTask(job) {
+  pollTask(job, {
+    interval: 700,
+    onGone: (e) => {
+      job.active = false;
+      clearActiveTask(job.taskId);
+      refreshStateAfterDetached();
+    },
+    onTask: (t) => {
+      if (t.state === "running") {
+        publishActiveTask(t, null);
+        return false;
+      }
+      job.active = false;
+      clearActiveTask(t.id);
+      refreshStateAfterDetached();
+      return true;
+    },
+  });
+}
+
 // Слот в панели прогресса: одна кнопка, меняющая название и действие
 // по состоянию задачи: Остановить (обход) → Пауза (хэширование) → Продолжить.
 function updateSlot(kind) {
@@ -909,7 +1208,9 @@ function updateScanButton(kind) {
   btn.textContent = job.paused
     ? "Запустить заново"
     : (kind === "file" ? "Найти дубликаты файлов" : "Найти дубликаты каталогов");
-  btn.disabled = job.active && !job.paused;
+  const busy = anyActive();
+  btn.disabled = job.paused ? false : (job.active || busy);
+  btn.title = btn.disabled ? busyReason() : "";
 }
 
 // Галочки, мин. размер, пикер источников и кнопки «Обновить индекс в базе»/
@@ -1007,10 +1308,13 @@ async function startScanV4(kind, params) {
     if (!state.groupsReady) {
       showProgress(kind, true, "построение подготовленных групп дубликатов…");
       const gt = await api("/api/groups/build", "POST", {});
+      job.taskId = gt.id;
       const done = await waitSimpleTask(gt.id, (task, netText) => {
         if (netText) setProgressText(kind, netText);
-        else if (task) renderTaskProgress(kind, task);
+        else if (task) publishActiveTask(task, kind);
       });
+      job.taskId = null;
+      clearActiveTask(gt.id);
       if (done.state !== "done") {
         throw new Error(done.error || "построение групп не завершено");
       }
@@ -1035,6 +1339,8 @@ async function startScanV4(kind, params) {
   } catch (e) {
     job.active = false;
     job.searchId = null;
+    job.taskId = null;
+    if (state.activeTask) clearActiveTask(state.activeTask.id);
     showProgress(kind, false);
     resetProgress(kind);
     updateScanButton(kind); lockUI();
@@ -1288,18 +1594,17 @@ function pollVerify(kind, vj) {
       if (!vj.stopping) setProgressText(kind, "связь с сервером потеряна — повторяю запрос…");
     },
     onGone: (e) => {
+      clearActiveTask(vj.taskId);
       finishVerifyUI(kind, vj);
       renderRelevanceError(kind, "Проверка актуальности: " + e.message);
     },
     onTask: (t) => {
       if (t.state === "running") {
-        renderTaskProgress(kind, t, {
-          textOverride: vj.stopping
-            ? "останавливаю проверку актуальности…" : null,
-        });
+        publishActiveTask(t, kind, { stopping: vj.stopping });
         return false;
       }
       finishVerifyUI(kind, vj);
+      clearActiveTask(t.id);
       if (t.state === "done" && t.result) {
         const rep = t.result;
         if (state.isV4 && job.searchId) {
@@ -1368,9 +1673,7 @@ async function reconnectVerify(kind, info, attempt) {
   const vj = { active: true, taskId: t.id, timer: null, stopping: false };
   state.jobs[kind].verifyJob = vj;
   lockUI(); updateButtons();
-  resetProgress(kind);
-  showProgress(kind, true, "сверка актуальности…");
-  updateSlot(kind);
+  publishActiveTask(t, kind);
   pollVerify(kind, vj);
 }
 
@@ -1519,6 +1822,7 @@ async function pauseTask(kind) {
     await api("/api/task/" + id + "/pause", "POST");
   } catch (e) {
     job.stopping = false;
+    clearActiveStopping(id);
     updateSlot(kind);
   }
 }
@@ -1560,6 +1864,7 @@ function poll(kind) {
       job.stopping = false;
       job.phase = "";
       showProgress(kind, false);
+      clearActiveTask(job.taskId);
       resetProgress(kind);
       updateScanButton(kind);
       lockUI();
@@ -1568,17 +1873,14 @@ function poll(kind) {
     onTask: (t) => {
       if (t.state === "running") {
         job.phase = t.phase;
-        renderTaskProgress(kind, t, {
-          textOverride: job.stopping
-            ? "останавливаю… текущий каталог будет досмотрен" : null,
-        });
-        updateSlot(kind);
+        publishActiveTask(t, kind, { stopping: job.stopping });
         return false;
       }
       if (t.state === "paused") {
         job.paused = true;
         job.stopping = false;
         job.phase = "";
+        clearActiveTask(t.id);
         resetProgress(kind);
         showProgress(kind, true,
           "Пауза: хэширование остановлено, прогресс сохранён. «Продолжить» — с этого места.");
@@ -1586,27 +1888,37 @@ function poll(kind) {
         updateSlot(kind);
         return true;
       }
+      const wasRefresh = job.refreshOnly;
       job.active = false;
       job.paused = false;
       job.stopping = false;
       job.phase = "";
+      job.refreshOnly = false;
       showProgress(kind, false);
+      clearActiveTask(t.id);
       resetProgress(kind);
       updateScanButton(kind);
       lockUI();
       if (t.state === "cancelled") {
         renderError(kind, "Операция остановлена.");
+        if (wasRefresh) {
+          $("index-job-status").textContent =
+            "Обновление индекса остановлено; индекс помечен неполным.";
+        }
       } else if (t.state === "error") {
         renderError(kind, "Ошибка: " + (t.error || "неизвестная"));
+        if (wasRefresh) {
+          $("index-job-status").textContent =
+            "Ошибка обновления индекса: " + (t.error || "неизвестная");
+        }
       } else {
         // done
-        const wasRefresh = job.refreshOnly;
-        job.refreshOnly = false;
         if (wasRefresh) {
           // M6: служебное обновление не даёт нового списка групп —
           // прежний результат остаётся, помеченный устаревшим
           job.stale = true;
           renderResults(kind);
+          $("index-job-status").textContent = "Обновление индекса завершено.";
         } else {
           job.scanResult = t.result;
           renderResults(kind);
@@ -1636,6 +1948,7 @@ async function cancelTask(kind) {
       await api("/api/task/" + vj.taskId + "/cancel", "POST", {});
     } catch (e) {
       vj.stopping = false;
+      clearActiveStopping(vj.taskId);
       updateSlot(kind);
     }
     return;
@@ -1649,6 +1962,7 @@ async function cancelTask(kind) {
     await api("/api/task/" + id, "POST");
   } catch (e) {
     job.stopping = false;
+    clearActiveStopping(id);
     updateSlot(kind);
   }
 }
@@ -1928,18 +2242,19 @@ function pollIndexBuild() {
     },
     onGone: (e) => {
       finishIndexBuildUI();
+      clearActiveTask(ij.taskId);
       box.textContent = "Построение индексов: " + e.message;
     },
     onTask: (t) => {
       if (t.state === "running") {
         box.textContent = "";
-        renderTaskProgress("dbm", t, {
-          textOverride: ij.stopping ? "останавливаю построение индексов…" : null,
-        });
-        setIndexStopVisible(true, ij.stopping);
+        publishActiveTask(t, null, { stopping: ij.stopping });
+        const stopping = !!(state.activeTask && state.activeTask.stopping);
+        setIndexStopVisible(true, stopping);
         return false;
       }
       finishIndexBuildUI();
+      clearActiveTask(t.id);
       if (t.state === "done") {
         const r = t.result || {};
         const n = (r.created || []).length;
@@ -1977,7 +2292,7 @@ async function reconnectBuildIndexes(info, attempt) {
     state.indexJob = { active: true, taskId: t.id, timer: null, stopping: false };
     lockUI(); updateButtons();
     resetProgress("dbm");
-    renderTaskProgress("dbm", t);
+    publishActiveTask(t, null);
     setIndexStopVisible(true, false);
     pollIndexBuild();
   } else {
@@ -2021,6 +2336,7 @@ async function stopIndexBuild() {
     await api("/api/task/" + ij.taskId + "/cancel", "POST", {});
   } catch (e) {
     ij.stopping = false;
+    clearActiveStopping(ij.taskId);
     setIndexStopVisible(true, false);
   }
 }
@@ -2094,17 +2410,19 @@ function pollIndexRefresh() {
   pollTask(rj, {
     interval: 700,
     onNet: () => { if (!rj.stopping) setProgressText("index", "связь с сервером потеряна — повторяю запрос…"); },
-    onGone: (e) => { finishIndexRefreshUI(); box.textContent = "Обновление индекса: " + e.message; },
+    onGone: (e) => {
+      finishIndexRefreshUI();
+      clearActiveTask(rj.taskId);
+      box.textContent = "Обновление индекса: " + e.message;
+    },
     onTask: (t) => {
       if (t.state === "running") {
         box.textContent = "";
-        renderTaskProgress("index", t, {
-          textOverride: rj.stopping ? "останавливаю обновление индекса…" : null,
-        });
-        setIndexRefreshStop(true, rj.stopping);
+        publishActiveTask(t, "index_refresh", { stopping: rj.stopping });
         return false;
       }
       finishIndexRefreshUI();
+      clearActiveTask(t.id);
       if (t.state === "done") box.textContent = "Обновление индекса завершено.";
       else if (t.state === "cancelled") box.textContent = "Обновление индекса остановлено; индекс помечен неполным.";
       else box.textContent = "Ошибка обновления индекса: " + (t.error || "неизвестная");
@@ -2145,8 +2463,7 @@ async function reconnectIndexRefresh(info, attempt) {
     const box = $("index-job-status");
     if (box) box.textContent = "";
     resetProgress("index");
-    renderTaskProgress("index", t);
-    setIndexRefreshStop(true, false);
+    publishActiveTask(t, "index_refresh");
     pollIndexRefresh();
   }
 }
@@ -2187,6 +2504,11 @@ async function startIndexRefresh(scope, payload) {
 }
 
 async function stopIndexRefresh() {
+  const at = state.activeTask;
+  if (at && at.kind === "index_refresh") {
+    await cancelActiveTask();
+    return;
+  }
   const rj = state.refreshJob;
   if (!rj || !rj.active || !rj.taskId || rj.stopping) return;
   rj.stopping = true;
@@ -2411,18 +2733,19 @@ function pollBench() {
     },
     onGone: (e) => {
       job.active = false; job.stopping = false;
-      setBenchProgress(false); lockUI(); updateButtons();
+      setBenchProgress(false);
+      clearActiveTask(job.taskId);
+      lockUI(); updateButtons();
       $("bench-result").textContent = "Потеряна связь с задачей замера: " + e.message;
     },
     onTask: (t) => {
       if (t.state === "running") {
-        renderTaskProgress("bench", t, {
-          textOverride: job.stopping ? "останавливаю чтение…" : null,
-        });
+        publishActiveTask(t, null, { stopping: job.stopping });
         return false;
       }
       job.active = false; job.stopping = false;
       setBenchProgress(false);
+      clearActiveTask(t.id);
       setBenchSlot("Остановить", false, cancelBench);
       lockUI(); updateButtons();
       if (t.state === "done" && t.result) {
@@ -2446,6 +2769,7 @@ async function cancelBench() {
     await api("/api/task/" + job.taskId + "/cancel", "POST", {});
   } catch (e) {
     job.stopping = false;
+    clearActiveStopping(job.taskId);
     setBenchSlot("Остановить", false, cancelBench);
   }
 }
@@ -2794,18 +3118,19 @@ function pollMoveCheck() {
     },
     onGone: (e) => {
       job.active = false; job.stopping = false;
-      setMoveProgress(false); lockUI(); updateButtons();
+      setMoveProgress(false);
+      clearActiveTask(job.taskId);
+      lockUI(); updateButtons();
       renderErrorTo("move-report", e.message);
     },
     onTask: (t) => {
       if (t.state === "running") {
-        renderTaskProgress("move", t, {
-          textOverride: job.stopping ? "останавливаю проверку…" : null,
-        });
+        publishActiveTask(t, null, { stopping: job.stopping });
         return false;
       }
       job.active = false; job.stopping = false;
       setMoveProgress(false);
+      clearActiveTask(t.id);
       setMoveSlot("Остановить", false, cancelMoveTask);
       lockUI(); updateButtons();
       if (t.state === "done") {
@@ -2833,6 +3158,7 @@ async function cancelMoveTask() {
     await api("/api/task/" + job.taskId + "/cancel", "POST", {});
   } catch (e) {
     job.stopping = false;
+    clearActiveStopping(job.taskId);
     setMoveSlot("Остановить", false, cancelMoveTask);
   }
 }
@@ -2914,19 +3240,20 @@ function pollMoveExec() {
         "связь с сервером потеряна — повторяю запрос… (перемещение продолжается на сервере)");
     },
     onGone: (e) => {
-      job.active = false; setMoveProgress(false);
+      job.active = false;
+      setMoveProgress(false);
+      clearActiveTask(job.taskId);
       lockUI(); updateButtons();
       renderErrorTo("move-report", e.message);
     },
     onTask: (t) => {
       if (t.state === "running") {
-        renderTaskProgress("move", t, {
-          textOverride: job.stopping ? "останавливаю перемещение…" : null,
-        });
+        publishActiveTask(t, null, { stopping: job.stopping });
         return false;
       }
       job.active = false;
       setMoveProgress(false);
+      clearActiveTask(t.id);
       job.checkResult = null;
       job.uploadId = null;
       job.filename = null;

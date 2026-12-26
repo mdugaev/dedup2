@@ -153,6 +153,11 @@ main { max-width: 1150px; margin: 18px auto 40px; padding: 0 16px; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .progress .ptext span.plain { font-family: inherit; white-space: normal; }
+.global-progress {
+  margin: 0 0 16px;
+  border-color: #b9c8ef;
+  background: #f4f7ff;
+}
 .bar-fill.indet {
   width: 35%;
   animation: slide 1.2s ease-in-out infinite;

@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -5080,6 +5080,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _state(self):
         tasks = {}
+        active_task = None
+        active_best = None
         with _TASKS_LOCK:
             for tid, t in TASKS.items():
                 kind = t["kind"]
@@ -5102,6 +5104,20 @@ class Handler(BaseHTTPRequestHandler):
                             "full_total_bytes": t.get("full_total_bytes"),
                             "full_done_bytes": t.get("full_done_bytes"),
                             "progress": progress_mod.snapshot(t, "running")})
+                if t["state"] == "running":
+                    created = t.get("created") or 0
+                    if active_best is None or created >= active_best[0]:
+                        active_best = (created, tid, t, kind)
+            if active_best is not None:
+                _created, _tid, _t, _kind = active_best
+                active_task = {
+                    "id": _tid, "kind": _kind, "state": "running",
+                    "created": _created,
+                    "files_seen": _t.get("files_seen", 0),
+                    "dirs_seen": _t.get("dirs_seen", 0),
+                    "message": _t.get("message", ""),
+                    "progress": progress_mod.snapshot(_t, "running"),
+                }
         # короткое read-only чтение состояния (не ждёт тяжёлых SQL писателя)
         bundle = STORE.state_bundle()
         stats = bundle["stats"]
@@ -5136,7 +5152,8 @@ class Handler(BaseHTTPRequestHandler):
                "code_mtime": APP_MTIME,
                "settings": settings,
                "exports_dir": move_engine.exports_dir(STORE),
-               "tasks": tasks, "drafts": bundle["drafts"],
+               "tasks": tasks, "active_task": active_task,
+               "drafts": bundle["drafts"],
                "index": {"files": stats["files"], "dirs": stats["dirs"],
                          "last_walk": bundle["last_walk"],
                          "walk_incomplete": bundle["walk_incomplete"],

@@ -47,6 +47,15 @@
     <div class="hint" id="db-check-warn" hidden></div>
   </section>
 
+  <!-- Единый прогресс активной задачи для вкладок, где нет своего блока -->
+  <div class="progress global-progress" id="global-progress" hidden>
+    <div class="phead"><span class="ptitle" id="global-ptitle"></span><span class="ppct" id="global-ppct"></span></div>
+    <div class="bar"><div class="bar-fill"></div></div>
+    <div class="pmeta" id="global-pmeta"></div>
+    <div class="ptext"><span id="global-ptext"></span>
+      <button class="btn small" id="global-slot">Остановить</button></div>
+  </div>
+
   <!-- Вкладки-закладки единой секции -->
   <div class="tabswrap">
     <nav class="tabs">
