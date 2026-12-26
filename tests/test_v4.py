@@ -790,3 +790,29 @@ class TestV4SearchApi(TestV4App):
         self.assertEqual(code, 200, tot)
         self.assertEqual(tot["totals"]["groups"], 4)
         self.assertEqual(tot["totals"]["files_total"], 8)
+
+
+class TestV4SearchExportVerify(TestV4App):
+    def test_search_export_and_verify_by_search_id(self):
+        import xlsx_io
+        for d in ("a", "b"):
+            mk(os.path.join(self.src, d, "dup.bin"), b"Q" * 1000)
+        self.add_source()
+        code, t = self.req("POST", "/api/groups/build")
+        self.assertEqual(code, 200, t)
+        self.assertEqual(self.wait_task(t["id"])["state"], "done")
+        code, s = self.req("POST", "/api/search",
+                           {"kind": "file", "min_size_mb": 0,
+                            "use_date": False, "use_hash": False})
+        sid = s["search_id"]
+        code, raw = self.req("GET", "/api/export?search_id=" + sid, raw=True)
+        self.assertEqual(code, 200)
+        marks = xlsx_io.extract_marks(raw)
+        self.assertIsNone(marks.get("error"))
+        self.assertEqual(len(marks["rows"]), 2)
+        code, t = self.req("POST", "/api/search/%s/verify" % sid)
+        self.assertEqual(code, 200, t)
+        vt = self.wait_task(t["id"])
+        self.assertEqual(vt["state"], "done", vt.get("error"))
+        self.assertIn("updated_result", vt["result"])
+        self.assertEqual(vt["result"]["updated_result"]["files_total"], 2)

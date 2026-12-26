@@ -3036,6 +3036,35 @@ def _v4_groups_task(t):
     return res
 
 
+def _v4_verify_search_task(t):
+    sid = t["search_id"]
+    s = STORE.get_search(sid)
+    if not s:
+        raise RuntimeError("поиск не найден")
+    tab = s["kind"]
+    params = s["params"]
+    groups = []
+    cursor = None
+    while True:
+        page = STORE.search_page(sid, cursor=cursor, limit=200)
+        for g in page["groups"]:
+            if tab == "file":
+                paths = [f["path"] for f in (g.get("all_files") or g["files"])]
+            else:
+                paths = [m["path"] for m in (g.get("members") or [])]
+            groups.append({"name": g.get("name"), "size": g.get("size"),
+                           "date": g.get("date"), "hash": g.get("hash"),
+                           "paths": paths})
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+    rep = verify_index(tab, groups, int(params.get("hash_mb", 1)),
+                       use_date=bool(params.get("use_date")), task=t)
+    _store_verify_result(tab, rep)
+    V4_VERIFIED[sid] = rep
+    return rep
+
+
 def _v4_scan_task(t):
     kind = t["kind"].split("_", 1)[1]
     params = t.get("params") or {}
@@ -3593,6 +3622,7 @@ DEFAULT_SHARED = {"use_date": True, "use_hash": False, "hash_mb": 1}
 # план. Хранится в памяти процесса (после перезапуска файл загружается заново).
 MOVE_STATE = {"upload": None, "checked": None}
 _MOVE_LOCK = threading.Lock()
+V4_VERIFIED = {}  # search_id -> отчёт последней сверки всего результата
 
 
 def _current_hash_mb():
@@ -4326,6 +4356,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/export":
             if method == "GET":
+                if _is_v4() and qs.get("search_id"):
+                    return self._export_v4_search(qs.get("search_id")[0])
                 return self._export(qs.get("kind", [None])[0])
             return self._err(405, "метод не поддерживается")
 
@@ -4419,6 +4451,23 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._err(400, str(e))
             return self._json(200, res)
+
+        m = re.fullmatch(r"/api/search/([\w-]+)/verify", p)
+        if m and method == "POST" and _is_v4():
+            sid = m.group(1)
+            if not STORE.get_search(sid):
+                return self._err(404, "поиск не найден")
+            with _TASKS_LOCK:
+                if _any_running_locked():
+                    return self._err(409, "индекс в базе занят: выполняется другая операция")
+                task = _create_task_locked("verify_search")
+                task["search_id"] = sid
+                task["phase"] = "verify"
+                task["message"] = "сверка всего результата поиска…"
+                task["fn"] = _v4_verify_search_task
+            log("v4: запуск сверки всего search_id %s" % sid)
+            start_thread(_v4_verify_search_task, task)
+            return self._json(200, {"id": task["id"]})
 
         m = re.fullmatch(r"/api/search/([\w-]+)(/totals)?", p)
         if m and method == "GET" and _is_v4():
@@ -5033,6 +5082,151 @@ class Handler(BaseHTTPRequestHandler):
                                 "size_bytes": st.st_size})
 
     # ---- экспорт результатов (XLSX для разметки) ----
+
+    def _export_v4_search(self, search_id):
+        s = STORE.get_search(search_id)
+        if not s:
+            return self._err(404, "поиск не найден")
+        kind = s["kind"]
+        params = s["params"]
+        cur_gen = STORE.index_generation()
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        exported_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        export_id = "%s-%s" % (ts, secrets.token_hex(3))
+        stale = (s["data_generation"] != STORE.data_generation() or
+                 s["scope_generation"] != STORE.scope_generation())
+        stale_note = ("Результат поиска устарел (индекс/область изменены после поиска)."
+                      if stale else "")
+        # заголовки определяем после первой страницы (нужен признак ошибок)
+        exp_dir = move_engine.exports_dir(STORE)
+        try:
+            os.makedirs(exp_dir, exist_ok=True)
+        except OSError as e:
+            return self._err(500, "не удалось создать папку снимков %s: %s"
+                             % (exp_dir, e))
+        meta = {"version": 1, "format": "v4", "export_id": export_id,
+                "created_at": time.time(), "exported_at": exported_at,
+                "kind": kind, "params": params, "stale": stale,
+                "index_generation": cur_gen}
+        tmp_xlsx = os.path.join(exp_dir, ".export-%s-%s.xlsx"
+                                % (export_id, secrets.token_hex(3)))
+        snap = None
+        wb = None
+        row_idx = 0
+        group_idx = 0
+        dir_sig_cache = {}
+        try:
+            # сначала прочитаем страницы в потоковом режиме; заголовок
+            # строим с учётом stale (ошибки групп пишутся в note)
+            headers = move_engine.export_headers(kind, True)
+            widths = [20, 52, 10, 30, 12]
+            if kind == "dir":
+                widths.append(9)
+            widths.append(44)
+            widths.append(26)
+            snap = move_engine.SnapshotStream(STORE, export_id, meta)
+            wb = xlsx_io.WorkbookStream(
+                tmp_xlsx, headers,
+                sheet_name="Файлы" if kind == "file" else "Каталоги",
+                col_widths=widths, hidden_cols=[len(headers)])
+            cursor = None
+            while True:
+                page = STORE.search_page(search_id, cursor=cursor, limit=100)
+                for g in page["groups"]:
+                    gi = group_idx
+                    group_idx += 1
+                    gid = "%s-%d" % (kind, gi)
+                    glabel = "%d — %s" % (gi + 1, g.get("name", ""))
+                    if kind == "file":
+                        entries = [(f["path"], f.get("size"), "", f.get("mtime"))
+                                   for f in (g.get("all_files") or g.get("files") or [])]
+                        ident_map = STORE.file_identities([e[0] for e in entries])
+                    else:
+                        entries = []
+                        for m in (g.get("members") or []):
+                            sig = None
+                            path = m["path"]
+                            if path not in dir_sig_cache:
+                                try:
+                                    si = _subtree_sig_index(path)
+                                    sig = move_engine.sig_digest(si) if si is not None else None
+                                except Exception:
+                                    sig = None
+                                dir_sig_cache[path] = sig
+                            entries.append((path, m.get("size"), m.get("files"),
+                                            m.get("mtime"), dir_sig_cache[path]))
+                        ident_map = {}
+                    for ent in entries:
+                        if kind == "file":
+                            path, size, cnt, mtime = ent
+                            dsig = None
+                        else:
+                            path, size, cnt, mtime, dsig = ent
+                        row_idx += 1
+                        rid = "%s:r%06d" % (export_id, row_idx)
+                        srow = {"row_id": rid, "kind": kind, "group_id": gid,
+                                "group_label": glabel, "path": path,
+                                "size": int(size) if size is not None else None,
+                                "files_count": cnt if cnt not in (None, "") else None,
+                                "mtime": int(mtime) if mtime is not None else None,
+                                "note": stale_note, "is_error": False,
+                                "dir_sig": dsig}
+                        ident = ident_map.get(path)
+                        if ident:
+                            srow.update(ident)
+                        snap.add_row(srow)
+                        r = ["", path, "Файл" if kind == "file" else "Каталог",
+                             glabel,
+                             move_engine.human_size(size) if size is not None else ""]
+                        if kind == "dir":
+                            r.append(str(cnt) if cnt not in (None, "") else "")
+                        r.append(stale_note)
+                        r.append(rid)
+                        wb.add_row(r)
+                if not page["has_more"]:
+                    break
+                cursor = page["next_cursor"]
+            wb.finish(); wb = None
+            snap.finish(); snap = None
+        except (xlsx_io.XlsxError, OSError, Exception) as e:
+            if wb is not None:
+                wb.abort()
+            if snap is not None:
+                snap.abort()
+            try:
+                os.unlink(tmp_xlsx)
+            except OSError:
+                pass
+            if isinstance(e, xlsx_io.XlsxError):
+                return self._err(400, str(e))
+            if isinstance(e, OSError):
+                log("ошибка экспорта v4: %s" % e)
+                return self._err(500, "не удалось сохранить экспорт: %s" % e)
+            raise
+        fname = "dedup-scan-%s-%s.xlsx" % (kind, ts)
+        try:
+            size = os.path.getsize(tmp_xlsx)
+            self.send_response(200)
+            self.send_header("Content-Type",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % fname)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                with open(tmp_xlsx, "rb") as f:
+                    while True:
+                        chunk = f.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            log("v4: экспорт search_id %s: %d строк" % (search_id, row_idx))
+        finally:
+            try:
+                os.unlink(tmp_xlsx)
+            except OSError:
+                pass
 
     def _export(self, kind):
         if kind not in ("file", "dir"):
