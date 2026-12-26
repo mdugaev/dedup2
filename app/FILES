@@ -2,6 +2,8 @@ server.py
 xlsx_io.py
 move_engine.py
 testdata.py
+v4_store.py
+v4_migrate.py
 acceptance_checklist.md
 static/app.js
 static/index.html
