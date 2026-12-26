@@ -35,10 +35,23 @@ SIGNATURE_VERSION = 1
 MODE_F1, MODE_F2 = 1, 2
 MODE_D1, MODE_D2, MODE_D3, MODE_D4 = 11, 12, 13, 14
 
-BATCH_ROWS_DEFAULT = 2000
-BATCH_SECONDS_DEFAULT = 1.0
-WAL_SOFT_LIMIT = 256 * 1024 * 1024
-WAL_HARD_LIMIT = 1024 * 1024 * 1024
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# Этап 3: размеры пакетов/буферы можно настраивать на конкретном NAS без
+# изменения кода; значения по умолчанию подобраны по нагрузочным тестам.
+BATCH_ROWS_DEFAULT = max(1, _env_int("DEDUP_BATCH_ROWS", 5000))
+BATCH_SECONDS_DEFAULT = max(0.05, float(os.environ.get(
+    "DEDUP_BATCH_SECONDS", "1.5")))
+WAL_SOFT_LIMIT = max(1, _env_int("DEDUP_WAL_SOFT_MB", 256)) * 1024 * 1024
+WAL_HARD_LIMIT = max(1, _env_int("DEDUP_WAL_HARD_MB", 1024)) * 1024 * 1024
+SQLITE_CACHE_MB = max(4, _env_int("DEDUP_SQLITE_CACHE_MB", 64))
+WAL_CKPT_INTERVAL = float(os.environ.get("DEDUP_WAL_CKPT_INTERVAL", "10.0"))
+METRICS_ENABLED = os.environ.get("DEDUP_METRICS", "1") != "0"
 
 # Пробный BFS для оценки объёма нового источника: только scandir, без
 # записи в БД. Ограничен временем и числом каталогов, чтобы не тормозить
@@ -90,16 +103,26 @@ def normalize_path(path):
 
 
 def make_excluder(paths):
-    rules = [normalize_path(p) for p in (paths or [])]
+    """Предикат исключения за O(глубину пути), а не O(число правил).
+
+    Большое число исключений (десятки тысяч) не должно линейно замедлять
+    проверку каждого участника/ребёнка широкого каталога.
+    """
+    rules = {normalize_path(p) for p in (paths or [])}
+    if not rules:
+        return lambda _path: False
+    if "/" in rules:
+        return lambda _path: True
 
     def excluded(path):
         p = path.rstrip("/") or "/"
-        for r in rules:
-            if r == "/":
+        while True:
+            if p in rules:
                 return True
-            if p == r or p.startswith(r + "/"):
-                return True
-        return False
+            if p == "/":
+                return False
+            idx = p.rfind("/")
+            p = p[:idx] if idx > 0 else "/"
 
     return excluded
 
@@ -177,6 +200,7 @@ class V4Store:
         self.batch_seconds = float(batch_seconds)
         self._log = log_fn or (lambda _m: None)
         self.counters = defaultdict(int)
+        self._init_metric_counters()
         self.conn = sqlite3.connect(path, check_same_thread=False,
                                     timeout=30.0)
         self.conn.execute("PRAGMA busy_timeout=30000")
@@ -184,14 +208,25 @@ class V4Store:
             if path != ":memory:":
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.execute("PRAGMA cache_size=-65536")
+                # checkpoint'ы делает только писатель по расписанию/порогам
+                # (_maybe_checkpoint), чтобы не ловить внезапные паузы
+                self.conn.execute("PRAGMA wal_autocheckpoint=0")
+            self.conn.execute("PRAGMA cache_size=-%d" % (SQLITE_CACHE_MB * 1024))
             self.conn.execute("PRAGMA foreign_keys=ON")
         except sqlite3.Error:
             pass
         self._pending_writes = 0
         self._batch_started = time.monotonic()
         self._last_checkpoint = time.monotonic()
+        self._metrics_enabled = METRICS_ENABLED
+        self._dir_hashes_exist = False
         self._init_schema()
+        if self.persistent:
+            try:
+                self._dir_hashes_exist = bool(self.conn.execute(
+                    "SELECT 1 FROM dir_hashes LIMIT 1").fetchone())
+            except sqlite3.Error:
+                self._dir_hashes_exist = False
 
     # ------------------------------------------------------------------
     # схема и служебные операции
@@ -221,21 +256,51 @@ class V4Store:
 
     def _exec_count(self, sql, args=()):
         before = self.conn.total_changes
+        t0 = time.perf_counter() if self._metrics_enabled else 0.0
         cur = self.conn.execute(sql, args)
+        if self._metrics_enabled:
+            self.counters["time_sql_write"] += time.perf_counter() - t0
         delta = self.conn.total_changes - before
         if delta > 0:
             self.counters["rows_affected"] += delta
-            if sql.lstrip().upper().startswith("INSERT"):
+            u = sql.lstrip().upper()
+            if u.startswith("INSERT"):
                 self.counters["rows_inserted"] += delta
-            elif sql.lstrip().upper().startswith("DELETE"):
+            elif u.startswith("DELETE"):
                 self.counters["rows_deleted"] += delta
             else:
                 self.counters["rows_updated"] += delta
             self._pending_writes += delta
         return cur
 
+    def _exec_many_count(self, sql, rows):
+        """Пакетная запись с теми же счётчиками, что у _exec_count."""
+        rows = list(rows)
+        if not rows:
+            return 0
+        before = self.conn.total_changes
+        t0 = time.perf_counter() if self._metrics_enabled else 0.0
+        self.conn.executemany(sql, rows)
+        if self._metrics_enabled:
+            self.counters["time_sql_write"] += time.perf_counter() - t0
+        delta = self.conn.total_changes - before
+        if delta > 0:
+            self.counters["rows_affected"] += delta
+            u = sql.lstrip().upper()
+            if u.startswith("INSERT"):
+                self.counters["rows_inserted"] += delta
+            elif u.startswith("DELETE"):
+                self.counters["rows_deleted"] += delta
+            else:
+                self.counters["rows_updated"] += delta
+            self._pending_writes += delta
+        return delta
+
     def _commit(self):
+        t0 = time.perf_counter() if self._metrics_enabled else 0.0
         self.conn.commit()
+        if self._metrics_enabled:
+            self.counters["time_sql_commit"] += time.perf_counter() - t0
         self.counters["sql_commits"] += 1
         rss = _rss_mb()
         if rss > self.counters.get("peak_rss_mb", 0.0):
@@ -260,12 +325,12 @@ class V4Store:
             self._commit()
             raise IndexCancelled()
 
-    def _maybe_checkpoint(self, now=None):
+    def _maybe_checkpoint(self, now=None, force=False):
         if self.path == ":memory:":
             return
         if now is None:
             now = time.monotonic()
-        if now - self._last_checkpoint < 10.0:
+        if not force and now - self._last_checkpoint < WAL_CKPT_INTERVAL:
             return
         self._last_checkpoint = now
         try:
@@ -274,16 +339,25 @@ class V4Store:
                 wal = os.path.getsize(self.path + "-wal")
             except OSError:
                 pass
+            if force and wal <= 0:
+                return
+            t0 = time.perf_counter() if self._metrics_enabled else 0.0
             if wal > WAL_SOFT_LIMIT:
                 row = self.conn.execute(
                     "PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             else:
                 row = self.conn.execute(
                     "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if self._metrics_enabled:
+                self.counters["time_wal_checkpoint"] += \
+                    time.perf_counter() - t0
             self.counters["wal_checkpoints"] += 1
             if wal > WAL_HARD_LIMIT and row and int(row[0]) != 0:
                 raise V4Error("WAL не сбрасывается (busy=%s)" % row[0])
+            t1 = time.perf_counter() if self._metrics_enabled else 0.0
             self.conn.commit()
+            if self._metrics_enabled:
+                self.counters["time_sql_commit"] += time.perf_counter() - t1
         except sqlite3.Error as e:
             self._log("ВНИМАНИЕ: checkpoint WAL: %s" % e)
 
@@ -499,7 +573,14 @@ class V4Store:
                 "INSERT OR IGNORE INTO exclusions(path, created_at) "
                 "VALUES (?, ?)", (norm, time.time()))
             if cur.rowcount:
-                self._recompute_overrides_locked()
+                rules = [r[0] for r in self.conn.execute(
+                    "SELECT path FROM exclusions ORDER BY path")]
+                if not self._path_has_indexed_rows(norm):
+                    # правило не затрагивает ни одну проиндексированную
+                    # запись — активное представление/override не меняются
+                    self._bump_scope_generation()
+                else:
+                    self._recompute_overrides_for_path(norm, rules)
                 self._commit()
         return {"ok": True, "path": norm}
 
@@ -509,9 +590,84 @@ class V4Store:
             cur = self._exec_count(
                 "DELETE FROM exclusions WHERE path = ?", (norm,))
             if cur.rowcount:
-                self._recompute_overrides_locked()
+                rules = [r[0] for r in self.conn.execute(
+                    "SELECT path FROM exclusions ORDER BY path")]
+                if not rules:
+                    self._recompute_overrides_locked()
+                elif not self._path_has_indexed_rows(norm):
+                    self._bump_scope_generation()
+                else:
+                    self._recompute_overrides_for_path(norm, rules)
                 self._commit()
         return {"ok": True, "path": norm}
+
+    def _path_has_indexed_rows(self, norm):
+        clause, args = _path_range_sql("path", norm)
+        if self.conn.execute(
+                "SELECT 1 FROM dirs WHERE " + clause + " LIMIT 1",
+                tuple(args)).fetchone():
+            return True
+        return bool(self.conn.execute(
+            "SELECT 1 FROM files WHERE " + clause + " LIMIT 1",
+            tuple(args)).fetchone())
+
+    def _recompute_overrides_for_path(self, norm, rules):
+        """Инкрементальный пересчёт override только для затронутых предков.
+
+        Полный `_recompute_overrides_locked` нужен при обходе (могли
+        появиться новые файлы под старыми правилами); при одиночном
+        добавлении/снятии правила достаточно цепочки предков этого пути и
+        уже существующих override-каталогов под ним.
+        """
+        old_gen = self.scope_generation()
+        new_gen = old_gen + 1
+        candidates = set()
+
+        def add_dir_and_ancestors(did):
+            cur = did
+            while cur and cur not in candidates:
+                candidates.add(cur)
+                pr = self.conn.execute(
+                    "SELECT parent_id FROM dirs WHERE id = ?",
+                    (cur,)).fetchone()
+                cur = pr[0] if pr else None
+
+        p = norm
+        while True:
+            row = self.conn.execute(
+                "SELECT id FROM dirs WHERE path = ?", (p,)).fetchone()
+            if row:
+                add_dir_and_ancestors(row[0])
+                break
+            if p == "/":
+                break
+            parent = os.path.dirname(p.rstrip("/")) or "/"
+            if parent == p:
+                break
+            p = parent
+        clause, args = _path_range_sql("d.path", norm)
+        for (did,) in self.conn.execute(
+                "SELECT d.id FROM dirs d JOIN dir_overrides o "
+                "ON o.dir_id = d.id WHERE " + clause, tuple(args)).fetchall():
+            add_dir_and_ancestors(did)
+        if not candidates:
+            self._bump_scope_generation()
+            return
+        path_by_id = {}
+        cand_list = sorted(candidates)
+        for start in range(0, len(cand_list), 400):
+            chunk = cand_list[start:start + 400]
+            q = ",".join("?" * len(chunk))
+            for did, dpath in self.conn.execute(
+                    "SELECT id, path FROM dirs WHERE id IN (" + q + ")",
+                    tuple(chunk)).fetchall():
+                path_by_id[did] = dpath
+        excluded_fn = make_excluder(rules)
+        for did in sorted(path_by_id, reverse=True,
+                          key=lambda x: path_by_id[x].count("/")):
+            self._recompute_effective_dir(did, rules, new_gen,
+                                          excluded=excluded_fn)
+        self._set_meta("scope_generation", new_gen)
 
     def _recompute_overrides_locked(self):
         rules = [r[0] for r in self.conn.execute(
@@ -526,34 +682,43 @@ class V4Store:
         # Кандидаты — только предки исключённых путей (включая сам путь,
         # если это каталог). Никакого перебора всех каталогов.
         candidates = set()
+        id_cache = {}
+        path_by_id = {}
+
+        def dir_id_for(path):
+            if path in id_cache:
+                return id_cache[path]
+            row = self.conn.execute(
+                "SELECT id FROM dirs WHERE path = ?", (path,)).fetchone()
+            did = row[0] if row else None
+            id_cache[path] = did
+            if did is not None:
+                path_by_id[did] = path
+            return did
+
         for rule in rules:
-            p = rule
-            # если правило указывает на существующий каталог — включаем его
-            r = self.conn.execute(
-                "SELECT id FROM dirs WHERE path = ?", (p,)).fetchone()
-            if r:
-                candidates.add(r[0])
-            cur_path = p
+            did0 = dir_id_for(rule)
+            if did0 is not None:
+                candidates.add(did0)
+            cur_path = rule
             while True:
                 parent = os.path.dirname(cur_path.rstrip("/")) or "/"
                 if parent == cur_path:
                     break
-                row = self.conn.execute(
-                    "SELECT id FROM dirs WHERE path = ?", (parent,)).fetchone()
-                if row:
-                    candidates.add(row[0])
+                did = dir_id_for(parent)
+                if did is not None:
+                    candidates.add(did)
                 if parent == "/":
                     break
                 cur_path = parent
         # глубина: сначала более глубокие предки
-        def depth(did):
-            r = self.conn.execute(
-                "SELECT path FROM dirs WHERE id = ?", (did,)).fetchone()
-            return r[0].count("/") if r else 0
-        ordered = sorted(candidates, key=depth, reverse=True)
+        ordered = sorted(candidates, reverse=True,
+                         key=lambda did: path_by_id.get(did, "").count("/"))
         keep = set()
+        excluded_fn = make_excluder(rules)
         for did in ordered:
-            if self._recompute_effective_dir(did, rules, new_gen):
+            if self._recompute_effective_dir(did, rules, new_gen,
+                                             excluded=excluded_fn):
                 keep.add(did)
         # удалить устаревшие override-записи, которых больше нет
         if keep:
@@ -565,8 +730,10 @@ class V4Store:
             self._exec_count("DELETE FROM dir_overrides")
         self._set_meta("scope_generation", new_gen)
 
-    def _dir_effective_locked(self, dir_id, rules, new_gen):
+    def _dir_effective_locked(self, dir_id, rules, new_gen, excluded=None):
         """Пересчитать активные значения каталога; вернуть (row, differs)."""
+        if excluded is None:
+            excluded = make_excluder(rules)
         r = self.conn.execute(
             "SELECT id, root_id, path, raw_size, raw_files, raw_dirs, "
             "raw_nsig, raw_dsig, read_ok, incomplete_count "
@@ -587,7 +754,6 @@ class V4Store:
             "o.effective_nsig, o.effective_dsig, o.effective_incomplete "
             "FROM dirs d LEFT JOIN dir_overrides o ON o.dir_id = d.id "
             "WHERE d.parent_id = ? ORDER BY d.name", (dir_id,)).fetchall()
-        excluded = make_excluder(rules)
         entries = []
         eff_size = 0
         eff_files = 0
@@ -630,8 +796,9 @@ class V4Store:
         }
         return row, differs
 
-    def _recompute_effective_dir(self, dir_id, rules, new_gen):
-        row, differs = self._dir_effective_locked(dir_id, rules, new_gen)
+    def _recompute_effective_dir(self, dir_id, rules, new_gen, excluded=None):
+        row, differs = self._dir_effective_locked(
+            dir_id, rules, new_gen, excluded=excluded)
         if row is None:
             return False
         if differs:
@@ -728,6 +895,9 @@ class V4Store:
     def _recompute_raw_dir(self, dir_id, gen=None, now=None):
         """Пересчитать сырые агрегаты/подписи по непосредственным детям.
 
+        Потоковое слияние двух упорядоченных выборок (файлы/каталоги) по
+        индексам (parent_id, name): память O(1) на каталог независимо от
+        его ширины (важно для каталогов с сотнями тысяч файлов).
         gen=None — учитывать всех текущих детей (для предков после cleanup);
         gen=N — только детей, посещённых текущим обходом (на выходе из dir).
         """
@@ -749,26 +919,68 @@ class V4Store:
                   "raw_dsig, incomplete_count FROM dirs "
                   "WHERE parent_id = ? AND scan_generation = ? ORDER BY name")
             fargs = (dir_id, gen)
-        frows = self.conn.execute(fq, fargs).fetchall()
-        drows = self.conn.execute(dq, fargs).fetchall()
-        entries = []
+        met = self._metrics_enabled
+        t_query = time.perf_counter() if met else 0.0
+        fcur = self.conn.execute(fq, fargs)
+        dcur = self.conn.execute(dq, fargs)
+        t_fetch = time.perf_counter() if met else 0.0
+        frow = fcur.fetchone()
+        drow = dcur.fetchone()
+        fetch_time = (time.perf_counter() - t_fetch) if met else 0.0
+        query_time = (time.perf_counter() - t_query) if met else 0.0
+        hn = hashlib.sha256()
+        hd = hashlib.sha256()
         size = 0
         files = 0
         dirs = 1
         incomplete = 0
-        for name, sz, mtime_sec in frows:
-            entries.append((name, "f", (sz or 0, mtime_sec or 0)))
-            size += int(sz or 0)
-            files += 1
-        for name, csz, cfiles, cdirs, cns, cds, cinc in drows:
-            entries.append((name, "d", (cns, cds)))
-            size += int(csz or 0)
-            files += int(cfiles or 0)
-            dirs += int(cdirs or 0)
-            incomplete += int(cinc or 0)
-        _sort_entries(entries)
-        nsig = _sig(entries, False)
-        dsig = _sig(entries, True)
+        rows_local = 0
+        t_loop = time.perf_counter() if met else 0.0
+        while frow is not None or drow is not None:
+            # каталог ("d") идёт раньше файла ("f") с тем же именем —
+            # как в _sort_entries: (name.encode, kind)
+            take_dir = (drow is not None and
+                        (frow is None or (drow[0], "d") < (frow[0], "f")))
+            if take_dir:
+                name, csz, cfiles, cdirs, cns, cds, cinc = drow
+                nb = name.encode("utf-8")
+                head = b"D" + struct.pack(">I", len(nb)) + nb
+                hn.update(head)
+                hn.update(cns or b"")
+                hd.update(head)
+                hd.update(cds or b"")
+                size += int(csz or 0)
+                files += int(cfiles or 0)
+                dirs += int(cdirs or 0)
+                incomplete += int(cinc or 0)
+                if met:
+                    tf = time.perf_counter()
+                drow = dcur.fetchone()
+                if met:
+                    fetch_time += time.perf_counter() - tf
+            else:
+                name, sz, mtime_sec = frow
+                nb = name.encode("utf-8")
+                head = (b"F" + struct.pack(">I", len(nb)) + nb +
+                        struct.pack(">q", int(sz or 0)))
+                hn.update(head)
+                hd.update(head)
+                hd.update(struct.pack(">q", int(mtime_sec or 0)))
+                size += int(sz or 0)
+                files += 1
+                if met:
+                    tf = time.perf_counter()
+                frow = fcur.fetchone()
+                if met:
+                    fetch_time += time.perf_counter() - tf
+            rows_local += 1
+        loop_time = (time.perf_counter() - t_loop) if met else 0.0
+        if met:
+            self.counters["time_sql_read"] += query_time + fetch_time
+            self.counters["time_signatures"] += max(0.0, loop_time - fetch_time)
+            self.counters["rows_read"] += rows_local
+        nsig = hn.digest()
+        dsig = hd.digest()
         self._exec_count(
             "UPDATE dirs SET raw_size=?, raw_files=?, raw_dirs=?, "
             "raw_nsig=?, raw_dsig=?, sig_version=?, read_ok=1, "
@@ -776,6 +988,11 @@ class V4Store:
             "scan_generation), updated_at=? WHERE id=?",
             (size, files, dirs, nsig, dsig, SIGNATURE_VERSION,
              incomplete, gen, now, dir_id))
+        if self._dir_hashes_exist:
+            # содержимое/подпись каталога изменились — кэш dir_hashes
+            # больше не соответствует актуальному дереву
+            self._exec_count("DELETE FROM dir_hashes WHERE dir_id = ?",
+                             (dir_id,))
         if self._groups_ready():
             self._groups_update_directory(dir_id)
 
@@ -787,6 +1004,10 @@ class V4Store:
         files_seen = 0
         dirs_seen = 0
         last_emit = 0.0
+        met = self._metrics_enabled
+        t_fs_stat = 0.0
+        t_fs_scandir = 0.0
+        t_index_sql = 0.0
 
         def emit_progress(path, force=False):
             nonlocal last_emit
@@ -801,75 +1022,124 @@ class V4Store:
                       "files_seen": files_seen, "dirs_seen": dirs_seen,
                       "message": path})
 
-        while stack:
-            if cancel is not None and cancel():
-                self._commit()
-                raise IndexCancelled()
-            path, parent_id, name, phase, did = stack.pop()
-            if phase == "enter":
-                self.counters["fs_stat"] += 1
-                try:
-                    st = os.stat(path)
-                except OSError:
-                    # каталог исчез/недоступен
-                    if parent_id is not None:
-                        self._upsert_dir_row(root_id, parent_id, name, path,
-                                             None, gen, now, read_ok=0)
-                    continue
-                read_ok = 1
-                entries = []
-                try:
-                    self.counters["fs_scandir"] += 1
-                    with os.scandir(path) as it:
-                        entries = list(it)
-                except OSError:
-                    read_ok = 0
-                did = self._upsert_dir_row(root_id, parent_id, name, path,
-                                           st, gen, now, read_ok=read_ok)
-                dirs_seen += 1
-                if not read_ok:
-                    self._exec_count(
-                        "UPDATE dirs SET raw_size=0, raw_files=0, raw_dirs=1, "
-                        "raw_nsig=?, raw_dsig=?, sig_version=?, read_ok=0, "
-                        "incomplete_count=1, updated_at=? WHERE id=?",
-                        (_sig([], False), _sig([], True), SIGNATURE_VERSION,
-                         time.time(), did))
+        def flush_metrics():
+            if not met:
+                return
+            self.counters["time_fs_stat"] += t_fs_stat
+            self.counters["time_fs_scandir"] += t_fs_scandir
+            self.counters["time_index_sql"] += t_index_sql
+            self.counters["time_walk_total"] += (
+                time.perf_counter() - walk_started)
+
+        walk_started = time.perf_counter() if met else 0.0
+        try:
+            while stack:
+                if cancel is not None and cancel():
+                    self._commit()
+                    raise IndexCancelled()
+                path, parent_id, name, phase, did = stack.pop()
+                if phase == "enter":
+                    self.counters["fs_stat"] += 1
+                    ts = time.perf_counter() if met else 0.0
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        # каталог исчез/недоступен
+                        if met:
+                            t_fs_stat += time.perf_counter() - ts
+                        if parent_id is not None:
+                            self._upsert_dir_row(root_id, parent_id, name,
+                                                 path, None, gen, now,
+                                                 read_ok=0)
+                        continue
+                    if met:
+                        t_fs_stat += time.perf_counter() - ts
+                    read_ok = 1
+                    child_dirs = []
+                    try:
+                        self.counters["fs_scandir"] += 1
+                        it = os.scandir(path)
+                    except OSError:
+                        read_ok = 0
+                        it = None
+                    t3 = time.perf_counter() if met else 0.0
+                    did = self._upsert_dir_row(root_id, parent_id, name, path,
+                                               st, gen, now, read_ok=read_ok)
+                    if met:
+                        t_index_sql += time.perf_counter() - t3
+                    dirs_seen += 1
+                    if read_ok:
+                        t_scan0 = time.perf_counter() if met else 0.0
+                        scan_stat = 0.0
+                        scan_sql = 0.0
+                        try:
+                            with it:
+                                entries_seen = 0
+                                for ent in it:
+                                    entries_seen += 1
+                                    if (entries_seen & 127) == 0:
+                                        emit_progress(path)
+                                    if move_engine.is_service_name(ent.name):
+                                        continue
+                                    try:
+                                        if ent.is_symlink():
+                                            continue
+                                        if ent.is_dir(follow_symlinks=False):
+                                            child_dirs.append(
+                                                (ent.path, did, ent.name))
+                                        elif ent.is_file(follow_symlinks=False):
+                                            self.counters["fs_stat"] += 1
+                                            t1 = (time.perf_counter()
+                                                  if met else 0.0)
+                                            info = ent.stat(follow_symlinks=False)
+                                            if met:
+                                                scan_stat += \
+                                                    time.perf_counter() - t1
+                                            t2 = (time.perf_counter()
+                                                  if met else 0.0)
+                                            self._upsert_file_row(
+                                                root_id, did, ent.name, ent.path,
+                                                info, gen, now)
+                                            if met:
+                                                scan_sql += \
+                                                    time.perf_counter() - t2
+                                            files_seen += 1
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            read_ok = 0
+                            self._exec_count(
+                                "UPDATE dirs SET read_ok=0 WHERE id=?", (did,))
+                        if met:
+                            scan_total = time.perf_counter() - t_scan0
+                            t_fs_stat += scan_stat
+                            t_fs_scandir += max(
+                                0.0, scan_total - scan_stat - scan_sql)
+                            t_index_sql += scan_sql
+                    if not read_ok:
+                        self._exec_count(
+                            "UPDATE dirs SET raw_size=0, raw_files=0, raw_dirs=1, "
+                            "raw_nsig=?, raw_dsig=?, sig_version=?, read_ok=0, "
+                            "incomplete_count=1, updated_at=? WHERE id=?",
+                            (_sig([], False), _sig([], True), SIGNATURE_VERSION,
+                             time.time(), did))
+                        self._maybe_commit(cancel)
+                        emit_progress(path)
+                        continue
+                    stack.append((path, parent_id, name, "exit", did))
+                    for cpath, cparent, cname in reversed(child_dirs):
+                        stack.append((cpath, cparent, cname, "enter", None))
                     self._maybe_commit(cancel)
                     emit_progress(path)
-                    continue
-                stack.append((path, parent_id, name, "exit", did))
-                child_dirs = []
-                entries_seen = 0
-                for ent in entries:
-                    entries_seen += 1
-                    if (entries_seen & 127) == 0:
-                        emit_progress(path)
-                    if move_engine.is_service_name(ent.name):
-                        continue
-                    try:
-                        if ent.is_symlink():
-                            continue
-                        if ent.is_dir(follow_symlinks=False):
-                            child_dirs.append((ent.path, did, ent.name))
-                        elif ent.is_file(follow_symlinks=False):
-                            self.counters["fs_stat"] += 1
-                            info = ent.stat(follow_symlinks=False)
-                            self._upsert_file_row(root_id, did, ent.name,
-                                                 ent.path, info, gen, now)
-                            files_seen += 1
-                    except OSError:
-                        continue
-                for cpath, cparent, cname in reversed(child_dirs):
-                    stack.append((cpath, cparent, cname, "enter", None))
-                self._maybe_commit(cancel)
-                emit_progress(path)
-            else:
-                self._recompute_raw_dir(did, gen=gen, now=time.time())
-                self._maybe_commit(cancel)
-                emit_progress(path)
-        self._commit()
-        emit_progress(start_path, force=True)
-        return files_seen, dirs_seen
+                else:
+                    self._recompute_raw_dir(did, gen=gen, now=time.time())
+                    self._maybe_commit(cancel)
+                    emit_progress(path)
+            self._commit()
+            emit_progress(start_path, force=True)
+            return files_seen, dirs_seen
+        finally:
+            flush_metrics()
 
     def _probe_volume(self, start_path, progress=None, cancel=None):
         """Короткий BFS-пробник для грубой оценки объёма нового источника.
@@ -891,25 +1161,28 @@ class V4Store:
             path, _depth = q.popleft()
             try:
                 self.counters["fs_scandir"] += 1
+                ts = time.perf_counter() if self._metrics_enabled else 0.0
                 with os.scandir(path) as it:
-                    entries = list(it)
+                    for ent in it:
+                        if move_engine.is_service_name(ent.name):
+                            continue
+                        try:
+                            if ent.is_symlink():
+                                continue
+                            if ent.is_dir(follow_symlinks=False):
+                                q.append((ent.path, _depth + 1))
+                                edges += 1
+                            elif ent.is_file(follow_symlinks=False):
+                                files += 1
+                        except OSError:
+                            continue
+                if self._metrics_enabled:
+                    self.counters["time_fs_scandir"] += \
+                        time.perf_counter() - ts
             except OSError:
                 scanned += 1
                 continue
             scanned += 1
-            for ent in entries:
-                if move_engine.is_service_name(ent.name):
-                    continue
-                try:
-                    if ent.is_symlink():
-                        continue
-                    if ent.is_dir(follow_symlinks=False):
-                        q.append((ent.path, _depth + 1))
-                        edges += 1
-                    elif ent.is_file(follow_symlinks=False):
-                        files += 1
-                except OSError:
-                    continue
             if progress:
                 now_m = time.monotonic()
                 if now_m - last_emit >= PROGRESS_EMIT_INTERVAL:
@@ -1012,6 +1285,7 @@ class V4Store:
             raise V4Error("корень не найден")
         now = time.time()
         gen = self._next_scan_gen()
+        scope_started = time.perf_counter() if self._metrics_enabled else 0.0
         self._exec_count(
             "UPDATE roots SET state='BUILDING', updated_at=? WHERE id=?",
             (now, root_id))
@@ -1130,6 +1404,10 @@ class V4Store:
             except sqlite3.Error:
                 pass
             raise
+        finally:
+            if self._metrics_enabled:
+                self.counters["time_index_total"] += (
+                    time.perf_counter() - scope_started)
 
     def index_root(self, root_id, progress=None, cancel=None):
         root = self._root_by_id(root_id)
@@ -1283,6 +1561,8 @@ class V4Store:
                       cancel=None):
         """Обёртка с записью index_jobs (прогресс/отмена/статус)."""
         now = time.time()
+        job_started = time.perf_counter()
+        counters_before = dict(self.counters)
         with self._lock:
             cur = self._exec_count(
                 "INSERT INTO index_jobs(kind, state, phase, created_at, "
@@ -1329,6 +1609,12 @@ class V4Store:
                     "UPDATE index_jobs SET state='done', finished_at=?, "
                     "updated_at=? WHERE id=?", (time.time(), time.time(), jid))
                 self._commit()
+                try:
+                    self._maybe_checkpoint(force=True)
+                except Exception as _ce:
+                    self._log("ВНИМАНИЕ: checkpoint после задания: %s" % _ce)
+            self._log_index_job_summary(kind, jid, job_started,
+                                        counters_before, res)
             return {"job_id": jid, "state": "done", "result": res}
         except IndexCancelled:
             with self._lock:
@@ -1336,6 +1622,9 @@ class V4Store:
                     "UPDATE index_jobs SET state='cancelled', finished_at=?, "
                     "updated_at=? WHERE id=?", (time.time(), time.time(), jid))
                 self._commit()
+            elapsed = time.perf_counter() - job_started
+            self._log("v4 job %s #%s отменено через %.1f с"
+                      % (kind, jid, elapsed))
             return {"job_id": jid, "state": "cancelled"}
         except Exception as e:
             with self._lock:
@@ -1345,6 +1634,33 @@ class V4Store:
                     (str(e), time.time(), time.time(), jid))
                 self._commit()
             raise
+
+    def _log_index_job_summary(self, kind, jid, started, before, res):
+        elapsed = time.perf_counter() - started
+
+        def delta(key):
+            return self.counters.get(key, 0) - before.get(key, 0)
+
+        files = dirs = 0
+        if isinstance(res, dict):
+            if "files_seen" in res:
+                files = int(res.get("files_seen") or 0)
+                dirs = int(res.get("dirs_seen") or 0)
+            for part in (res.get("results") or []):
+                if isinstance(part, dict):
+                    files += int(part.get("files_seen") or 0)
+                    dirs += int(part.get("dirs_seen") or 0)
+        self._log(
+            "v4 job %s #%s: %.1f с, файлов=%d, каталогов=%d, "
+            "SQL записи=%.2f с / чтение=%.2f с / commit=%.2f с, "
+            "подписи=%.2f с, fs stat=%.2f с / scandir=%.2f с, "
+            "commits=%d, RSS=%s МБ, WAL=%.1f МБ"
+            % (kind, jid, elapsed, files, dirs,
+               delta("time_sql_write"), delta("time_sql_read"),
+               delta("time_sql_commit"), delta("time_signatures"),
+               delta("time_fs_stat"), delta("time_fs_scandir"),
+               int(delta("sql_commits")), _rss_mb(),
+               self.wal_size() / (1024.0 * 1024.0)))
 
     # ------------------------------------------------------------------
     # поиск этапа 1 (базовая SQL-группировка по v4-индексу)
@@ -1539,6 +1855,48 @@ class V4Store:
                     "UPDATE search_groups SET member_count=?, updated_at=? "
                     "WHERE id=?", (n, time.time(), gid))
 
+    def _groups_remove_many(self, obj_type, ids):
+        """Пакетное удаление объектов из групп (для move/удаления поддерева).
+
+        Вместо SELECT/UPDATE на каждый объект — выборка участий и удаление
+        пачками с агрегированным пересчётом member_count групп.
+        """
+        if not self._groups_ready():
+            return
+        ids = sorted({int(x) for x in ids})
+        if not ids:
+            return
+        counts = defaultdict(int)
+        for start in range(0, len(ids), 400):
+            chunk = ids[start:start + 400]
+            q = ",".join("?" * len(chunk))
+            rows = self.conn.execute(
+                "SELECT group_id, object_id FROM search_members "
+                "WHERE object_type=? AND object_id IN (" + q + ")",
+                (obj_type,) + tuple(chunk)).fetchall()
+            self.counters["rows_read"] += len(rows)
+            for gid, _oid in rows:
+                counts[gid] += 1
+            self._exec_count(
+                "DELETE FROM search_members WHERE object_type=? AND "
+                "object_id IN (" + q + ")", (obj_type,) + tuple(chunk))
+        for gid, dec in counts.items():
+            r = self.conn.execute(
+                "SELECT member_count FROM search_groups WHERE id=?",
+                (gid,)).fetchone()
+            if not r:
+                continue
+            n = int(r[0]) - int(dec)
+            if n < 2:
+                self._exec_count(
+                    "DELETE FROM search_members WHERE group_id=?", (gid,))
+                self._exec_count(
+                    "DELETE FROM search_groups WHERE id=?", (gid,))
+            else:
+                self._exec_count(
+                    "UPDATE search_groups SET member_count=?, updated_at=? "
+                    "WHERE id=?", (n, time.time(), gid))
+
     def _groups_remove_object(self, obj_type, obj_id, size=None, name=None,
                               mtime_sec=None):
         self._groups_remove_by_id(obj_type, obj_id)
@@ -1645,16 +2003,16 @@ class V4Store:
                                     nsig=r[3], dsig=r[4])
 
     def build_search_groups(self, mode=None, progress=None, cancel=None):
-        """Построить подготовленные группы по уже готовому индексу БЕЗ
-        обхода NAS. Вызывать как явную задачу (этап 2)."""
+        """Построить подготовленные группы по готовому индексу БЕЗ обхода
+        NAS. Потоковое чтение/пакетная запись: не держит в памяти список
+        всех групп и участников (важно на масштабе миллионов файлов)."""
         with self._lock:
             modes = [MODE_F1, MODE_F2, MODE_D1, MODE_D2, MODE_D3, MODE_D4]
             if mode is not None:
                 modes = [int(mode)]
-            # перед пересборкой снять готовность, чтобы инкрементальные
-            # хуки не мешали массовому построению
             self._set_meta("groups_ready", "0")
             self._commit()
+            t_groups = time.perf_counter() if self._metrics_enabled else 0.0
             total_groups = 0
             for mi, m in enumerate(modes):
                 if cancel is not None and cancel():
@@ -1670,109 +2028,202 @@ class V4Store:
                     "DELETE FROM search_members WHERE group_id IN "
                     "(SELECT id FROM search_groups WHERE mode=?)", (m,))
                 self._exec_count("DELETE FROM search_groups WHERE mode=?", (m,))
-                if obj_type == "f":
-                    if m == MODE_F1:
-                        rows = self.conn.execute(
-                            "SELECT size, name, COUNT(*) FROM files "
-                            "GROUP BY size, name HAVING COUNT(*) >= 2"
-                        ).fetchall()
-                    else:
-                        rows = self.conn.execute(
-                            "SELECT size, name, mtime_sec, COUNT(*) FROM files "
-                            "GROUP BY size, name, mtime_sec HAVING COUNT(*) >= 2"
-                        ).fetchall()
+                self._commit()
+                if m == MODE_F1:
+                    sql = (
+                        "SELECT f.size, f.name, NULL, f.id, f.root_id "
+                        "FROM files f JOIN (SELECT size, name FROM files "
+                        "GROUP BY size, name HAVING COUNT(*) >= 2) g "
+                        "ON f.size=g.size AND f.name=g.name "
+                        "ORDER BY f.size, f.name, f.id")
+                    count_sql = (
+                        "SELECT COUNT(*) FROM (SELECT size, name FROM files "
+                        "GROUP BY size, name HAVING COUNT(*) >= 2)")
+                elif m == MODE_F2:
+                    sql = (
+                        "SELECT f.size, f.name, f.mtime_sec, f.id, f.root_id "
+                        "FROM files f JOIN (SELECT size, name, mtime_sec "
+                        "FROM files GROUP BY size, name, mtime_sec "
+                        "HAVING COUNT(*) >= 2) g ON f.size=g.size "
+                        "AND f.name=g.name AND f.mtime_sec=g.mtime_sec "
+                        "ORDER BY f.size, f.name, f.mtime_sec, f.id")
+                    count_sql = (
+                        "SELECT COUNT(*) FROM (SELECT size, name, mtime_sec "
+                        "FROM files GROUP BY size, name, mtime_sec "
+                        "HAVING COUNT(*) >= 2)")
+                elif m == MODE_D1:
+                    sql = (
+                        "SELECT d.raw_size, d.name, NULL, d.id, d.root_id "
+                        "FROM dirs d JOIN (SELECT raw_size, name FROM dirs "
+                        "GROUP BY raw_size, name HAVING COUNT(*) >= 2) g "
+                        "ON d.raw_size=g.raw_size AND d.name=g.name "
+                        "ORDER BY d.raw_size, d.name, d.id")
+                    count_sql = (
+                        "SELECT COUNT(*) FROM (SELECT raw_size, name FROM dirs "
+                        "GROUP BY raw_size, name HAVING COUNT(*) >= 2)")
+                elif m == MODE_D2:
+                    sql = (
+                        "SELECT d.raw_size, d.name, d.raw_dsig, d.id, d.root_id "
+                        "FROM dirs d JOIN (SELECT raw_size, name, raw_dsig "
+                        "FROM dirs WHERE raw_dsig IS NOT NULL GROUP BY "
+                        "raw_size, name, raw_dsig HAVING COUNT(*) >= 2) g "
+                        "ON d.raw_size=g.raw_size AND d.name=g.name "
+                        "AND d.raw_dsig=g.raw_dsig "
+                        "ORDER BY d.raw_size, d.name, d.raw_dsig, d.id")
+                    count_sql = (
+                        "SELECT COUNT(*) FROM (SELECT raw_size, name, raw_dsig "
+                        "FROM dirs WHERE raw_dsig IS NOT NULL GROUP BY "
+                        "raw_size, name, raw_dsig HAVING COUNT(*) >= 2)")
+                elif m == MODE_D3:
+                    sql = (
+                        "SELECT d.raw_size, NULL, d.raw_nsig, d.id, d.root_id "
+                        "FROM dirs d JOIN (SELECT raw_size, raw_nsig FROM dirs "
+                        "WHERE raw_nsig IS NOT NULL GROUP BY raw_size, raw_nsig "
+                        "HAVING COUNT(*) >= 2) g ON d.raw_size=g.raw_size "
+                        "AND d.raw_nsig=g.raw_nsig "
+                        "ORDER BY d.raw_size, d.raw_nsig, d.id")
+                    count_sql = (
+                        "SELECT COUNT(*) FROM (SELECT raw_size, raw_nsig "
+                        "FROM dirs WHERE raw_nsig IS NOT NULL GROUP BY "
+                        "raw_size, raw_nsig HAVING COUNT(*) >= 2)")
                 else:
-                    if m == MODE_D1:
-                        rows = self.conn.execute(
-                            "SELECT raw_size, name, COUNT(*) FROM dirs "
-                            "GROUP BY raw_size, name HAVING COUNT(*) >= 2"
-                        ).fetchall()
-                    elif m == MODE_D2:
-                        rows = self.conn.execute(
-                            "SELECT raw_size, name, raw_dsig, COUNT(*) FROM dirs "
-                            "WHERE raw_dsig IS NOT NULL GROUP BY raw_size, name, "
-                            "raw_dsig HAVING COUNT(*) >= 2").fetchall()
-                    elif m == MODE_D3:
-                        rows = self.conn.execute(
-                            "SELECT raw_size, raw_nsig, COUNT(*) FROM dirs "
-                            "WHERE raw_nsig IS NOT NULL GROUP BY raw_size, "
-                            "raw_nsig HAVING COUNT(*) >= 2").fetchall()
+                    sql = (
+                        "SELECT d.raw_size, NULL, d.raw_dsig, d.id, d.root_id "
+                        "FROM dirs d JOIN (SELECT raw_size, raw_dsig FROM dirs "
+                        "WHERE raw_dsig IS NOT NULL GROUP BY raw_size, raw_dsig "
+                        "HAVING COUNT(*) >= 2) g ON d.raw_size=g.raw_size "
+                        "AND d.raw_dsig=g.raw_dsig "
+                        "ORDER BY d.raw_size, d.raw_dsig, d.id")
+                    count_sql = (
+                        "SELECT COUNT(*) FROM (SELECT raw_size, raw_dsig "
+                        "FROM dirs WHERE raw_dsig IS NOT NULL GROUP BY "
+                        "raw_size, raw_dsig HAVING COUNT(*) >= 2)")
+                tc = time.perf_counter() if self._metrics_enabled else 0.0
+                groups_total_mode = int(
+                    self.conn.execute(count_sql).fetchone()[0] or 0)
+                if self._metrics_enabled:
+                    self.counters["time_sql_read"] += \
+                        time.perf_counter() - tc
+                self.counters["rows_read"] += 1
+                cur = self.conn.execute(sql)
+                cur_key = None
+                cur_gid = None
+                cur_size = 0
+                cur_count = 0
+                member_buf = []
+                rows_in_mode = 0
+                groups_in_mode = 0
+                last_emit = 0.0
+
+                def flush_members():
+                    if member_buf:
+                        self._exec_many_count(
+                            "INSERT OR IGNORE INTO search_members(group_id, "
+                            "object_type, object_id, root_id) "
+                            "VALUES (?,?,?,?)", member_buf)
+                        member_buf.clear()
+
+                def close_group():
+                    nonlocal cur_gid, cur_count, cur_key, total_groups
+                    nonlocal groups_in_mode
+                    if cur_gid is None:
+                        return
+                    flush_members()
+                    if cur_count >= 2:
+                        self._exec_count(
+                            "UPDATE search_groups SET member_count=?, "
+                            "updated_at=? WHERE id=?",
+                            (cur_count, time.time(), cur_gid))
+                        total_groups += 1
+                        groups_in_mode += 1
                     else:
-                        rows = self.conn.execute(
-                            "SELECT raw_size, raw_dsig, COUNT(*) FROM dirs "
-                            "WHERE raw_dsig IS NOT NULL GROUP BY raw_size, "
-                            "raw_dsig HAVING COUNT(*) >= 2").fetchall()
-                rows_total = max(1, len(rows))
-                last_sub_emit = 0.0
-                for row_i, row in enumerate(rows):
-                    if cancel is not None and cancel():
-                        raise IndexCancelled()
-                    if progress and (row_i & 127) == 0:
+                        self._exec_count(
+                            "DELETE FROM search_members WHERE group_id=?",
+                            (cur_gid,))
+                        self._exec_count(
+                            "DELETE FROM search_groups WHERE id=?", (cur_gid,))
+                    cur_gid = None
+                    cur_count = 0
+                    cur_key = None
+
+                row_checks = 0
+                while True:
+                    tf = time.perf_counter() if self._metrics_enabled else 0.0
+                    chunk = cur.fetchmany(1000)
+                    if self._metrics_enabled:
+                        self.counters["time_sql_read"] += \
+                            time.perf_counter() - tf
+                    if not chunk:
+                        break
+                    rows_in_mode += len(chunk)
+                    if self._metrics_enabled:
+                        self.counters["rows_read"] += len(chunk)
+                    for row in chunk:
+                        row_checks += 1
+                        if (cancel is not None and
+                                (row_checks & 4095) == 0 and cancel()):
+                            close_group()
+                            self._commit()
+                            raise IndexCancelled()
+                        size, name, extra, oid, root_id = row
+                        size = int(size or 0)
+                        if m == MODE_F1:
+                            key = (size, name)
+                        elif m == MODE_F2:
+                            key = (size, name, int(extra or 0))
+                        elif m == MODE_D1:
+                            key = (size, name)
+                        elif m == MODE_D2:
+                            key = (size, name, bytes(extra or b""))
+                        else:
+                            key = (size, bytes(extra or b""))
+                        if key != cur_key:
+                            close_group()
+                            cur_key = key
+                            cur_size = size
+                            if m == MODE_F1:
+                                ckey = self._file_key(m, size, name, 0)
+                            elif m == MODE_F2:
+                                ckey = self._file_key(m, size, name, extra)
+                            elif m == MODE_D1:
+                                ckey = self._dir_key(m, name, size, None, None)
+                            elif m == MODE_D2:
+                                ckey = self._dir_key(m, name, size, None, extra)
+                            elif m == MODE_D3:
+                                ckey = self._dir_key(m, "", size, extra, None)
+                            else:
+                                ckey = self._dir_key(m, "", size, None, extra)
+                            ins = self._exec_count(
+                                "INSERT INTO search_groups(mode, size, "
+                                "comparison_key, member_count, updated_at) "
+                                "VALUES (?,?,?,?,?)",
+                                (m, cur_size, sqlite3.Binary(ckey), 0,
+                                 time.time()))
+                            cur_gid = ins.lastrowid
+                            cur_count = 0
+                        member_buf.append((cur_gid, obj_type, int(oid),
+                                           int(root_id or 0)))
+                        cur_count += 1
+                        if len(member_buf) >= 1000:
+                            flush_members()
+                    if progress:
                         now_m = time.monotonic()
-                        if now_m - last_sub_emit >= PROGRESS_EMIT_INTERVAL:
-                            last_sub_emit = now_m
-                            frac = min(0.99, row_i / rows_total)
+                        if now_m - last_emit >= PROGRESS_EMIT_INTERVAL:
+                            last_emit = now_m
                             progress({
                                 "phase": "groups", "unit": "modes",
-                                "message": "%s: групп %d из %d (режим %d из %d)"
-                                           % (label, row_i, len(rows),
-                                              mi + 1, len(modes)),
-                                "total": len(modes), "done": mi + frac})
-                    if m == MODE_F1:
-                        size, name, cnt = row
-                        key = self._file_key(m, size, name, 0)
-                        members = self.conn.execute(
-                            "SELECT id, root_id FROM files WHERE size=? AND name=?",
-                            (size, name)).fetchall()
-                    elif m == MODE_F2:
-                        size, name, mt, cnt = row
-                        key = self._file_key(m, size, name, mt)
-                        members = self.conn.execute(
-                            "SELECT id, root_id FROM files WHERE size=? AND "
-                            "name=? AND mtime_sec=?", (size, name, mt)).fetchall()
-                    elif m == MODE_D1:
-                        size, name, cnt = row
-                        key = self._dir_key(m, name, size, None, None)
-                        members = self.conn.execute(
-                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
-                            "name=?", (size, name)).fetchall()
-                    elif m == MODE_D2:
-                        size, name, sig, cnt = row
-                        key = self._dir_key(m, name, size, None, sig)
-                        members = self.conn.execute(
-                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
-                            "name=? AND raw_dsig=?", (size, name,
-                                                      sqlite3.Binary(sig))).fetchall()
-                    elif m == MODE_D3:
-                        size, sig, cnt = row
-                        key = self._dir_key(m, "", size, sig, None)
-                        members = self.conn.execute(
-                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
-                            "raw_nsig=?", (size, sqlite3.Binary(sig))).fetchall()
-                    else:
-                        size, sig, cnt = row
-                        key = self._dir_key(m, "", size, None, sig)
-                        members = self.conn.execute(
-                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
-                            "raw_dsig=?", (size, sqlite3.Binary(sig))).fetchall()
-                    if len(members) < 2:
-                        continue
-                    cur = self._exec_count(
-                        "INSERT INTO search_groups(mode, size, comparison_key, "
-                        "member_count, updated_at) VALUES (?,?,?,?,?)",
-                        (m, int(size), sqlite3.Binary(key), len(members),
-                         time.time()))
-                    gid = cur.lastrowid
-                    for oid, oroot in members:
-                        self._exec_count(
-                            "INSERT OR IGNORE INTO search_members(group_id, "
-                            "object_type, object_id, root_id) VALUES (?,?,?,?)",
-                            (gid, obj_type, oid, oroot))
-                    total_groups += 1
-                    if total_groups % 200 == 0:
-                        self._commit()
-                        if cancel is not None and cancel():
-                            raise IndexCancelled()
+                                "message": "%s: групп %d из %d, строк %d "
+                                           "(режим %d из %d)"
+                                           % (label, groups_in_mode,
+                                              groups_total_mode,
+                                              rows_in_mode, mi + 1,
+                                              len(modes)),
+                                "total": len(modes),
+                                "done": mi + min(
+                                    0.99, groups_in_mode /
+                                    max(1, groups_total_mode))})
+                    self._maybe_commit(cancel)
+                close_group()
                 self._commit()
                 if progress:
                     progress({"phase": "groups", "unit": "modes",
@@ -1785,6 +2236,13 @@ class V4Store:
             self._set_meta("groups_built_scope_generation",
                            self.scope_generation())
             self._commit()
+            try:
+                self._maybe_checkpoint(force=True)
+            except Exception as _ce:
+                self._log("ВНИМАНИЕ: checkpoint после групп: %s" % _ce)
+            if self._metrics_enabled:
+                self.counters["time_groups"] += time.perf_counter() - t_groups
+                self.counters["groups_built"] += total_groups
             return {"groups": total_groups, "modes": modes}
 
     # ---- поисковые сессии и постраничная выдача ----
@@ -1850,11 +2308,15 @@ class V4Store:
             return h[5]
         st = os.stat(norm, follow_symlinks=False)
         fp = (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino)
-        if fp != (r[1], r[2], r[3], r[5], r[4]):
+        if fp != (r[1], r[2], r[3], r[4], r[5]):
             # метаданные индекса устарели: фиксируем и считаем заново
             self.upsert_file(norm, os.path.basename(norm), fp[0], int(st.st_mtime),
                              fp[1], time.time(), fp[2], fp[4], fp[3])
+        self.counters["fs_open"] += 1
+        th = time.perf_counter() if self._metrics_enabled else 0.0
         val = move_engine.sample3_hash(norm, int(mb) * 1024 * 1024)
+        if self._metrics_enabled:
+            self.counters["time_hash"] += time.perf_counter() - th
         r2 = self.conn.execute(
             "SELECT id, size, mtime_ns, ctime_ns, dev, ino FROM files "
             "WHERE path = ?", (norm,)).fetchone()
@@ -1868,8 +2330,10 @@ class V4Store:
                 "dev=excluded.dev, ino=excluded.ino, hash=excluded.hash, "
                 "updated_at=excluded.updated_at",
                 (r2[0], "sample3-v1", int(mb), r2[1], r2[2], r2[3],
-                 r2[5], r2[4], val, time.time()))
-            self._commit()
+                 r2[4], r2[5], val, time.time()))
+            # кэш хэшей — производные данные: коммитим пакетно, а не на
+            # каждый файл (на HDD/сети это главный источник пауз)
+            self._maybe_commit()
         return val
 
     def _dir_hash_cached(self, path, mb, excluded_fn):
@@ -1917,7 +2381,8 @@ class V4Store:
             "hash_mb) DO UPDATE SET hash=excluded.hash, "
             "updated_at=excluded.updated_at",
             (r[0], "sample3-v1", int(mb), val, time.time()))
-        self._commit()
+        self._dir_hashes_exist = True
+        self._maybe_commit()
         return val
 
     def _hash_members(self, kind, members, params, excluded_fn):
@@ -2017,7 +2482,9 @@ class V4Store:
             mode = MODE_F2 if use_date else MODE_F1
             members_sql = ("SELECT f.path, f.size, f.mtime_sec, f.ino, f.dev "
                            "FROM search_members sm JOIN files f ON f.id=sm.object_id "
-                           "WHERE sm.group_id = ? AND sm.object_type='f'")
+                           "WHERE sm.group_id = ? AND sm.object_type='f' "
+                           "AND sm.root_id IN (SELECT root_id FROM sources "
+                           "WHERE active=1)")
             override_keys = set()
             override_groups = []
         else:
@@ -2031,7 +2498,9 @@ class V4Store:
                            "d.mtime_sec, d.id, o.dir_id "
                            "FROM search_members sm JOIN dirs d ON d.id=sm.object_id "
                            "LEFT JOIN dir_overrides o ON o.dir_id=d.id "
-                           "WHERE sm.group_id = ? AND sm.object_type='d'")
+                           "WHERE sm.group_id = ? AND sm.object_type='d' "
+                           "AND sm.root_id IN (SELECT root_id FROM sources "
+                           "WHERE active=1)")
             has_ov = bool(self.conn.execute(
                 "SELECT 1 FROM dir_overrides LIMIT 1").fetchone())
             override_groups = (self._override_dir_groups(mode, params, visible)
@@ -2117,6 +2586,7 @@ class V4Store:
                 if kind == "dir" and bytes(ckey) in override_keys:
                     continue
                 mem = self.conn.execute(members_sql, (gid,)).fetchall()
+                self.counters["rows_read"] += len(mem)
                 if kind == "file":
                     arr = []
                     for path, fsize, mt, ino, dev in mem:
@@ -2226,7 +2696,15 @@ class V4Store:
                 "completed_at=excluded.completed_at",
                 (search_id, "done", json.dumps(summary, ensure_ascii=False),
                  int(total_groups), time.time()))
+            self._exec_count(
+                "UPDATE searches SET state='verified', totals_state='pending', "
+                "totals=NULL, updated_at=? WHERE id=?",
+                (time.time(), search_id))
             self._commit()
+            try:
+                self._maybe_checkpoint(force=True)
+            except Exception as _ce:
+                self._log("ВНИМАНИЕ: checkpoint после операции: %s" % _ce)
 
     def verified_meta(self, search_id):
         with self._lock:
@@ -2303,6 +2781,7 @@ class V4Store:
                     "SELECT f.path, f.size, f.mtime_sec, f.ino, f.dev "
                     "FROM search_members sm JOIN files f ON f.id=sm.object_id "
                     "WHERE sm.group_id=? AND sm.object_type='f'", (gid,)).fetchall()
+                self.counters["rows_read"] += len(mem)
                 members = []
                 for path, fsize, mt, ino, dev in mem:
                     if not visible(path):
@@ -2336,6 +2815,7 @@ class V4Store:
                     "d.id=sm.object_id LEFT JOIN dir_overrides o ON "
                     "o.dir_id=d.id WHERE sm.group_id=? AND sm.object_type='d'",
                     (gid,)).fetchall()
+                self.counters["rows_read"] += len(mem)
                 members = []
                 for path, esize, efiles, mt, ov in mem:
                     if ov is not None or not visible(path):
@@ -2396,6 +2876,9 @@ class V4Store:
             return {"members": part, "count": total, "has_more": has_more,
                     "next_cursor": str(off + limit) if has_more else None}
         kind, members = self._resolve_group_members(s, group_id)
+        with self._lock:
+            if self._pending_writes:
+                self._commit()
         total = len(members)
         part = members[off:off + limit]
         if kind == "file":
@@ -2409,6 +2892,7 @@ class V4Store:
 
     def search_page(self, search_id, cursor=None, limit=50, allow_stale=False,
                     full_members=False):
+        t0 = time.perf_counter() if self._metrics_enabled else 0.0
         s = self.get_search(search_id)
         if not s:
             raise V4Error("поиск не найден")
@@ -2420,16 +2904,135 @@ class V4Store:
         limit = max(1, min(int(limit), 200))
         vm = self.verified_meta(search_id)
         if vm and vm["state"] == "done":
-            return self._verified_page(search_id, s["kind"], cursor, limit,
+            page = self._verified_page(search_id, s["kind"], cursor, limit,
                                        full_members)
-        if not self._groups_ready():
-            raise V4Error("подготовленные группы не построены — выполните "
-                          "построение групп")
-        page = self._page_prepared(s["kind"], params, cursor, limit)
-        if not full_members:
-            page["groups"] = [self._slice_group(g, s["kind"], False)
-                              for g in page["groups"]]
+        else:
+            if not self._groups_ready():
+                raise V4Error("подготовленные группы не построены — выполните "
+                              "построение групп")
+            page = self._page_prepared(s["kind"], params, cursor, limit)
+            if not full_members:
+                page["groups"] = [self._slice_group(g, s["kind"], False)
+                                  for g in page["groups"]]
+        with self._lock:
+            if self._pending_writes:
+                self._commit()
+        if self._metrics_enabled:
+            self.counters["time_search"] += time.perf_counter() - t0
+            self.counters["search_pages"] += 1
         return page
+
+    def search_totals(self, search_id):
+        """Точные итоги поиска с кэшированием в searches.totals.
+
+        Повторный запрос итогов не перечитывает весь результат; при
+        изменении данных/области или после verify кэш сбрасывается.
+        """
+        t0 = time.perf_counter() if self._metrics_enabled else 0.0
+        s = self.get_search(search_id)
+        if not s:
+            raise V4Error("поиск не найден")
+        if (s["data_generation"] != self.data_generation() or
+                s["scope_generation"] != self.scope_generation()):
+            raise V4Error("результат поиска устарел — выполните поиск заново")
+        if s["totals_state"] == "done" and isinstance(s["totals"], dict):
+            if self._metrics_enabled:
+                self.counters["time_search"] += time.perf_counter() - t0
+                self.counters["search_totals_cached"] = \
+                    self.counters.get("search_totals_cached", 0) + 1
+            return s["totals"]
+        out = self._search_totals_fast(s)
+        if out is None:
+            total_groups = 0
+            files_total = 0
+            dirs_total = 0
+            wasted = 0
+            cursor = None
+            while True:
+                page = self.search_page(search_id, cursor=cursor, limit=200)
+                for g in page["groups"]:
+                    total_groups += 1
+                    if "files" in g:
+                        files_total += g["count"]
+                        wasted += g["size"] * max(0, g["count"] - 1)
+                    else:
+                        dirs_total += g["count"]
+                if not page["has_more"]:
+                    break
+                cursor = page["next_cursor"]
+            out = {"groups": total_groups, "files_total": files_total,
+                   "dirs_total": dirs_total, "wasted_bytes": wasted}
+        with self._lock:
+            self._exec_count(
+                "UPDATE searches SET totals_state='done', totals=?, "
+                "updated_at=? WHERE id=?",
+                (json.dumps(out, ensure_ascii=False), time.time(), search_id))
+            self._commit()
+        if self._metrics_enabled:
+            self.counters["search_totals_computed"] += 1
+            self.counters["time_search"] += time.perf_counter() - t0
+            self.counters["time_search_totals"] = self.counters.get(
+                "time_search_totals", 0.0) + (time.perf_counter() - t0)
+        return out
+
+    def _search_totals_fast(self, s):
+        """Итоги без обхода всех групп, когда видимость тривиальна.
+
+        Быстрый путь допустим только при полном покрытии активными
+        источниками всех корней, отсутствии исключений/override и без
+        хэширования; иначе используется потоковый обход search_page.
+        """
+        sid = s["id"]
+        kind = s["kind"]
+        vm = self.verified_meta(sid)
+        if vm and vm["state"] == "done" and isinstance(vm.get("summary"), dict):
+            sm = vm["summary"]
+            return {
+                "groups": int(sm.get("group_count") or 0),
+                "files_total": int(sm.get("files_total") or 0),
+                "dirs_total": int(sm.get("dirs_total") or 0),
+                "wasted_bytes": int(sm.get("wasted_bytes") or 0),
+            }
+        params = s["params"]
+        if params.get("use_hash"):
+            return None
+        if self.list_exclusions():
+            return None
+        with self._lock:
+            roots = {r["path"] for r in self.list_roots()}
+            active_sources = {x["path"] for x in
+                              self.list_sources(active_only=True)}
+            if not roots or active_sources != roots:
+                return None
+            if kind == "dir":
+                if self.conn.execute(
+                        "SELECT 1 FROM dir_overrides LIMIT 1").fetchone():
+                    return None
+                mode = (MODE_D4 if params.get("use_date") else MODE_D3) \
+                    if params.get("ignore_names") else \
+                    (MODE_D2 if params.get("use_date") else MODE_D1)
+            else:
+                mode = MODE_F2 if params.get("use_date") else MODE_F1
+            min_bytes = int(float(params.get("min_size_mb", 0)) *
+                            1024 * 1024)
+            if kind == "file":
+                r = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(member_count), 0), "
+                    "COALESCE(SUM(size * (member_count - 1)), 0) "
+                    "FROM search_groups WHERE mode=? AND size > ?",
+                    (mode, min_bytes)).fetchone()
+                return {"groups": int(r[0] or 0),
+                        "files_total": int(r[1] or 0),
+                        "dirs_total": 0,
+                        "wasted_bytes": int(r[2] or 0)}
+            r = self.conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(member_count), 0) "
+                "FROM search_groups WHERE mode=? AND size > ?",
+                (mode, min_bytes)).fetchone()
+            return {"groups": int(r[0] or 0),
+                    "files_total": 0,
+                    "dirs_total": int(r[1] or 0),
+                    "wasted_bytes": 0}
 
     def groups_status(self):
         with self._lock:
@@ -2620,77 +3223,101 @@ class V4Store:
 
     def apply_removed_paths(self, items, now=None):
         """Точечно удалить перемещённые объекты после move и обновить
-        иерархические подписи/активное представление (без обхода NAS)."""
+        иерархические подписи/активное представление (без обхода NAS).
+
+        Пакетная обработка: 10 000 файлов из папки — несколько запросов на
+        выборку/удаление и один пересчёт общего предка, а не 10 000 цепочек
+        предков и одиночных UPDATE групп.
+        """
         now = now or time.time()
         with self._lock:
             ancestors = set()
+            file_ids = set()
+            dir_ids = set()
+
+            def add_ancestors(parent_id):
+                cur = parent_id
+                while cur and cur not in ancestors:
+                    ancestors.add(cur)
+                    pr = self.conn.execute(
+                        "SELECT parent_id FROM dirs WHERE id = ?",
+                        (cur,)).fetchone()
+                    cur = pr[0] if pr else None
+
+            def chunks(seq, n=400):
+                seq = list(seq)
+                for i in range(0, len(seq), n):
+                    yield seq[i:i + n]
+
+            file_paths = []
             for path, kind in items:
                 norm = normalize_path(path)
                 if kind == "dir":
                     row = self.conn.execute(
-                        "SELECT id, root_id, parent_id FROM dirs WHERE path = ?",
+                        "SELECT id, parent_id FROM dirs WHERE path = ?",
                         (norm,)).fetchone()
                     if not row:
                         continue
-                    sub_ids = [r[0] for r in self.conn.execute(
-                        "SELECT id FROM dirs WHERE path = ? OR (path >= ? AND path < ?)",
-                        (norm, norm + "/", norm + "0")).fetchall()]
-                    for sid_ in sub_ids:
-                        self._groups_remove_by_id("d", sid_)
-                    # файлы поддерева
-                    for (fid_,) in self.conn.execute(
-                            "SELECT id FROM files WHERE path = ? OR "
-                            "(path >= ? AND path < ?)",
-                            (norm, norm + "/", norm + "0")).fetchall():
-                        self._groups_remove_by_id("f", fid_)
-                    cur = row[2]
-                    while cur:
-                        ancestors.add(cur)
-                        pr = self.conn.execute(
-                            "SELECT parent_id FROM dirs WHERE id = ?",
-                            (cur,)).fetchone()
-                        cur = pr[0] if pr else None
                     clause, args = _path_range_sql("path", norm)
-                    self._exec_count(
-                        "DELETE FROM file_hashes WHERE file_id IN "
-                        "(SELECT id FROM files WHERE " + clause + ")",
-                        tuple(args))
-                    self._exec_count(
-                        "DELETE FROM dir_hashes WHERE dir_id IN "
-                        "(SELECT id FROM dirs WHERE " + clause + ")",
-                        tuple(args))
-                    self._exec_count(
-                        "DELETE FROM files WHERE " + clause, tuple(args))
-                    self._exec_count(
-                        "DELETE FROM dirs WHERE " + clause, tuple(args))
+                    sub_dirs = [r[0] for r in self.conn.execute(
+                        "SELECT id FROM dirs WHERE " + clause,
+                        tuple(args)).fetchall()]
+                    sub_files = [r[0] for r in self.conn.execute(
+                        "SELECT id FROM files WHERE " + clause,
+                        tuple(args)).fetchall()]
+                    dir_ids.update(sub_dirs)
+                    file_ids.update(sub_files)
+                    add_ancestors(row[1])
                 else:
-                    row = self.conn.execute(
-                        "SELECT f.id, f.parent_id FROM files f WHERE f.path = ?",
-                        (norm,)).fetchone()
-                    if not row:
-                        continue
-                    self._groups_remove_by_id("f", row[0])
-                    cur = row[1]
-                    while cur:
-                        ancestors.add(cur)
-                        pr = self.conn.execute(
-                            "SELECT parent_id FROM dirs WHERE id = ?",
-                            (cur,)).fetchone()
-                        cur = pr[0] if pr else None
-                    self._exec_count(
-                        "DELETE FROM file_hashes WHERE file_id = ?", (row[0],))
-                    self._exec_count(
-                        "DELETE FROM files WHERE id = ?", (row[0],))
-            # снизу вверх пересчитать затронутых предков
-            def depth(did):
-                r = self.conn.execute(
-                    "SELECT path FROM dirs WHERE id = ?", (did,)).fetchone()
-                return r[0].count("/") if r else 0
-            for did in sorted(ancestors, key=depth, reverse=True):
+                    file_paths.append(norm)
+            for chunk in chunks(file_paths):
+                q = ",".join("?" * len(chunk))
+                rows = self.conn.execute(
+                    "SELECT id, parent_id FROM files WHERE path IN (" + q + ")",
+                    tuple(chunk)).fetchall()
+                self.counters["rows_read"] += len(rows)
+                for fid, pid in rows:
+                    file_ids.add(fid)
+                    add_ancestors(pid)
+            if not file_ids and not dir_ids:
+                return
+            self._groups_remove_many("f", file_ids)
+            self._groups_remove_many("d", dir_ids)
+            for chunk in chunks(file_ids):
+                q = ",".join("?" * len(chunk))
+                args = tuple(chunk)
+                self._exec_count(
+                    "DELETE FROM file_hashes WHERE file_id IN (" + q + ")",
+                    args)
+                self._exec_count(
+                    "DELETE FROM files WHERE id IN (" + q + ")", args)
+            for chunk in chunks(dir_ids):
+                q = ",".join("?" * len(chunk))
+                args = tuple(chunk)
+                self._exec_count(
+                    "DELETE FROM dir_hashes WHERE dir_id IN (" + q + ")",
+                    args)
+                self._exec_count(
+                    "DELETE FROM dirs WHERE id IN (" + q + ")", args)
+            ancestors -= dir_ids
+            path_by_id = {}
+            anc_ids = sorted(ancestors)
+            for chunk in chunks(anc_ids):
+                q = ",".join("?" * len(chunk))
+                for did, dpath in self.conn.execute(
+                        "SELECT id, path FROM dirs WHERE id IN (" + q + ")",
+                        tuple(chunk)).fetchall():
+                    path_by_id[did] = dpath
+            for did in sorted(path_by_id, reverse=True,
+                              key=lambda x: path_by_id[x].count("/")):
                 self._recompute_raw_dir(did, gen=None, now=now)
             self._recompute_overrides_locked()
             self._bump_data_generation()
             self._commit()
+            try:
+                self._maybe_checkpoint(force=True)
+            except Exception as _ce:
+                self._log("ВНИМАНИЕ: checkpoint после операции: %s" % _ce)
 
     # ------------------------------------------------------------------
     # совместимость с Handler/старыми helper-интерфейсами
@@ -2894,6 +3521,7 @@ class V4Store:
         with self._lock:
             self._exec_count("DELETE FROM file_hashes")
             self._exec_count("DELETE FROM dir_hashes")
+            self._dir_hashes_exist = False
             self._exec_count("DELETE FROM search_members")
             self._exec_count("DELETE FROM search_groups")
             self._exec_count("DELETE FROM dir_overrides")
@@ -3048,6 +3676,66 @@ class V4Store:
     # состояние/диагностика
     # ------------------------------------------------------------------
 
+    def diagnostics(self, exact=False):
+        """Подробные метрики для этапа 3 (без тяжёлых COUNT по умолчанию)."""
+        with self._lock:
+            counters = self.snapshot_counters()
+            db_bytes = self.db_size()
+            wal_bytes = self.wal_size()
+            pag = {}
+            for key, sql in (
+                    ("page_size", "PRAGMA page_size"),
+                    ("page_count", "PRAGMA page_count"),
+                    ("freelist_count", "PRAGMA freelist_count"),
+                    ("journal_mode", "PRAGMA journal_mode"),
+                    ("synchronous", "PRAGMA synchronous"),
+                    ("cache_size", "PRAGMA cache_size"),
+                    ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint")):
+                try:
+                    r = self.conn.execute(sql).fetchone()
+                    pag[key] = r[0] if r else None
+                except sqlite3.Error:
+                    pag[key] = None
+            if exact:
+                counts = {}
+                for table in ("roots", "sources", "exclusions", "dirs",
+                              "files", "dir_overrides", "search_groups",
+                              "search_members", "file_hashes", "dir_hashes",
+                              "searches", "verified_groups", "index_jobs"):
+                    try:
+                        counts[table] = int(self.conn.execute(
+                            "SELECT COUNT(*) FROM " + table).fetchone()[0])
+                    except sqlite3.Error:
+                        counts[table] = None
+            else:
+                counts = None
+        return {
+            "db_persistent": self.persistent,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "rss_mb": round(_rss_mb(), 1),
+            "peak_rss_mb": counters.get("peak_rss_mb", 0),
+            "pragmas": pag,
+            "counters": counters,
+            "timings": {k: round(v, 4) for k, v in counters.items()
+                        if str(k).startswith("time_")},
+            "config": {
+                "batch_rows": self.batch_rows,
+                "batch_seconds": self.batch_seconds,
+                "wal_soft_limit": WAL_SOFT_LIMIT,
+                "wal_hard_limit": WAL_HARD_LIMIT,
+                "sqlite_cache_mb": SQLITE_CACHE_MB,
+                "wal_ckpt_interval": WAL_CKPT_INTERVAL,
+                "metrics_enabled": self._metrics_enabled,
+            },
+            "counts_exact": counts,
+            "generations": {
+                "data": self.data_generation(),
+                "scope": self.scope_generation(),
+                "scan": self._meta_int("scan_gen", 0),
+            },
+        }
+
     def state(self):
         with self._lock:
             roots = self.list_roots()
@@ -3061,6 +3749,7 @@ class V4Store:
                         "total, done, checkpoint, error, created_at, "
                         "updated_at, finished_at FROM index_jobs "
                         "ORDER BY id DESC LIMIT 50").fetchall()]
+            counters = self.snapshot_counters()
         return {
             "schema_version": SCHEMA_VERSION,
             "signature_version": SIGNATURE_VERSION,
@@ -3071,16 +3760,41 @@ class V4Store:
             "exclusions": exclusions,
             "jobs": jobs,
             "groups": self.groups_status(),
-            "counters": dict(self.counters),
+            "counters": counters,
+            "timings": {k: round(v, 4) for k, v in counters.items()
+                        if str(k).startswith("time_")},
         }
+
+    def _init_metric_counters(self):
+        for _k in ("fs_scandir", "fs_stat", "fs_open", "rows_read",
+                   "rows_affected", "rows_inserted", "rows_updated",
+                   "rows_deleted", "sql_commits", "wal_checkpoints",
+                   "peak_rss_mb", "time_fs_stat", "time_fs_scandir",
+                   "time_sql_write", "time_sql_commit", "time_sql_read",
+                   "time_signatures", "time_index_total", "time_index_sql",
+                   "time_walk_total", "time_groups",
+                   "time_groups_sql", "time_search", "time_search_totals",
+                   "time_hash", "time_export", "time_verify",
+                   "time_wal_checkpoint", "search_pages",
+                   "search_totals_computed", "search_totals_cached",
+                   "groups_built", "exports_count", "verify_count"):
+            self.counters.setdefault(_k, 0.0 if _k.startswith("time_") else 0)
 
     def snapshot_counters(self):
         with self._lock:
-            return dict(self.counters)
+            c = dict(self.counters)
+        c.setdefault("fs_scandir", 0)
+        c.setdefault("fs_stat", 0)
+        c.setdefault("fs_open", 0)
+        c["fs_scandir_calls"] = c.get("fs_scandir", 0)
+        c["fs_stat_calls"] = c.get("fs_stat", 0)
+        c["fs_open_calls"] = c.get("fs_open", 0)
+        return c
 
     def reset_counters(self):
         with self._lock:
             self.counters.clear()
+            self._init_metric_counters()
 
 
 _SCHEMA_SQL = """

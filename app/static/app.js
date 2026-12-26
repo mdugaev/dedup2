@@ -387,7 +387,8 @@ function updateButtons() {
                                  cr.planned_count > 0) || busy;
   if ($("btn-testdata")) $("btn-testdata").disabled = busy;
   if ($("btn-bench")) $("btn-bench").disabled = busy;
-  for (const id of ["btn-db-check", "btn-db-wal", "btn-db-recount"]) {
+  for (const id of ["btn-db-check", "btn-db-wal", "btn-db-recount",
+                    "btn-diagnostics"]) {
     if ($(id)) $(id).disabled = busy;
   }
   const idxReady = !!(state.dbInfo && state.dbInfo.indexes &&
@@ -1233,7 +1234,8 @@ function lockUI() {
   $("move-upload").disabled = locked;
   if ($("btn-bench")) $("btn-bench").disabled = locked;
   for (const id of ["btn-db-indexes", "btn-db-check", "btn-db-wal", "btn-db-recount",
-                    "btn-index-source", "btn-index-subtree", "btn-index-all"]) {
+                    "btn-diagnostics", "btn-index-source", "btn-index-subtree",
+                    "btn-index-all"]) {
     if ($(id)) $(id).disabled = locked;
   }
   updateButtons();
@@ -2522,11 +2524,52 @@ async function stopIndexRefresh() {
   }
 }
 
+async function loadDiagnostics() {
+  const out = $("diagnostics-out");
+  if (!out) return;
+  if (anyActive()) {
+    alert("Дождитесь завершения текущей задачи — метрики ещё меняются");
+    return;
+  }
+  const btn = $("btn-diagnostics");
+  if (btn) btn.disabled = true;
+  out.hidden = false;
+  out.textContent = "Собираю метрики (точные COUNT могут занять время)…";
+  try {
+    const d = await api("/api/diagnostics?exact=1");
+    const c = d.counters || {};
+    const t = d.timings || {};
+    const p = d.pragmas || {};
+    const lines = [
+      `Версия: ${d.version || "?"}; БД: ${fmtDbSize(d.db_bytes || 0)}; WAL: ${fmtDbSize(d.wal_bytes || 0)}; RSS: ${d.rss_mb || 0} МБ; пик RSS: ${d.peak_rss_mb || 0} МБ`,
+      `SQLite: page_size=${p.page_size}, page_count=${p.page_count}, freelist=${p.freelist_count}, journal=${p.journal_mode}, sync=${p.synchronous}, cache_size=${p.cache_size}, wal_autocheckpoint=${p.wal_autocheckpoint}`,
+      `Пакеты: rows=${(d.config || {}).batch_rows}, seconds=${(d.config || {}).batch_seconds}; WAL soft/hard=${fmtDbSize((d.config || {}).wal_soft_limit || 0)}/${fmtDbSize((d.config || {}).wal_hard_limit || 0)}`,
+      `ФС: scandir=${c.fs_scandir_calls ?? c.fs_scandir ?? 0}, stat=${c.fs_stat_calls ?? c.fs_stat ?? 0}, open=${c.fs_open_calls ?? c.fs_open ?? 0}`,
+      `SQL: commits=${c.sql_commits || 0}, rows_read=${c.rows_read || 0}, inserted=${c.rows_inserted || 0}, updated=${c.rows_updated || 0}, deleted=${c.rows_deleted || 0}`,
+      `Время, с: sql_write=${t.time_sql_write || 0}, sql_read=${t.time_sql_read || 0}, commit=${t.time_sql_commit || 0}, signatures=${t.time_signatures || 0}, fs_stat=${t.time_fs_stat || 0}, fs_scandir=${t.time_fs_scandir || 0}`,
+      `Задачи, с: index=${t.time_index_total || 0}, groups=${t.time_groups || 0}, search=${t.time_search || 0}, totals=${t.time_search_totals || 0}, hash=${t.time_hash || 0}, export=${t.time_export || 0}, verify=${t.time_verify || 0}`,
+      `Поиск: pages=${c.search_pages || 0}, totals_computed=${c.search_totals_computed || 0}, totals_cached=${c.search_totals_cached || 0}`,
+    ];
+    if (d.counts_exact) {
+      lines.push("Строк в таблицах: " + Object.keys(d.counts_exact)
+        .map((k) => `${k}=${d.counts_exact[k]}`).join(", "));
+    }
+    out.textContent = lines.join("\n");
+  } catch (e) {
+    out.textContent = "Ошибка диагностики: " + e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function initSettings() {
   if ($("btn-db-check")) {
     $("btn-db-check").onclick = () => runDbMaintenance("check");
     $("btn-db-wal").onclick = () => runDbMaintenance("wal");
     $("btn-db-recount").onclick = () => runDbMaintenance("recount");
+  }
+  if ($("btn-diagnostics")) {
+    $("btn-diagnostics").onclick = () => loadDiagnostics();
   }
   if ($("btn-db-indexes")) {
     $("btn-db-indexes").onclick = buildSearchIndexes;

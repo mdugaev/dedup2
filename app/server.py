@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "4.2.0"
+VERSION = "4.3.0"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -3138,6 +3138,7 @@ def _v4_verify_search_task(t):
     """Потоковая сверка всего search_id: страницы и участники читаются
     порциями, подтверждённые/отчётные группы сразу пишутся в SQLite, без
     накопления полного результата в памяти."""
+    t_verify = time.perf_counter()
     sid = t["search_id"]
     s = STORE.get_search(sid)
     if not s:
@@ -3268,6 +3269,11 @@ def _v4_verify_search_task(t):
            "index_generation": STORE.index_generation()}
     _store_verify_result(tab, rep)
     V4_VERIFIED[sid] = rep
+    try:
+        STORE.counters["time_verify"] += time.perf_counter() - t_verify
+        STORE.counters["verify_count"] += 1
+    except Exception:
+        pass
     progress_mod.update(t, done=paths_done,
                         message="сверка завершена: групп %d, объектов %d"
                                 % (groups_done, paths_done))
@@ -4566,6 +4572,20 @@ class Handler(BaseHTTPRequestHandler):
                                     "uid": os.getuid(), "gid": os.getgid(),
                                     "db_persistent": STORE.persistent})
 
+        if p == "/api/diagnostics" and method == "GET":
+            diag_fn = getattr(STORE, "diagnostics", None)
+            if diag_fn is None:
+                return self._err(404, "диагностика v4 недоступна")
+            exact = qs.get("exact", ["0"])[0] in ("1", "true", "yes")
+            try:
+                info = diag_fn(exact=exact)
+            except Exception as e:
+                return self._err(500, "ошибка диагностики: %s" % e)
+            info["version"] = VERSION
+            info["boot_id"] = BOOT_ID
+            info["process_rss_mb"] = rss_mb()
+            return self._json(200, info)
+
         if p == "/api/state":
             return self._json(200, self._state())
 
@@ -4756,32 +4776,15 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/search/([\w-]+)(/totals)?", p)
         if m and method == "GET" and _is_v4():
             sid = m.group(1)
-            if m.group(2):  # totals
+            if m.group(2):  # totals (кэшируются в searches.totals)
                 try:
-                    total_groups = 0
-                    files_total = 0
-                    dirs_total = 0
-                    wasted = 0
-                    cursor = None
-                    while True:
-                        page = STORE.search_page(sid, cursor=cursor, limit=200)
-                        for g in page["groups"]:
-                            total_groups += 1
-                            if "files" in g:
-                                files_total += g["count"]
-                                wasted += g["size"] * max(0, g["count"] - 1)
-                            else:
-                                dirs_total += g["count"]
-                        if not page["has_more"]:
-                            break
-                        cursor = page["next_cursor"]
-                    out = {"groups": total_groups, "files_total": files_total,
-                           "dirs_total": dirs_total, "wasted_bytes": wasted}
+                    out = STORE.search_totals(sid)
                     return self._json(200, {"search_id": sid,
                                             "totals_state": "done",
                                             "totals": out})
                 except Exception as e:
-                    return self._err(400, str(e))
+                    msg = str(e)
+                    return self._err(409 if "устарел" in msg else 400, msg)
             try:
                 limit = int(qs.get("limit", ["50"])[0])
             except (TypeError, ValueError):
@@ -5386,6 +5389,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- экспорт результатов (XLSX для разметки) ----
 
     def _export_v4_search(self, search_id):
+        t_export = time.perf_counter()
         s = STORE.get_search(search_id)
         if not s:
             return self._err(404, "поиск не найден")
@@ -5524,6 +5528,11 @@ class Handler(BaseHTTPRequestHandler):
                         if not chunk:
                             break
                         self.wfile.write(chunk)
+            try:
+                STORE.counters["time_export"] += time.perf_counter() - t_export
+                STORE.counters["exports_count"] += 1
+            except Exception:
+                pass
             log("v4: экспорт search_id %s: %d строк" % (search_id, row_idx))
         finally:
             try:
@@ -6134,7 +6143,7 @@ def _open_prod_store(db_path):
         return Store(db_path)
     if not os.path.exists(db_path):
         log("v4: создаю чистую базу %s" % db_path)
-        return V4Store(db_path)
+        return V4Store(db_path, log_fn=log)
     try:
         c = sqlite3.connect(db_path, timeout=30)
         try:
@@ -6151,7 +6160,7 @@ def _open_prod_store(db_path):
             c.close()
         if has_meta and ver:
             log("v4: открываю существующую базу %s" % db_path)
-            return V4Store(db_path)
+            return V4Store(db_path, log_fn=log)
         # старая база 3.4.0 -> backup + чистая v4
         tmp = "%s.v4-new-%d" % (db_path, os.getpid())
         backup = "%s.v3-backup-%s" % (db_path, time.strftime("%Y%m%d-%H%M%S"))
@@ -6165,7 +6174,7 @@ def _open_prod_store(db_path):
         log("v4: миграция завершена; резервная копия 3.4.0: %s; "
             "источников=%d, истории=%d"
             % (summary["backup"], summary["sources"], summary["history"]))
-        return V4Store(db_path)
+        return V4Store(db_path, log_fn=log)
     except Exception as e:
         log("ВНИМАНИЕ: переход на v4 не выполнен (%s) — запуск 3.4.0" % e)
         return Store(db_path)

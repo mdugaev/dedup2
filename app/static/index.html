@@ -227,6 +227,7 @@
         <button class="btn" id="btn-db-check" title="Явная проверка целостности базы (PRAGMA quick_check); на большой базе может занять время">Проверить целостность базы</button>
         <button class="btn" id="btn-db-wal" title="Слить WAL в основной файл и усечь его (wal_checkpoint TRUNCATE); обычно не требуется">Сжать WAL</button>
         <button class="btn" id="btn-db-recount" title="Явно пересчитать счётчики файлов/каталогов по индексу (COUNT); обычно не требуется">Пересчитать счётчики</button>
+        <button class="btn" id="btn-diagnostics" title="Раздельные метрики: ФС, SQL, подписи, группы, поиск, RSS, WAL (может занять время из-за точных COUNT)">Диагностика производительности</button>
       </div>
       <div class="progress" id="dbm-progress" hidden>
         <div class="phead"><span class="ptitle" id="dbm-ptitle"></span><span class="ppct" id="dbm-ppct"></span></div>
@@ -235,6 +236,7 @@
         <div class="ptext"><span id="dbm-ptext"></span></div>
       </div>
       <div class="hint" id="db-maint-status"></div>
+      <pre class="diag" id="diagnostics-out" hidden></pre>
       <div class="hint">Индексы поиска строятся один раз после обновления на уже накопленной базе; для новой пустой базы они создаются сразу. После построения SQLite поддерживает их автоматически при обходе и изменении индекса. Построение может занять время и место в базе; файлы и папки на Synology не изменяются.</div>
 
       <h2 style="margin-top:22px">Тестовые данные</h2>
