@@ -3018,6 +3018,24 @@ def _v4_index_task(t):
     return res
 
 
+def _v4_groups_task(t):
+    def progress(info):
+        t["phase"] = info.get("phase", "groups")
+        t["message"] = info.get("message", "")
+        t["total"] = info.get("total", 0)
+        t["hashed"] = info.get("done", 0)
+    try:
+        res = STORE.build_search_groups(progress=progress,
+                                        cancel=lambda: bool(t["cancel"].is_set()))
+    except Exception as e:
+        if type(e).__name__ == "IndexCancelled":
+            raise Cancelled()
+        raise
+    if t["cancel"].is_set():
+        raise Cancelled()
+    return res
+
+
 def _v4_scan_task(t):
     kind = t["kind"].split("_", 1)[1]
     params = t.get("params") or {}
@@ -4369,6 +4387,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/index/refresh" and method == "POST":
             return self._v4_index_start()
+
+        if p == "/api/groups/build" and method == "POST":
+            if not _is_v4():
+                return self._err(404, "недоступно")
+            with _TASKS_LOCK:
+                if _any_running_locked():
+                    return self._err(409, "индекс в базе занят: выполняется другая операция")
+                task = _create_task_locked("groups_build")
+                task["fn"] = _v4_groups_task
+                task["phase"] = "groups"
+                task["message"] = "построение групп дубликатов…"
+            log("v4: запуск построения подготовленных групп")
+            start_thread(_v4_groups_task, task)
+            return self._json(200, {"id": task["id"]})
 
         if p == "/api/scan" and method == "POST":
             if _is_v4():

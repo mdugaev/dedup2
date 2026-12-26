@@ -679,6 +679,12 @@ class V4Store:
 
     def _upsert_file_row(self, root_id, parent_id, name, path, info, gen,
                          now):
+        if self._groups_ready():
+            old = self.conn.execute(
+                "SELECT id, size, name, mtime_sec FROM files WHERE path = ?",
+                (path,)).fetchone()
+            if old:
+                self._groups_remove_object("f", old[0], old[1], old[2], old[3])
         self._exec_count(
             "INSERT INTO files(root_id, parent_id, name, path, size, "
             "mtime_ns, mtime_sec, ctime_ns, dev, ino, scan_generation, "
@@ -694,6 +700,12 @@ class V4Store:
              getattr(info, "st_mtime_ns", None), int(info.st_mtime),
              getattr(info, "st_ctime_ns", None), getattr(info, "st_dev", None),
              getattr(info, "st_ino", None), gen, now))
+        if self._groups_ready():
+            r = self.conn.execute(
+                "SELECT id, root_id, size, name, mtime_sec FROM files "
+                "WHERE path = ?", (path,)).fetchone()
+            if r:
+                self._groups_add_object("f", r[0], r[1], r[2], r[3], r[4])
 
     def _recompute_raw_dir(self, dir_id, gen=None, now=None):
         """Пересчитать сырые агрегаты/подписи по непосредственным детям.
@@ -703,6 +715,8 @@ class V4Store:
         """
         if now is None:
             now = time.time()
+        if self._groups_ready():
+            self._groups_remove_by_id("d", dir_id)
         if gen is None:
             fq = ("SELECT name, size, mtime_sec FROM files "
                   "WHERE parent_id = ? ORDER BY name")
@@ -744,6 +758,8 @@ class V4Store:
             "scan_generation), updated_at=? WHERE id=?",
             (size, files, dirs, nsig, dsig, SIGNATURE_VERSION,
              incomplete, gen, now, dir_id))
+        if self._groups_ready():
+            self._groups_update_directory(dir_id)
 
     def _walk_scope(self, root_id, start_path, start_parent_id, gen,
                     progress=None, cancel=None):
@@ -822,6 +838,15 @@ class V4Store:
 
     def _cleanup_scope(self, root_id, start_path, gen):
         clause, args = _path_range_sql("path", start_path)
+        if self._groups_ready():
+            for (fid_,) in self.conn.execute(
+                    "SELECT id FROM files WHERE path IS NOT NULL AND " + clause +
+                    " AND scan_generation != ?", tuple(args) + (gen,)).fetchall():
+                self._groups_remove_by_id("f", fid_)
+            for (did_,) in self.conn.execute(
+                    "SELECT id FROM dirs WHERE " + clause +
+                    " AND scan_generation != ?", tuple(args) + (gen,)).fetchall():
+                self._groups_remove_by_id("d", did_)
         self._exec_count(
             "DELETE FROM files WHERE path IS NOT NULL AND " + clause +
             " AND scan_generation != ?", tuple(args) + (gen,))
@@ -983,6 +1008,15 @@ class V4Store:
 
     def _cleanup_removed_subtree(self, path, gen):
         clause, args = _path_range_sql("path", path)
+        if self._groups_ready():
+            for (fid_,) in self.conn.execute(
+                    "SELECT id FROM files WHERE " + clause,
+                    tuple(args)).fetchall():
+                self._groups_remove_by_id("f", fid_)
+            for (did_,) in self.conn.execute(
+                    "SELECT id FROM dirs WHERE " + clause,
+                    tuple(args)).fetchall():
+                self._groups_remove_by_id("d", did_)
         self._exec_count(
             "DELETE FROM files WHERE " + clause, tuple(args))
         self._exec_count(
@@ -1248,6 +1282,304 @@ class V4Store:
         return result
 
     # ------------------------------------------------------------------
+    # подготовленные группы дубликатов (этап 2)
+    # ------------------------------------------------------------------
+
+    def _groups_ready(self):
+        return str(self.get_meta("groups_ready", "0")) == "1"
+
+    @staticmethod
+    def _file_key(mode, size, name, mtime_sec):
+        nb = (name or "").encode("utf-8")
+        if mode == 1:  # F1
+            return struct.pack(">I", len(nb)) + nb + struct.pack(">q", int(size))
+        return (struct.pack(">I", len(nb)) + nb + struct.pack(">q", int(size)) +
+                struct.pack(">q", int(mtime_sec or 0)))
+
+    @staticmethod
+    def _dir_key(mode, name, size, nsig, dsig):
+        nb = (name or "").encode("utf-8")
+        if mode == 11:  # D1
+            return struct.pack(">I", len(nb)) + nb + struct.pack(">q", int(size))
+        if mode == 12:  # D2
+            return (struct.pack(">I", len(nb)) + nb + struct.pack(">q", int(size)) +
+                    (dsig or b""))
+        if mode == 13:  # D3
+            return struct.pack(">q", int(size)) + (nsig or b"")
+        return struct.pack(">q", int(size)) + (dsig or b"")  # D4
+
+    def _groups_memberships(self, obj_type):
+        return self.conn.execute(
+            "SELECT sm.group_id, g.mode, g.size FROM search_members sm "
+            "JOIN search_groups g ON g.id = sm.group_id "
+            "WHERE sm.object_type = ?", (obj_type,)).fetchall()
+
+    def _groups_remove_by_id(self, obj_type, obj_id):
+        rows = self.conn.execute(
+            "SELECT sm.group_id FROM search_members sm WHERE sm.object_type=? "
+            "AND sm.object_id=?", (obj_type, obj_id)).fetchall()
+        for (gid,) in rows:
+            self._exec_count(
+                "DELETE FROM search_members WHERE group_id=? AND "
+                "object_type=? AND object_id=?", (gid, obj_type, obj_id))
+            r = self.conn.execute(
+                "SELECT member_count FROM search_groups WHERE id=?",
+                (gid,)).fetchone()
+            if not r:
+                continue
+            n = int(r[0]) - 1
+            if n < 2:
+                self._exec_count(
+                    "DELETE FROM search_members WHERE group_id=?", (gid,))
+                self._exec_count("DELETE FROM search_groups WHERE id=?", (gid,))
+            else:
+                self._exec_count(
+                    "UPDATE search_groups SET member_count=?, updated_at=? "
+                    "WHERE id=?", (n, time.time(), gid))
+
+    def _groups_remove_object(self, obj_type, obj_id, size=None, name=None,
+                              mtime_sec=None):
+        self._groups_remove_by_id(obj_type, obj_id)
+
+    def _groups_add_to_existing(self, gid, obj_type, obj_id, root_id, key,
+                                mode, size):
+        cur = self._exec_count(
+            "INSERT OR IGNORE INTO search_members(group_id, object_type, "
+            "object_id, root_id) VALUES (?,?,?,?)",
+            (gid, obj_type, obj_id, root_id))
+        if cur.rowcount:
+            self._exec_count(
+                "UPDATE search_groups SET member_count=member_count+1, "
+                "updated_at=? WHERE id=?", (time.time(), gid))
+
+    def _groups_add_object(self, obj_type, obj_id, root_id, size, name,
+                           mtime_sec=0, nsig=None, dsig=None):
+        if not self._groups_ready():
+            return
+        if obj_type == "f":
+            keys = [(MODE_F1, size, self._file_key(MODE_F1, size, name, mtime_sec)),
+                    (MODE_F2, size, self._file_key(MODE_F2, size, name, mtime_sec))]
+        else:
+            keys = [(MODE_D1, size, self._dir_key(MODE_D1, name, size, nsig, dsig)),
+                    (MODE_D2, size, self._dir_key(MODE_D2, name, size, nsig, dsig)),
+                    (MODE_D3, size, self._dir_key(MODE_D3, name, size, nsig, dsig)),
+                    (MODE_D4, size, self._dir_key(MODE_D4, name, size, nsig, dsig))]
+        for mode, sz, key in keys:
+            # если объект уже в группе этого режима — не дублировать
+            if self.conn.execute(
+                    "SELECT 1 FROM search_members sm JOIN search_groups g "
+                    "ON g.id=sm.group_id WHERE sm.object_type=? AND "
+                    "sm.object_id=? AND g.mode=?",
+                    (obj_type, obj_id, mode)).fetchone():
+                continue
+            r = self.conn.execute(
+                "SELECT id FROM search_groups WHERE mode=? AND comparison_key=?",
+                (mode, sqlite3.Binary(key))).fetchone()
+            if r:
+                self._groups_add_to_existing(r[0], obj_type, obj_id, root_id,
+                                             key, mode, sz)
+                continue
+            # ищем других участников с тем же ключом
+            others = self._find_objects_by_key(mode, obj_type, size, name,
+                                               mtime_sec, nsig, dsig, exclude_id=obj_id)
+            if not others:
+                continue
+            cur = self._exec_count(
+                "INSERT INTO search_groups(mode, size, comparison_key, "
+                "member_count, updated_at) VALUES (?,?,?,?,?)",
+                (mode, int(sz), sqlite3.Binary(key), len(others) + 1,
+                 time.time()))
+            gid = cur.lastrowid
+            self._exec_count(
+                "INSERT OR IGNORE INTO search_members(group_id, object_type, "
+                "object_id, root_id) VALUES (?,?,?,?)",
+                (gid, obj_type, obj_id, root_id))
+            for oid, oroot in others:
+                self._exec_count(
+                    "INSERT OR IGNORE INTO search_members(group_id, "
+                    "object_type, object_id, root_id) VALUES (?,?,?,?)",
+                    (gid, obj_type, oid, oroot))
+
+    def _find_objects_by_key(self, mode, obj_type, size, name, mtime_sec=0,
+                             nsig=None, dsig=None, exclude_id=None):
+        if obj_type == "f":
+            if mode == MODE_F1:
+                q = "SELECT id, root_id FROM files WHERE size=? AND name=?"
+                args = (int(size), name)
+            else:
+                q = ("SELECT id, root_id FROM files WHERE size=? AND name=? "
+                     "AND mtime_sec=?")
+                args = (int(size), name, int(mtime_sec or 0))
+        else:
+            if mode == MODE_D1:
+                q = "SELECT id, root_id FROM dirs WHERE raw_size=? AND name=?"
+                args = (int(size), name)
+            elif mode == MODE_D2:
+                q = ("SELECT id, root_id FROM dirs WHERE raw_size=? AND name=? "
+                     "AND raw_dsig=?")
+                args = (int(size), name, sqlite3.Binary(dsig or b""))
+            elif mode == MODE_D3:
+                q = "SELECT id, root_id FROM dirs WHERE raw_size=? AND raw_nsig=?"
+                args = (int(size), sqlite3.Binary(nsig or b""))
+            else:
+                q = "SELECT id, root_id FROM dirs WHERE raw_size=? AND raw_dsig=?"
+                args = (int(size), sqlite3.Binary(dsig or b""))
+        rows = self.conn.execute(q, args).fetchall()
+        return [(r[0], r[1]) for r in rows if r[0] != exclude_id]
+
+    def _groups_remove_directory(self, dir_id):
+        if not self._groups_ready():
+            return
+        self._groups_remove_by_id("d", dir_id)
+
+    def _groups_update_directory(self, dir_id):
+        if not self._groups_ready():
+            return
+        r = self.conn.execute(
+            "SELECT root_id, raw_size, name, raw_nsig, raw_dsig FROM dirs "
+            "WHERE id = ?", (dir_id,)).fetchone()
+        if r:
+            self._groups_add_object("d", dir_id, r[0], r[1], r[2],
+                                    nsig=r[3], dsig=r[4])
+
+    def build_search_groups(self, mode=None, progress=None, cancel=None):
+        """Построить подготовленные группы по уже готовому индексу БЕЗ
+        обхода NAS. Вызывать как явную задачу (этап 2)."""
+        with self._lock:
+            modes = [MODE_F1, MODE_F2, MODE_D1, MODE_D2, MODE_D3, MODE_D4]
+            if mode is not None:
+                modes = [int(mode)]
+            # перед пересборкой снять готовность, чтобы инкрементальные
+            # хуки не мешали массовому построению
+            self._set_meta("groups_ready", "0")
+            self._commit()
+            total_groups = 0
+            for mi, m in enumerate(modes):
+                if cancel is not None and cancel():
+                    raise IndexCancelled()
+                if progress:
+                    progress({"phase": "groups", "message": "режим %d" % m,
+                              "total": len(modes), "done": mi})
+                obj_type = "f" if m in (MODE_F1, MODE_F2) else "d"
+                self._exec_count(
+                    "DELETE FROM search_members WHERE group_id IN "
+                    "(SELECT id FROM search_groups WHERE mode=?)", (m,))
+                self._exec_count("DELETE FROM search_groups WHERE mode=?", (m,))
+                if obj_type == "f":
+                    if m == MODE_F1:
+                        rows = self.conn.execute(
+                            "SELECT size, name, COUNT(*) FROM files "
+                            "GROUP BY size, name HAVING COUNT(*) >= 2"
+                        ).fetchall()
+                    else:
+                        rows = self.conn.execute(
+                            "SELECT size, name, mtime_sec, COUNT(*) FROM files "
+                            "GROUP BY size, name, mtime_sec HAVING COUNT(*) >= 2"
+                        ).fetchall()
+                else:
+                    if m == MODE_D1:
+                        rows = self.conn.execute(
+                            "SELECT raw_size, name, COUNT(*) FROM dirs "
+                            "GROUP BY raw_size, name HAVING COUNT(*) >= 2"
+                        ).fetchall()
+                    elif m == MODE_D2:
+                        rows = self.conn.execute(
+                            "SELECT raw_size, name, raw_dsig, COUNT(*) FROM dirs "
+                            "WHERE raw_dsig IS NOT NULL GROUP BY raw_size, name, "
+                            "raw_dsig HAVING COUNT(*) >= 2").fetchall()
+                    elif m == MODE_D3:
+                        rows = self.conn.execute(
+                            "SELECT raw_size, raw_nsig, COUNT(*) FROM dirs "
+                            "WHERE raw_nsig IS NOT NULL GROUP BY raw_size, "
+                            "raw_nsig HAVING COUNT(*) >= 2").fetchall()
+                    else:
+                        rows = self.conn.execute(
+                            "SELECT raw_size, raw_dsig, COUNT(*) FROM dirs "
+                            "WHERE raw_dsig IS NOT NULL GROUP BY raw_size, "
+                            "raw_dsig HAVING COUNT(*) >= 2").fetchall()
+                for row in rows:
+                    if cancel is not None and cancel():
+                        raise IndexCancelled()
+                    if m == MODE_F1:
+                        size, name, cnt = row
+                        key = self._file_key(m, size, name, 0)
+                        members = self.conn.execute(
+                            "SELECT id, root_id FROM files WHERE size=? AND name=?",
+                            (size, name)).fetchall()
+                    elif m == MODE_F2:
+                        size, name, mt, cnt = row
+                        key = self._file_key(m, size, name, mt)
+                        members = self.conn.execute(
+                            "SELECT id, root_id FROM files WHERE size=? AND "
+                            "name=? AND mtime_sec=?", (size, name, mt)).fetchall()
+                    elif m == MODE_D1:
+                        size, name, cnt = row
+                        key = self._dir_key(m, name, size, None, None)
+                        members = self.conn.execute(
+                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
+                            "name=?", (size, name)).fetchall()
+                    elif m == MODE_D2:
+                        size, name, sig, cnt = row
+                        key = self._dir_key(m, name, size, None, sig)
+                        members = self.conn.execute(
+                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
+                            "name=? AND raw_dsig=?", (size, name,
+                                                      sqlite3.Binary(sig))).fetchall()
+                    elif m == MODE_D3:
+                        size, sig, cnt = row
+                        key = self._dir_key(m, "", size, sig, None)
+                        members = self.conn.execute(
+                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
+                            "raw_nsig=?", (size, sqlite3.Binary(sig))).fetchall()
+                    else:
+                        size, sig, cnt = row
+                        key = self._dir_key(m, "", size, None, sig)
+                        members = self.conn.execute(
+                            "SELECT id, root_id FROM dirs WHERE raw_size=? AND "
+                            "raw_dsig=?", (size, sqlite3.Binary(sig))).fetchall()
+                    if len(members) < 2:
+                        continue
+                    cur = self._exec_count(
+                        "INSERT INTO search_groups(mode, size, comparison_key, "
+                        "member_count, updated_at) VALUES (?,?,?,?,?)",
+                        (m, int(size), sqlite3.Binary(key), len(members),
+                         time.time()))
+                    gid = cur.lastrowid
+                    for oid, oroot in members:
+                        self._exec_count(
+                            "INSERT OR IGNORE INTO search_members(group_id, "
+                            "object_type, object_id, root_id) VALUES (?,?,?,?)",
+                            (gid, obj_type, oid, oroot))
+                    total_groups += 1
+                    if total_groups % 200 == 0:
+                        self._commit()
+                        if cancel is not None and cancel():
+                            raise IndexCancelled()
+                self._commit()
+                if progress:
+                    progress({"phase": "groups", "message": "режим %d готов" % m,
+                              "total": len(modes), "done": mi + 1})
+            self._set_meta("groups_ready", "1")
+            self._set_meta("groups_built_data_generation",
+                           self.data_generation())
+            self._set_meta("groups_built_scope_generation",
+                           self.scope_generation())
+            self._commit()
+            return {"groups": total_groups, "modes": modes}
+
+    def groups_status(self):
+        with self._lock:
+            n = self.conn.execute(
+                "SELECT COUNT(*) FROM search_groups").fetchone()[0]
+        return {"ready": self._groups_ready(), "groups": n,
+                "data_generation": self.data_generation(),
+                "scope_generation": self.scope_generation(),
+                "built_data_generation": self._meta_int(
+                    "groups_built_data_generation", -1),
+                "built_scope_generation": self._meta_int(
+                    "groups_built_scope_generation", -1)}
+
+    # ------------------------------------------------------------------
     # совместимый слой пользовательских данных и перемещения
     # ------------------------------------------------------------------
 
@@ -1436,6 +1768,17 @@ class V4Store:
                         (norm,)).fetchone()
                     if not row:
                         continue
+                    sub_ids = [r[0] for r in self.conn.execute(
+                        "SELECT id FROM dirs WHERE path = ? OR (path >= ? AND path < ?)",
+                        (norm, norm + "/", norm + "0")).fetchall()]
+                    for sid_ in sub_ids:
+                        self._groups_remove_by_id("d", sid_)
+                    # файлы поддерева
+                    for (fid_,) in self.conn.execute(
+                            "SELECT id FROM files WHERE path = ? OR "
+                            "(path >= ? AND path < ?)",
+                            (norm, norm + "/", norm + "0")).fetchall():
+                        self._groups_remove_by_id("f", fid_)
                     cur = row[2]
                     while cur:
                         ancestors.add(cur)
@@ -1462,6 +1805,7 @@ class V4Store:
                         (norm,)).fetchone()
                     if not row:
                         continue
+                    self._groups_remove_by_id("f", row[0])
                     cur = row[1]
                     while cur:
                         ancestors.add(cur)
@@ -1862,6 +2206,7 @@ class V4Store:
             "sources": sources,
             "exclusions": exclusions,
             "jobs": jobs,
+            "groups": self.groups_status(),
             "counters": dict(self.counters),
         }
 

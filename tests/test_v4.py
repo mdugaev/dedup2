@@ -688,3 +688,65 @@ class TestV4SnapshotCompat(TestV4App):
         self.assertTrue(any(e["code"] == "incompatible_snapshot"
                             for e in rep["errors"]), rep["errors"])
         self.assertFalse(rep["can_move"])
+
+
+class TestV4Groups(unittest.TestCase):
+    def setUp(self):
+        self.case = os.path.join(FIX, "grp_" + self._testMethodName)
+        shutil.rmtree(self.case, ignore_errors=True)
+        os.makedirs(self.case, exist_ok=True)
+        self.src = os.path.join(self.case, "src")
+        os.makedirs(self.src, exist_ok=True)
+        self.st = v4_store.V4Store(":memory:")
+
+    def tearDown(self):
+        try:
+            self.st.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.case, ignore_errors=True)
+
+    def test_groups_build_without_fs_and_incremental_update(self):
+        a = os.path.join(self.src, "a", "f.bin")
+        b = os.path.join(self.src, "b", "f.bin")
+        cpath = os.path.join(self.src, "c", "f.bin")
+        mk(a, b"X" * 100)
+        mk(b, b"X" * 100)
+        mk(cpath, b"X" * 100)
+        r = self.st.add_source(self.src)
+        self.st.index_root(r["root_id"])
+        self.st.reset_counters()
+        res = self.st.build_search_groups()
+        self.assertGreaterEqual(res["groups"], 1)
+        c = self.st.snapshot_counters()
+        self.assertEqual(c.get("fs_scandir", 0), 0)
+        self.assertEqual(c.get("fs_stat", 0), 0)
+        st = self.st.groups_status()
+        self.assertTrue(st["ready"])
+        # F1/F2: три файла в группе
+        f1 = self.st.conn.execute(
+            "SELECT id, member_count FROM search_groups WHERE mode=?",
+            (v4_store.MODE_F1,)).fetchall()
+        self.assertEqual(len(f1), 1)
+        self.assertEqual(f1[0][1], 3)
+        # изменяем размер одного файла -> группа должна распасться на 2
+        mk(a, b"Y" * 200)
+        self.st.update_subtree(self.src)
+        rows = self.st.conn.execute(
+            "SELECT g.id, g.member_count FROM search_groups g "
+            "WHERE g.mode=? AND g.size=100", (v4_store.MODE_F1,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], 2)
+        # удаляем файл -> остаётся 1, группа исчезает
+        os.remove(cpath)
+        self.st.update_subtree(self.src)
+        row = self.st.conn.execute(
+            "SELECT COUNT(*) FROM search_groups WHERE mode=? AND size=100",
+            (v4_store.MODE_F1,)).fetchone()[0]
+        self.assertEqual(row, 0)
+        # исключение не меняет физические группы
+        n_before = self.st.conn.execute(
+            "SELECT COUNT(*) FROM search_groups").fetchone()[0]
+        self.st.add_exclusion(os.path.join(self.src, "a"))
+        self.assertEqual(self.st.conn.execute(
+            "SELECT COUNT(*) FROM search_groups").fetchone()[0], n_before)
