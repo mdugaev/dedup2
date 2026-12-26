@@ -19,7 +19,9 @@
 import hashlib
 import json
 import os
+import base64
 import resource
+import secrets
 import sqlite3
 import struct
 import threading
@@ -1566,6 +1568,206 @@ class V4Store:
                            self.scope_generation())
             self._commit()
             return {"groups": total_groups, "modes": modes}
+
+    # ---- поисковые сессии и постраничная выдача ----
+
+    def create_search(self, kind, params):
+        import json as _json
+        sid = "s-" + secrets.token_hex(8)
+        now = time.time()
+        with self._lock:
+            self._exec_count(
+                "INSERT INTO searches(id, kind, params, data_generation, "
+                "scope_generation, signature_version, state, totals_state, "
+                "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (sid, kind, _json.dumps(params, ensure_ascii=False),
+                 self.data_generation(), self.scope_generation(),
+                 SIGNATURE_VERSION, "active", "pending", now, now))
+            self._commit()
+        return {"search_id": sid, "kind": kind,
+                "data_generation": self.data_generation(),
+                "scope_generation": self.scope_generation()}
+
+    def get_search(self, search_id):
+        import json as _json
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT id, kind, params, data_generation, scope_generation, "
+                "state, totals_state, totals FROM searches WHERE id = ?",
+                (search_id,)).fetchone()
+        if not r:
+            return None
+        return {"id": r[0], "kind": r[1], "params": _json.loads(r[2]),
+                "data_generation": r[3], "scope_generation": r[4],
+                "state": r[5], "totals_state": r[6],
+                "totals": _json.loads(r[7]) if r[7] else None}
+
+    def _search_visible(self, sources, excludes):
+        covered = set(normalize_path(x) for x in sources)
+        excluded = make_excluder(excludes)
+
+        def visible(path):
+            if excluded(path):
+                return False
+            for s in covered:
+                if s == "/" or path == s or path.startswith(s + "/"):
+                    return True
+            return False
+        return visible
+
+    def _page_prepared(self, kind, params, cursor, limit):
+        use_date = bool(params.get("use_date"))
+        ignore_names = bool(params.get("ignore_names"))
+        min_bytes = int(float(params.get("min_size_mb", 0)) * 1024 * 1024)
+        sources = self._active_sources()
+        if not sources:
+            return {"groups": [], "has_more": False, "next_cursor": None}
+        visible = self._search_visible(sources, self.list_exclusions())
+        if kind == "file":
+            mode = MODE_F2 if use_date else MODE_F1
+            members_sql = ("SELECT f.path, f.size, f.mtime_sec, f.ino, f.dev "
+                           "FROM search_members sm JOIN files f ON f.id=sm.object_id "
+                           "WHERE sm.group_id = ? AND sm.object_type='f'")
+        else:
+            if ignore_names:
+                mode = MODE_D4 if use_date else MODE_D3
+            else:
+                mode = MODE_D2 if use_date else MODE_D1
+            members_sql = ("SELECT d.path, "
+                           "COALESCE(o.effective_size,d.raw_size), "
+                           "COALESCE(o.effective_files,d.raw_files), "
+                           "d.mtime_sec, d.id, o.dir_id "
+                           "FROM search_members sm JOIN dirs d ON d.id=sm.object_id "
+                           "LEFT JOIN dir_overrides o ON o.dir_id=d.id "
+                           "WHERE sm.group_id = ? AND sm.object_type='d'")
+        # cursor = base64(json([size, id]))
+        after_size = None
+        after_id = None
+        if cursor:
+            try:
+                import json as _json
+                arr = _json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
+                after_size, after_id = int(arr[0]), int(arr[1])
+            except Exception:
+                raise V4Error("некорректный курсор")
+        q = ("SELECT id, size FROM search_groups WHERE mode=? AND size>? ")
+        args = [mode, min_bytes]
+        if after_size is not None:
+            q += "AND (size < ? OR (size = ? AND id > ?)) "
+            args += [after_size, after_size, after_id]
+        q += "ORDER BY size DESC, id ASC"
+        rows = self.conn.execute(q, args).fetchall()
+        groups = []
+        last = None
+        has_more = False
+        for ridx, (gid, size) in enumerate(rows):
+            last = (size, gid)
+            mem = self.conn.execute(members_sql, (gid,)).fetchall()
+            if kind == "file":
+                arr = []
+                for path, fsize, mt, ino, dev in mem:
+                    if not visible(path):
+                        continue
+                    arr.append((path, int(fsize), int(mt or 0), None, None,
+                                ino, dev))
+                if len(arr) < 2:
+                    continue
+                d = int(arr[0][2]) if use_date else None
+                name = os.path.basename(arr[0][0])
+                groups.append((gid, size, name, d, arr))
+            else:
+                arr = []
+                for path, esize, efiles, mt, did, ov in mem:
+                    if ov is not None or not visible(path):
+                        continue
+                    arr.append((path, int(esize), int(efiles or 0),
+                                int(mt or 0)))
+                if len(arr) < 2:
+                    continue
+                name = (os.path.basename(arr[0][0]) if ignore_names
+                        else os.path.basename(arr[0][0]))
+                groups.append((gid, size, name, None, arr))
+            if len(groups) >= limit:
+                has_more = (ridx + 1) < len(rows)
+                break
+        nxt = None
+        if groups:
+            ls, lid = last
+            import json as _json
+            nxt = base64.urlsafe_b64encode(
+                _json.dumps([ls, lid]).encode()).decode()
+        page = []
+        for gid, size, name, date, arr in groups:
+            if kind == "file":
+                files = [{"path": m[0], "size": m[1], "mtime": m[2]}
+                         for m in arr]
+                page.append({"group_id": gid, "name": name, "size": size,
+                             "date": date, "count": len(files),
+                             "files": files, "all_files": files,
+                             "truncated": False})
+            else:
+                members = [{"path": m[0], "size": m[1], "files": m[2],
+                            "mtime": m[3]} for m in arr]
+                page.append({"group_id": gid, "name": name, "size": size,
+                             "date": None, "count": len(members),
+                             "members": members})
+        return {"groups": page, "has_more": has_more,
+                "next_cursor": nxt if has_more else None}
+
+    def search_page(self, search_id, cursor=None, limit=50):
+        import json as _json
+        s = self.get_search(search_id)
+        if not s:
+            raise V4Error("поиск не найден")
+        params = s["params"]
+        if s["data_generation"] != self.data_generation() or \
+                s["scope_generation"] != self.scope_generation():
+            raise V4Error("результат поиска устарел — выполните поиск заново")
+        limit = max(1, min(int(limit), 200))
+        # Пока этап 2: подготовленные группы для обычных режимов; при
+        # переопределениях/hashing используем полный корректный расчёт и
+        # режем на страницы тем же курсором-смещением.
+        needs_fallback = (bool(params.get("use_hash")) or
+                          (s["kind"] == "dir" and
+                           bool(self.conn.execute(
+                               "SELECT 1 FROM dir_overrides LIMIT 1").fetchone())))
+        if needs_fallback:
+            offset = 0
+            if cursor:
+                try:
+                    offset = int(base64.urlsafe_b64decode(
+                        cursor.encode()).decode())
+                except Exception:
+                    raise V4Error("некорректный курсор")
+            if s["kind"] == "file":
+                cands = self.search_file_groups(0, bool(params.get("use_date")))
+                out = []
+                for key, ms in cands:
+                    files = [{"path": m[0], "size": m[1], "mtime": m[2]}
+                             for m in ms]
+                    out.append({"name": key[0], "size": key[1],
+                                "date": key[2], "count": len(files),
+                                "files": files, "all_files": files,
+                                "truncated": False})
+            else:
+                cands = self.search_dir_groups(
+                    0, bool(params.get("use_date")),
+                    ignore_names=bool(params.get("ignore_names")))
+                out = []
+                for key, ms in cands:
+                    mem = [{"path": m[0], "size": m[1], "files": m[2],
+                            "mtime": m[3]} for m in ms]
+                    out.append({"name": key[0], "size": key[1],
+                                "date": key[2], "count": len(mem),
+                                "members": mem})
+            page = out[offset:offset + limit]
+            nxt = None
+            if offset + limit < len(out):
+                nxt = base64.urlsafe_b64encode(
+                    str(offset + limit).encode()).decode()
+            return {"groups": page, "has_more": offset + limit < len(out),
+                    "next_cursor": nxt}
+        return self._page_prepared(s["kind"], params, cursor, limit)
 
     def groups_status(self):
         with self._lock:

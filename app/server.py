@@ -4402,6 +4402,64 @@ class Handler(BaseHTTPRequestHandler):
             start_thread(_v4_groups_task, task)
             return self._json(200, {"id": task["id"]})
 
+        if p == "/api/search" and method == "POST" and _is_v4():
+            body = self._read_json()
+            if body is None:
+                return self._err(400, "некорректный JSON")
+            kind = body.get("kind")
+            if kind not in ("file", "dir"):
+                return self._err(400, "kind должен быть file или dir")
+            params = {"min_size_mb": body.get("min_size_mb", 0),
+                      "use_date": bool(body.get("use_date")),
+                      "use_hash": bool(body.get("use_hash")),
+                      "hash_mb": int(body.get("hash_mb", 1) or 1),
+                      "ignore_names": bool(body.get("ignore_names"))}
+            try:
+                res = STORE.create_search(kind, params)
+            except Exception as e:
+                return self._err(400, str(e))
+            return self._json(200, res)
+
+        m = re.fullmatch(r"/api/search/([\w-]+)(/totals)?", p)
+        if m and method == "GET" and _is_v4():
+            sid = m.group(1)
+            if m.group(2):  # totals
+                try:
+                    total_groups = 0
+                    files_total = 0
+                    dirs_total = 0
+                    wasted = 0
+                    cursor = None
+                    while True:
+                        page = STORE.search_page(sid, cursor=cursor, limit=200)
+                        for g in page["groups"]:
+                            total_groups += 1
+                            if "files" in g:
+                                files_total += g["count"]
+                                wasted += g["size"] * max(0, g["count"] - 1)
+                            else:
+                                dirs_total += g["count"]
+                        if not page["has_more"]:
+                            break
+                        cursor = page["next_cursor"]
+                    out = {"groups": total_groups, "files_total": files_total,
+                           "dirs_total": dirs_total, "wasted_bytes": wasted}
+                    return self._json(200, {"search_id": sid,
+                                            "totals_state": "done",
+                                            "totals": out})
+                except Exception as e:
+                    return self._err(400, str(e))
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+            except (TypeError, ValueError):
+                limit = 50
+            cursor = qs.get("cursor", [None])[0]
+            try:
+                page = STORE.search_page(sid, cursor=cursor, limit=limit)
+            except Exception as e:
+                return self._err(409, str(e))
+            return self._json(200, {"search_id": sid, **page})
+
         if p == "/api/scan" and method == "POST":
             if _is_v4():
                 return self._v4_scan_start()

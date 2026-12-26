@@ -750,3 +750,43 @@ class TestV4Groups(unittest.TestCase):
         self.st.add_exclusion(os.path.join(self.src, "a"))
         self.assertEqual(self.st.conn.execute(
             "SELECT COUNT(*) FROM search_groups").fetchone()[0], n_before)
+
+
+class TestV4SearchApi(TestV4App):
+    def test_search_id_pagination_and_totals(self):
+        for i in range(4):
+            for d in ("a", "b"):
+                mk(os.path.join(self.src, "g%d" % i, d, "dup.bin"),
+                   bytes([i + 1]) * (1000 + i * 100))
+        self.add_source()
+        # строим подготовленные группы по готовому индексу (без ФС)
+        code, t = self.req("POST", "/api/groups/build")
+        self.assertEqual(code, 200, t)
+        gt = self.wait_task(t["id"])
+        self.assertEqual(gt["state"], "done", gt.get("error"))
+        code, s = self.req("POST", "/api/search",
+                           {"kind": "file", "min_size_mb": 0,
+                            "use_date": False, "use_hash": False})
+        self.assertEqual(code, 200, s)
+        sid = s["search_id"]
+        seen = []
+        cursor = None
+        pages = 0
+        while True:
+            q = "/api/search/" + sid + "?limit=2"
+            if cursor:
+                q += "&cursor=" + cursor
+            code, page = self.req("GET", q)
+            self.assertEqual(code, 200, page)
+            pages += 1
+            for g in page["groups"]:
+                seen.extend(f["path"] for f in g["files"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+        self.assertEqual(pages, 2)
+        self.assertEqual(len(seen), 8)
+        code, tot = self.req("GET", "/api/search/" + sid + "/totals")
+        self.assertEqual(code, 200, tot)
+        self.assertEqual(tot["totals"]["groups"], 4)
+        self.assertEqual(tot["totals"]["files_total"], 8)
