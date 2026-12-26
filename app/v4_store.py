@@ -1615,19 +1615,193 @@ class V4Store:
             return False
         return visible
 
-    def _page_prepared(self, kind, params, cursor, limit):
+    # ---- хэширование кандидатов этапа 2 ----
+
+    def _file_hash_cached(self, path, mb):
+        norm = normalize_path(path)
+        r = self.conn.execute(
+            "SELECT id, size, mtime_ns, ctime_ns, dev, ino FROM files "
+            "WHERE path = ?", (norm,)).fetchone()
+        if not r:
+            raise V4Error("файл отсутствует в индексе: " + norm)
+        h = self.conn.execute(
+            "SELECT size, mtime_ns, ctime_ns, dev, ino, hash FROM file_hashes "
+            "WHERE file_id=? AND hash_scheme=? AND hash_mb=?",
+            (r[0], "sample3-v1", int(mb))).fetchone()
+        if h and tuple(h[:5]) == tuple(r[1:6]):
+            return h[5]
+        st = os.stat(norm, follow_symlinks=False)
+        fp = (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino)
+        if fp != (r[1], r[2], r[3], r[5], r[4]):
+            # метаданные индекса устарели: фиксируем и считаем заново
+            self.upsert_file(norm, os.path.basename(norm), fp[0], int(st.st_mtime),
+                             fp[1], time.time(), fp[2], fp[4], fp[3])
+        val = move_engine.sample3_hash(norm, int(mb) * 1024 * 1024)
+        r2 = self.conn.execute(
+            "SELECT id, size, mtime_ns, ctime_ns, dev, ino FROM files "
+            "WHERE path = ?", (norm,)).fetchone()
+        if r2:
+            self._exec_count(
+                "INSERT INTO file_hashes(file_id, hash_scheme, hash_mb, size, "
+                "mtime_ns, ctime_ns, dev, ino, hash, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_id, "
+                "hash_scheme, hash_mb) DO UPDATE SET size=excluded.size, "
+                "mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns, "
+                "dev=excluded.dev, ino=excluded.ino, hash=excluded.hash, "
+                "updated_at=excluded.updated_at",
+                (r2[0], "sample3-v1", int(mb), r2[1], r2[2], r2[3],
+                 r2[5], r2[4], val, time.time()))
+            self._commit()
+        return val
+
+    def _dir_hash_cached(self, path, mb, excluded_fn):
+        norm = normalize_path(path)
+        r = self.conn.execute(
+            "SELECT id FROM dirs WHERE path = ?", (norm,)).fetchone()
+        if not r:
+            raise V4Error("каталог отсутствует в индексе: " + norm)
+        h = self.conn.execute(
+            "SELECT hash FROM dir_hashes WHERE dir_id=? AND hash_scheme=? "
+            "AND hash_mb=?", (r[0], "sample3-v1", int(mb))).fetchone()
+        if h:
+            return h[0]
+        base = norm.rstrip("/")
+        lines = []
+        stack = [norm]
+        while stack:
+            cur = stack.pop()
+            dc = self.conn.execute(
+                "SELECT id FROM dirs WHERE path = ?", (cur,)).fetchone()
+            if not dc:
+                continue
+            did = dc[0]
+            for pth, size in self.conn.execute(
+                    "SELECT path, size FROM files WHERE parent_id = ?",
+                    (did,)).fetchall():
+                if excluded_fn is not None and excluded_fn(pth):
+                    continue
+                rel = pth[len(base) + 1:]
+                lines.append("%d\t%s\t%d\t%s" % (
+                    len(rel), rel, int(size or 0),
+                    self._file_hash_cached(pth, mb)))
+            for pth in self.conn.execute(
+                    "SELECT path FROM dirs WHERE parent_id = ?",
+                    (did,)).fetchall():
+                p = pth[0]
+                if excluded_fn is not None and excluded_fn(p):
+                    continue
+                stack.append(p)
+        lines.sort()
+        val = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+        self._exec_count(
+            "INSERT INTO dir_hashes(dir_id, hash_scheme, hash_mb, hash, "
+            "updated_at) VALUES (?,?,?,?,?) ON CONFLICT(dir_id, hash_scheme, "
+            "hash_mb) DO UPDATE SET hash=excluded.hash, "
+            "updated_at=excluded.updated_at",
+            (r[0], "sample3-v1", int(mb), val, time.time()))
+        self._commit()
+        return val
+
+    def _hash_members(self, kind, members, params, excluded_fn):
+        mb = int(params.get("hash_mb", 1) or 1)
+        buckets = {}
+        for m in members:
+            try:
+                if kind == "file":
+                    h = self._file_hash_cached(m[0], mb)
+                else:
+                    h = self._dir_hash_cached(m[0], mb, excluded_fn)
+            except (OSError, V4Error):
+                continue
+            buckets.setdefault(h, []).append(m)
+        return [(h, bucket) for h, bucket in buckets.items() if len(bucket) >= 2]
+
+    # ---- страницы по подготовленным группам ----
+
+    def _override_dir_groups(self, mode, params, visible):
         use_date = bool(params.get("use_date"))
         ignore_names = bool(params.get("ignore_names"))
+        min_bytes = int(float(params.get("min_size_mb", 0)) * 1024 * 1024)
+        rows = self.conn.execute(
+            "SELECT d.id, d.path, d.name, d.mtime_sec, "
+            "o.effective_size, o.effective_files, o.effective_nsig, "
+            "o.effective_dsig FROM dir_overrides o JOIN dirs d ON d.id=o.dir_id"
+        ).fetchall()
+        eff = {}
+        for did, path, name, mt, sz, files, nsig, dsig in rows:
+            if not visible(path) or int(sz or 0) <= min_bytes:
+                continue
+            key = self._dir_key(mode, name, sz, nsig, dsig)
+            eff.setdefault(key, (int(sz), []))[1].append(
+                (path, int(sz), int(files or 0), int(mt or 0)))
+        out = []
+        for key, (size, omembers) in eff.items():
+            # подходящие обычные каталоги с тем же сырым ключом
+            if mode == MODE_D1:
+                nm = os.path.basename(omembers[0][0])
+                q = ("SELECT d.path, d.raw_size, d.raw_files, d.mtime_sec "
+                     "FROM dirs d LEFT JOIN dir_overrides o ON o.dir_id=d.id "
+                     "WHERE o.dir_id IS NULL AND d.raw_size=? AND d.name=?")
+                args = (size, nm)
+            elif mode == MODE_D2:
+                nm = os.path.basename(omembers[0][0])
+                q = ("SELECT d.path, d.raw_size, d.raw_files, d.mtime_sec "
+                     "FROM dirs d LEFT JOIN dir_overrides o ON o.dir_id=d.id "
+                     "WHERE o.dir_id IS NULL AND d.raw_size=? AND d.name=? "
+                     "AND d.raw_dsig=?")
+                args = (size, nm, sqlite3.Binary(
+                    self.conn.execute(
+                        "SELECT effective_dsig FROM dir_overrides WHERE dir_id IN "
+                        "(SELECT id FROM dirs WHERE path=?)",
+                        (omembers[0][0],)).fetchone()[0]))
+            elif mode == MODE_D3:
+                q = ("SELECT d.path, d.raw_size, d.raw_files, d.mtime_sec "
+                     "FROM dirs d LEFT JOIN dir_overrides o ON o.dir_id=d.id "
+                     "WHERE o.dir_id IS NULL AND d.raw_size=? "
+                     "AND d.raw_nsig=?")
+                args = (size, sqlite3.Binary(
+                    self.conn.execute(
+                        "SELECT effective_nsig FROM dir_overrides WHERE dir_id IN "
+                        "(SELECT id FROM dirs WHERE path=?)",
+                        (omembers[0][0],)).fetchone()[0]))
+            else:
+                q = ("SELECT d.path, d.raw_size, d.raw_files, d.mtime_sec "
+                     "FROM dirs d LEFT JOIN dir_overrides o ON o.dir_id=d.id "
+                     "WHERE o.dir_id IS NULL AND d.raw_size=? AND d.raw_dsig=?")
+                args = (size, sqlite3.Binary(
+                    self.conn.execute(
+                        "SELECT effective_dsig FROM dir_overrides WHERE dir_id IN "
+                        "(SELECT id FROM dirs WHERE path=?)",
+                        (omembers[0][0],)).fetchone()[0]))
+            members = list(omembers)
+            for path, rsz, rfiles, mt in self.conn.execute(q, args).fetchall():
+                if visible(path):
+                    members.append((path, int(rsz or 0), int(rfiles or 0),
+                                    int(mt or 0)))
+            if len(members) >= 2:
+                out.append({"key": key, "size": size, "members": members})
+        out.sort(key=lambda x: (-x["size"], x["key"]))
+        return out
+
+    def _page_prepared(self, kind, params, cursor, limit):
+        import json as _json
+        use_date = bool(params.get("use_date"))
+        ignore_names = bool(params.get("ignore_names"))
+        use_hash = bool(params.get("use_hash"))
         min_bytes = int(float(params.get("min_size_mb", 0)) * 1024 * 1024)
         sources = self._active_sources()
         if not sources:
             return {"groups": [], "has_more": False, "next_cursor": None}
-        visible = self._search_visible(sources, self.list_exclusions())
+        excludes = self.list_exclusions()
+        visible = self._search_visible(sources, excludes)
+        excluded_fn = make_excluder(excludes)
         if kind == "file":
             mode = MODE_F2 if use_date else MODE_F1
             members_sql = ("SELECT f.path, f.size, f.mtime_sec, f.ino, f.dev "
                            "FROM search_members sm JOIN files f ON f.id=sm.object_id "
                            "WHERE sm.group_id = ? AND sm.object_type='f'")
+            override_keys = set()
+            override_groups = []
         else:
             if ignore_names:
                 mode = MODE_D4 if use_date else MODE_D3
@@ -1640,133 +1814,164 @@ class V4Store:
                            "FROM search_members sm JOIN dirs d ON d.id=sm.object_id "
                            "LEFT JOIN dir_overrides o ON o.dir_id=d.id "
                            "WHERE sm.group_id = ? AND sm.object_type='d'")
-        # cursor = base64(json([size, id]))
+            has_ov = bool(self.conn.execute(
+                "SELECT 1 FROM dir_overrides LIMIT 1").fetchone())
+            override_groups = (self._override_dir_groups(mode, params, visible)
+                               if has_ov else [])
+            override_keys = {g["key"] for g in override_groups}
+        phase = "raw"
         after_size = None
         after_id = None
+        ov_idx = 0
         if cursor:
             try:
-                import json as _json
                 arr = _json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-                after_size, after_id = int(arr[0]), int(arr[1])
+                if isinstance(arr, dict):
+                    phase = arr.get("phase", "raw")
+                    after_size = arr.get("size")
+                    after_id = arr.get("id")
+                    ov_idx = int(arr.get("idx", 0))
+                else:
+                    after_size, after_id = int(arr[0]), int(arr[1])
             except Exception:
                 raise V4Error("некорректный курсор")
-        q = ("SELECT id, size FROM search_groups WHERE mode=? AND size>? ")
-        args = [mode, min_bytes]
-        if after_size is not None:
-            q += "AND (size < ? OR (size = ? AND id > ?)) "
-            args += [after_size, after_size, after_id]
-        q += "ORDER BY size DESC, id ASC"
-        rows = self.conn.execute(q, args).fetchall()
-        groups = []
-        last = None
+        groups_out = []
+        next_cursor = None
         has_more = False
-        for ridx, (gid, size) in enumerate(rows):
-            last = (size, gid)
-            mem = self.conn.execute(members_sql, (gid,)).fetchall()
-            if kind == "file":
-                arr = []
-                for path, fsize, mt, ino, dev in mem:
-                    if not visible(path):
-                        continue
-                    arr.append((path, int(fsize), int(mt or 0), None, None,
-                                ino, dev))
-                if len(arr) < 2:
-                    continue
-                d = int(arr[0][2]) if use_date else None
-                name = os.path.basename(arr[0][0])
-                groups.append((gid, size, name, d, arr))
-            else:
-                arr = []
-                for path, esize, efiles, mt, did, ov in mem:
-                    if ov is not None or not visible(path):
-                        continue
-                    arr.append((path, int(esize), int(efiles or 0),
-                                int(mt or 0)))
-                if len(arr) < 2:
-                    continue
-                name = (os.path.basename(arr[0][0]) if ignore_names
-                        else os.path.basename(arr[0][0]))
-                groups.append((gid, size, name, None, arr))
-            if len(groups) >= limit:
-                has_more = (ridx + 1) < len(rows)
-                break
-        nxt = None
-        if groups:
-            ls, lid = last
-            import json as _json
-            nxt = base64.urlsafe_b64encode(
-                _json.dumps([ls, lid]).encode()).decode()
-        page = []
-        for gid, size, name, date, arr in groups:
-            if kind == "file":
-                files = [{"path": m[0], "size": m[1], "mtime": m[2]}
-                         for m in arr]
-                page.append({"group_id": gid, "name": name, "size": size,
-                             "date": date, "count": len(files),
-                             "files": files, "all_files": files,
-                             "truncated": False})
-            else:
-                members = [{"path": m[0], "size": m[1], "files": m[2],
-                            "mtime": m[3]} for m in arr]
-                page.append({"group_id": gid, "name": name, "size": size,
-                             "date": None, "count": len(members),
-                             "members": members})
-        return {"groups": page, "has_more": has_more,
-                "next_cursor": nxt if has_more else None}
 
-    def search_page(self, search_id, cursor=None, limit=50):
-        import json as _json
+        def emit(size, name, date, members, gid, key_bytes=None):
+            nonlocal groups_out
+            if use_hash:
+                for h, bucket in self._hash_members(kind, members, params,
+                                                    excluded_fn):
+                    if kind == "file":
+                        files = [{"path": m[0], "size": m[1], "mtime": m[2]}
+                                 for m in bucket]
+                        groups_out.append({
+                            "group_id": "%s:%s" % (gid, h[:12]),
+                            "name": name, "size": size, "date": date,
+                            "count": len(files), "files": files,
+                            "all_files": files, "truncated": False,
+                            "hash": h, "hash_mode": True,
+                        })
+                    else:
+                        mem = [{"path": m[0], "size": m[1], "files": m[2],
+                                "mtime": m[3]} for m in bucket]
+                        groups_out.append({
+                            "group_id": "%s:%s" % (gid, h[:12]),
+                            "name": name, "size": size, "date": None,
+                            "count": len(mem), "members": mem,
+                            "hash": h, "hash_mode": True,
+                        })
+            else:
+                if kind == "file":
+                    files = [{"path": m[0], "size": m[1], "mtime": m[2]}
+                             for m in members]
+                    groups_out.append({
+                        "group_id": gid, "name": name, "size": size,
+                        "date": date, "count": len(files), "files": files,
+                        "all_files": files, "truncated": False,
+                    })
+                else:
+                    mem = [{"path": m[0], "size": m[1], "files": m[2],
+                            "mtime": m[3]} for m in members]
+                    groups_out.append({
+                        "group_id": gid, "name": name, "size": size,
+                        "date": None, "count": len(mem), "members": mem,
+                    })
+
+        if phase == "raw":
+            q = ("SELECT id, size, comparison_key FROM search_groups "
+                 "WHERE mode=? AND size>? ")
+            args = [mode, min_bytes]
+            if after_size is not None:
+                q += "AND (size < ? OR (size = ? AND id > ?)) "
+                args += [after_size, after_size, after_id]
+            q += "ORDER BY size DESC, id ASC"
+            cur = self.conn.execute(q, args)
+            last_raw = None
+            while True:
+                row = cur.fetchone()
+                if not row:
+                    break
+                gid, size, ckey = row
+                last_raw = (size, gid)
+                if kind == "dir" and bytes(ckey) in override_keys:
+                    continue
+                mem = self.conn.execute(members_sql, (gid,)).fetchall()
+                if kind == "file":
+                    arr = []
+                    for path, fsize, mt, ino, dev in mem:
+                        if not visible(path):
+                            continue
+                        arr.append((path, int(fsize), int(mt or 0), None,
+                                    None, ino, dev))
+                    if len(arr) < 2:
+                        continue
+                    emit(size, os.path.basename(arr[0][0]),
+                         int(arr[0][2]) if use_date else None, arr, gid, ckey)
+                else:
+                    arr = []
+                    for path, esize, efiles, mt, did, ov in mem:
+                        if ov is not None or not visible(path):
+                            continue
+                        arr.append((path, int(esize), int(efiles or 0),
+                                    int(mt or 0)))
+                    if len(arr) < 2:
+                        continue
+                    emit(size, os.path.basename(arr[0][0]), None, arr, gid,
+                         ckey)
+                if len(groups_out) >= limit:
+                    # есть ли ещё строки или override-группы
+                    if cur.fetchone() is not None or override_groups:
+                        has_more = True
+                        next_cursor = base64.urlsafe_b64encode(
+                            _json.dumps({"phase": "raw",
+                                         "size": last_raw[0],
+                                         "id": last_raw[1]}).encode()
+                        ).decode()
+                    break
+            else:
+                pass
+            if len(groups_out) < limit and not has_more:
+                # переходим к override-группам, если они есть
+                phase = "override"
+                ov_idx = 0
+                has_more = False
+                next_cursor = None
+        if phase == "override" and kind == "dir" and override_groups:
+            while ov_idx < len(override_groups) and len(groups_out) < limit:
+                og = override_groups[ov_idx]
+                ov_idx += 1
+                emit(og["size"], os.path.basename(og["members"][0][0]),
+                     None, og["members"], "ov-%d" % ov_idx, og["key"])
+                if len(groups_out) >= limit and ov_idx < len(override_groups):
+                    has_more = True
+                    next_cursor = base64.urlsafe_b64encode(
+                        _json.dumps({"phase": "override", "idx": ov_idx}).encode()
+                    ).decode()
+                    break
+            if ov_idx < len(override_groups) and not has_more:
+                has_more = True
+                next_cursor = base64.urlsafe_b64encode(
+                    _json.dumps({"phase": "override", "idx": ov_idx}).encode()
+                ).decode()
+        return {"groups": groups_out, "has_more": has_more,
+                "next_cursor": next_cursor}
+
+    def search_page(self, search_id, cursor=None, limit=50, allow_stale=False):
         s = self.get_search(search_id)
         if not s:
             raise V4Error("поиск не найден")
         params = s["params"]
-        if s["data_generation"] != self.data_generation() or \
-                s["scope_generation"] != self.scope_generation():
+        if not allow_stale and (
+                s["data_generation"] != self.data_generation() or
+                s["scope_generation"] != self.scope_generation()):
             raise V4Error("результат поиска устарел — выполните поиск заново")
+        if not self._groups_ready():
+            raise V4Error("подготовленные группы не построены — выполните "
+                          "построение групп")
         limit = max(1, min(int(limit), 200))
-        # Пока этап 2: подготовленные группы для обычных режимов; при
-        # переопределениях/hashing используем полный корректный расчёт и
-        # режем на страницы тем же курсором-смещением.
-        needs_fallback = (bool(params.get("use_hash")) or
-                          (s["kind"] == "dir" and
-                           bool(self.conn.execute(
-                               "SELECT 1 FROM dir_overrides LIMIT 1").fetchone())))
-        if needs_fallback:
-            offset = 0
-            if cursor:
-                try:
-                    offset = int(base64.urlsafe_b64decode(
-                        cursor.encode()).decode())
-                except Exception:
-                    raise V4Error("некорректный курсор")
-            if s["kind"] == "file":
-                cands = self.search_file_groups(0, bool(params.get("use_date")))
-                out = []
-                for key, ms in cands:
-                    files = [{"path": m[0], "size": m[1], "mtime": m[2]}
-                             for m in ms]
-                    out.append({"name": key[0], "size": key[1],
-                                "date": key[2], "count": len(files),
-                                "files": files, "all_files": files,
-                                "truncated": False})
-            else:
-                cands = self.search_dir_groups(
-                    0, bool(params.get("use_date")),
-                    ignore_names=bool(params.get("ignore_names")))
-                out = []
-                for key, ms in cands:
-                    mem = [{"path": m[0], "size": m[1], "files": m[2],
-                            "mtime": m[3]} for m in ms]
-                    out.append({"name": key[0], "size": key[1],
-                                "date": key[2], "count": len(mem),
-                                "members": mem})
-            page = out[offset:offset + limit]
-            nxt = None
-            if offset + limit < len(out):
-                nxt = base64.urlsafe_b64encode(
-                    str(offset + limit).encode()).decode()
-            return {"groups": page, "has_more": offset + limit < len(out),
-                    "next_cursor": nxt}
         return self._page_prepared(s["kind"], params, cursor, limit)
 
     def groups_status(self):

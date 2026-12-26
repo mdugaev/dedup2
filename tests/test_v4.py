@@ -816,3 +816,107 @@ class TestV4SearchExportVerify(TestV4App):
         self.assertEqual(vt["state"], "done", vt.get("error"))
         self.assertIn("updated_result", vt["result"])
         self.assertEqual(vt["result"]["updated_result"]["files_total"], 2)
+
+
+class TestV4Stage2Edge(TestV4App):
+    def _build_groups_and_search(self, kind, **params):
+        code, t = self.req("POST", "/api/groups/build")
+        self.assertEqual(code, 200, t)
+        self.assertEqual(self.wait_task(t["id"])["state"], "done")
+        body = {"kind": kind, "min_size_mb": 0, "use_date": False,
+                "use_hash": False, "hash_mb": 1, "ignore_names": False}
+        body.update(params)
+        code, s = self.req("POST", "/api/search", body)
+        self.assertEqual(code, 200, s)
+        return s["search_id"]
+
+    def _all_groups(self, sid):
+        out, cursor = [], None
+        while True:
+            q = "/api/search/" + sid + "?limit=50"
+            if cursor:
+                q += "&cursor=" + cursor
+            code, p = self.req("GET", q)
+            self.assertEqual(code, 200, p)
+            out.extend(p["groups"])
+            if not p["has_more"]:
+                return out
+            cursor = p["next_cursor"]
+
+    def test_search_dirs_override_and_min_size(self):
+        a = os.path.join(self.src, "a", "Album")
+        b = os.path.join(self.src, "b", "Album")
+        mk(os.path.join(a, "same.bin"), b"S" * 1000)
+        mk(os.path.join(b, "same.bin"), b"S" * 1000)
+        mk(os.path.join(a, "extra", "unique.bin"), b"U" * 500)
+        self.add_source()
+        code, r = self.req("POST", "/api/excludes",
+                           {"path": os.path.join(a, "extra")})
+        self.assertEqual(code, 200, r)
+        sid = self._build_groups_and_search("dir", ignore_names=True)
+        groups = self._all_groups(sid)
+        paths = set()
+        for g in groups:
+            for m in g["members"]:
+                paths.add(m["path"])
+        self.assertIn(a, paths)
+        self.assertIn(b, paths)
+        # min_size_mb применяется: порог больше активного размера → пусто
+        code, s2 = self.req("POST", "/api/search",
+                            {"kind": "dir", "min_size_mb": 10,
+                             "use_date": False, "use_hash": False,
+                             "ignore_names": True})
+        self.assertEqual(self._all_groups(s2["search_id"]), [])
+
+    def test_search_hash_mode_and_min_size(self):
+        # одинаковые имя/размер, разное содержимое: hash-режим не подтверждает
+        for d, data in (("a", b"A" * 1000), ("b", b"B" * 1000)):
+            mk(os.path.join(self.src, d, "same.bin"), data)
+        self.add_source()
+        sid = self._build_groups_and_search("file", use_hash=True, hash_mb=1)
+        self.assertEqual(self._all_groups(sid), [])
+        # одинаковое содержимое: группа подтверждена хэшем
+        mk(os.path.join(self.src, "b", "same.bin"), b"A" * 1000)
+        code, r = self.req("POST", "/api/index/refresh",
+                           {"scope": "all"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(self.wait_task(r["id"])["state"], "done")
+        sid2 = self._build_groups_and_search("file", use_hash=True, hash_mb=1)
+        groups = self._all_groups(sid2)
+        self.assertEqual(len(groups), 1)
+        self.assertTrue(groups[0].get("hash"))
+        # min_size_mb учитывается и в hash-режиме
+        code, s3 = self.req("POST", "/api/search",
+                            {"kind": "file", "min_size_mb": 10,
+                             "use_date": False, "use_hash": True,
+                             "hash_mb": 1})
+        self.assertEqual(self._all_groups(s3["search_id"]), [])
+
+    def test_verify_search_streams_chunks(self):
+        for i in range(12):
+            for d in ("a", "b"):
+                mk(os.path.join(self.src, "g%02d" % i, d, "f.bin"),
+                   bytes([i + 1]) * (1000 + i))
+        self.add_source()
+        sid = self._build_groups_and_search("file", use_hash=False)
+        calls = []
+        orig = self.server.verify_index
+
+        def spy(tab, groups, mb, use_date=False, task=None):
+            calls.append(len(groups))
+            return orig(tab, groups, mb, use_date=use_date, task=task)
+        self.server.verify_index = spy
+        try:
+            code, t = self.req("POST", "/api/search/%s/verify" % sid)
+            self.assertEqual(code, 200, t)
+            vt = self.wait_task(t["id"])
+        finally:
+            self.server.verify_index = orig
+        self.assertEqual(vt["state"], "done", vt.get("error"))
+        self.assertGreaterEqual(len(calls), 2, calls)
+        self.assertTrue(all(n <= 10 for n in calls), calls)
+        self.assertEqual(vt["result"]["updated_result"]["group_count"], 12)
+        code, st = self.req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertIn("peak_rss_mb", st["v4"]["counters"])
+        self.assertGreater(st["v4"]["counters"]["peak_rss_mb"], 0)

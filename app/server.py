@@ -3037,29 +3037,79 @@ def _v4_groups_task(t):
 
 
 def _v4_verify_search_task(t):
+    """Потоковая сверка всего результата search_id: страницы читаются и
+    проверяются частями, без накопления всех входных групп в памяти."""
     sid = t["search_id"]
     s = STORE.get_search(sid)
     if not s:
         raise RuntimeError("поиск не найден")
     tab = s["kind"]
     params = s["params"]
-    groups = []
+    mb = int(params.get("hash_mb", 1))
+    use_date = bool(params.get("use_date"))
+    report_groups = []
+    result_groups = []
     cursor = None
+    chunk = []
+
+    def flush():
+        if not chunk:
+            return
+        rep = verify_index(tab, list(chunk), mb, use_date=use_date, task=t)
+        chunk.clear()
+        report_groups.extend(rep.get("groups") or [])
+        upd = rep.get("updated_result") or {}
+        result_groups.extend(upd.get("groups") or [])
+
     while True:
-        page = STORE.search_page(sid, cursor=cursor, limit=200)
+        if t["cancel"].is_set():
+            raise Cancelled()
+        page = STORE.search_page(sid, cursor=cursor, limit=20,
+                                 allow_stale=True)
         for g in page["groups"]:
             if tab == "file":
                 paths = [f["path"] for f in (g.get("all_files") or g["files"])]
             else:
                 paths = [m["path"] for m in (g.get("members") or [])]
-            groups.append({"name": g.get("name"), "size": g.get("size"),
-                           "date": g.get("date"), "hash": g.get("hash"),
-                           "paths": paths})
+            chunk.append({"name": g.get("name"), "size": g.get("size"),
+                          "date": g.get("date"), "hash": g.get("hash"),
+                          "paths": paths})
+            if len(chunk) >= 10:
+                flush()
+                if t["cancel"].is_set():
+                    raise Cancelled()
         if not page["has_more"]:
             break
         cursor = page["next_cursor"]
-    rep = verify_index(tab, groups, int(params.get("hash_mb", 1)),
-                       use_date=bool(params.get("use_date")), task=t)
+    flush()
+    # Итоговый updated_result того же формата, что build_verified_result
+    if tab == "file":
+        files_total = sum(len(g.get("all_files") or g.get("files") or [])
+                          for g in result_groups)
+        wasted = sum((g.get("size") or 0) * max(0, (g.get("count") or 1) - 1)
+                     for g in result_groups)
+        updated = {"kind": "file", "groups": result_groups,
+                   "group_count": len(result_groups),
+                   "files_total": files_total, "wasted_bytes": wasted,
+                   "freed_bytes": sum(g.get("freed_bytes", 0)
+                                      for g in result_groups)}
+    else:
+        dirs_total = sum(len(g.get("members") or []) for g in result_groups)
+        updated = {"kind": "dir", "groups": result_groups,
+                   "group_count": len(result_groups),
+                   "dirs_total": dirs_total}
+    updated.update({
+        "hash_mode": True, "prefix_mb": mb, "inaccessible": [],
+        "errors": {}, "incomplete_groups": [], "verified": True,
+        "verified_at": time.time(), "verified_hash_mb": mb,
+        "verified_hash_scheme": HASH_SCHEME,
+        "index_generation": STORE.index_generation(),
+    })
+    rep = {"tab": tab, "groups": report_groups,
+           "checked_at": time.time(), "hash_mb": mb,
+           "use_date": use_date, "updated_result": updated,
+           "index_changed": True,
+           "index_generation": STORE.index_generation()}
     _store_verify_result(tab, rep)
     V4_VERIFIED[sid] = rep
     return rep
