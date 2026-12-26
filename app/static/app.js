@@ -136,6 +136,7 @@ const state = {
   benchPicker: { path: null },
   history: { events: [], limit: 500, timer: null },
   dbBusy: false, dbInfo: null, indexJob: null, refreshJob: null,
+  isV4: false, groupsReady: false,
 };
 
 function anyActive() {
@@ -201,6 +202,8 @@ async function loadState() {
   renderDbCheck(st.db_check);
   applySettings(st.settings);
   state.index = st.index || state.index;
+  state.isV4 = !!st.v4;
+  state.groupsReady = !!(st.v4 && st.v4.groups && st.v4.groups.ready);
   state.code_mtime = st.code_mtime || 0;
   state.bootId = st.boot_id || null;
   if (state.index.stats_pending) scheduleStatsRefresh();
@@ -746,11 +749,157 @@ function scanParams(kind, walk) {
            ignore_names: kind === "dir" && $("dir-ignore-names").checked };
 }
 
+async function waitSimpleTask(tid, statusCb) {
+  let delay = 250;
+  for (;;) {
+    let t;
+    try { t = await api("/api/task/" + tid); }
+    catch (e) {
+      if (isTransientApiError(e)) {
+        if (statusCb) statusCb("связь потеряна — повторяю…");
+        await new Promise((r) => setTimeout(r, delay));
+        delay = Math.min(delay * 1.5, 3000);
+        continue;
+      }
+      throw e;
+    }
+    if (t.state !== "running") return t;
+    if (statusCb) {
+      const msg = t.message || t.phase || "выполняется…";
+      statusCb(msg + (t.dirs_seen ? `; каталогов ${t.dirs_seen}` : ""));
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+}
+
+function v4GroupsResult(kind, groups, meta) {
+  const wasted = groups.reduce((a, g) => a + (g.size || 0) * Math.max(0, (g.count || 0) - 1), 0);
+  const filesTotal = groups.reduce((a, g) => a + (g.count || 0), 0);
+  return Object.assign({
+    kind: kind, groups: groups, group_count: groups.length,
+    files_total: filesTotal, dirs_total: filesTotal,
+    wasted_bytes: wasted, freed_bytes: 0,
+    errors: {}, inaccessible: [], incomplete_groups: [],
+    hash_mode: false, paginated: true, search_id: null,
+    has_more: false, next_cursor: null, totals_state: "pending",
+    totals: null, loaded_groups: groups.length,
+  }, meta || {});
+}
+
+async function startScanV4(kind, params) {
+  const job = state.jobs[kind];
+  job.scanResult = null;
+  job.searchId = null;
+  job.refreshOnly = false;
+  job.stale = false;
+  job.paused = false;
+  job.stopping = false;
+  job.phase = "query";
+  job.active = true;
+  renderResults(kind);
+  renderDraft(kind, null);
+  updateScanButton(kind);
+  lockUI();
+  showProgress(kind, true, "подготовка поиска…");
+  setBar(kind, null);
+  updateSlot(kind);
+  try {
+    if (!state.groupsReady) {
+      showProgress(kind, true, "построение подготовленных групп дубликатов…");
+      const gt = await api("/api/groups/build", "POST", {});
+      const done = await waitSimpleTask(gt.id, (m) => showProgress(kind, true, m));
+      if (done.state !== "done") {
+        throw new Error(done.error || "построение групп не завершено");
+      }
+      state.groupsReady = true;
+    }
+    showProgress(kind, true, "поиск по индексу…");
+    const s = await api("/api/search", "POST", params);
+    job.searchId = s.search_id;
+    const page = await api("/api/search/" + s.search_id + "?limit=50");
+    const res = v4GroupsResult(kind, page.groups || [], {
+      search_id: s.search_id, has_more: !!page.has_more,
+      next_cursor: page.next_cursor || null,
+    });
+    job.active = false;
+    job.scanResult = res;
+    showProgress(kind, false); setBar(kind, null);
+    updateScanButton(kind); lockUI(); updateButtons();
+    renderResults(kind);
+    loadSearchTotals(kind);
+  } catch (e) {
+    job.active = false;
+    job.searchId = null;
+    showProgress(kind, false); setBar(kind, null);
+    updateScanButton(kind); lockUI();
+    renderError(kind, e.message || String(e));
+  }
+}
+
+async function loadSearchTotals(kind) {
+  const job = state.jobs[kind];
+  const res = job.scanResult;
+  if (!res || !res.paginated || !res.search_id) return;
+  try {
+    const t = await api("/api/search/" + res.search_id + "/totals");
+    if (job.scanResult !== res) return;
+    res.totals_state = "done";
+    res.totals = t.totals || null;
+    if (res.totals) {
+      res.group_count = res.totals.groups;
+      if (kind === "file") {
+        res.files_total = res.totals.files_total;
+        res.wasted_bytes = res.totals.wasted_bytes;
+      } else {
+        res.dirs_total = res.totals.dirs_total;
+      }
+    }
+    renderResults(kind);
+  } catch (e) { /* итоги не критичны для первой страницы */ }
+}
+
+async function loadMoreSearch(kind) {
+  const job = state.jobs[kind];
+  const res = job.scanResult;
+  if (!res || !res.search_id || !res.has_more) return;
+  const btn = document.getElementById(kind + "-load-more");
+  if (btn) { btn.disabled = true; btn.textContent = "Загрузка…"; }
+  try {
+    const q = "/api/search/" + res.search_id + "?limit=50" +
+      (res.next_cursor ? "&cursor=" + encodeURIComponent(res.next_cursor) : "");
+    const page = await api(q);
+    res.groups = res.groups.concat(page.groups || []);
+    res.has_more = !!page.has_more;
+    res.next_cursor = page.next_cursor || null;
+    res.loaded_groups = res.groups.length;
+    if (res.totals_state !== "done") {
+      res.group_count = res.groups.length;
+      if (kind === "file") {
+        res.files_total = res.groups.reduce((a, g) => a + (g.count || 0), 0);
+        res.wasted_bytes = res.groups.reduce((a, g) => a + (g.size || 0) * Math.max(0, (g.count || 1) - 1), 0);
+      } else {
+        res.dirs_total = res.groups.reduce((a, g) => a + (g.count || 0), 0);
+      }
+    }
+    renderResults(kind);
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = "Показать ещё"; }
+    alert("Не удалось загрузить следующую страницу: " + e.message);
+  }
+}
+
 async function startScan(kind) {
   const job = state.jobs[kind];
   if (job.timer || (job.active && !job.paused)) return; // уже идёт
   const params = scanParams(kind, false);
   if (!params) return;
+  if (state.isV4) {
+    return startScanV4(kind, {
+      kind: kind, min_size_mb: params.min_size_mb,
+      use_date: params.use_date, use_hash: params.use_hash,
+      hash_mb: params.hash_mb, ignore_names: params.ignore_names,
+    });
+  }
   job.scanResult = null;
   job.refreshOnly = false;  // M6: обычный поиск снимает пометки обновления
   job.stale = false;
@@ -818,6 +967,24 @@ async function checkRelevance(kind) {
   if (anyActive()) { alert("Дождитесь завершения текущей задачи — индекс в базе изменяется"); return; }
   const mb = hashField();
   if (mb === null) return;
+  if (state.isV4 && job.searchId) {
+    const vj = { active: true, taskId: null, timer: null, stopping: false };
+    job.verifyJob = vj;
+    lockUI(); updateButtons();
+    showProgress(kind, true, "запуск сверки всего результата поиска…");
+    setBar(kind, null); updateSlot(kind);
+    try {
+      const t = await api("/api/search/" + job.searchId + "/verify", "POST", {});
+      vj.taskId = t.id;
+      pollVerify(kind, vj);
+    } catch (e) {
+      job.verifyJob = null; vj.active = false;
+      showProgress(kind, false); setBar(kind, null);
+      lockUI(); updateButtons(); updateSlot(kind);
+      renderRelevanceError(kind, "Не удалось начать проверку: " + e.message);
+    }
+    return;
+  }
   const groups = (job.scanResult.groups || [])
     .concat(job.scanResult.incomplete_groups || [])
     .map((g) => ({
@@ -899,6 +1066,7 @@ function pollVerify(kind, vj) {
         const rep = t.result;
         if (rep.updated_result) {
           job.scanResult = rep.updated_result;
+          job.searchId = null;
           job.stale = false;
           renderResults(kind);
         }
@@ -1264,7 +1432,16 @@ function renderResults(kind) {
   // сводка
   const sum = document.createElement("div");
   sum.className = "summary";
-  if (res.kind === "file") {
+  if (res.paginated) {
+    const totalTxt = res.totals_state === "done" && res.totals
+      ? `Всего групп: <b>${res.totals.groups}</b>` +
+        (res.kind === "file"
+          ? ` · файлов: <b>${res.totals.files_total}</b> · лишний объём: <b>${fmtSize(res.totals.wasted_bytes || 0)}</b>`
+          : ` · каталогов: <b>${res.totals.dirs_total}</b>`)
+      : "Точные итоги досчитываются…";
+    sum.innerHTML = `${totalTxt} · показано групп: <b>${res.groups.length}</b>`;
+    box.appendChild(sum);
+  } else if (res.kind === "file") {
     sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · файлов: <b>${res.files_total}</b>` +
                     ` · лишний объём: <b>${fmtSize(res.wasted_bytes)}</b>` +
                     // M3: hardlink-имена одного inode место не занимают —
@@ -1276,8 +1453,8 @@ function renderResults(kind) {
     sum.innerHTML = `Найдено групп: <b>${res.group_count}</b> · каталогов: <b>${res.dirs_total}</b>` +
                     (res.verified ? ` · проверено sample3-v1, N = ${res.verified_hash_mb || res.prefix_mb} МБ`
                                   : (res.hash_mode ? ` · хэш первых ${res.prefix_mb} МБ` : ""));
+    box.appendChild(sum);
   }
-  box.appendChild(sum);
 
   // H7: ошибки хэширования видны и тогда, когда групп нет
   const errKeys = Object.keys(res.errors || {});
@@ -1354,6 +1531,24 @@ function renderResults(kind) {
       div.appendChild(e);
     }
     box.appendChild(div);
+  }
+  if (res.paginated) {
+    const p = document.createElement("div");
+    p.className = "controls";
+    if (res.has_more) {
+      const b = document.createElement("button");
+      b.className = "btn";
+      b.id = kind + "-load-more";
+      b.textContent = "Показать ещё 50 групп";
+      b.onclick = () => loadMoreSearch(kind);
+      p.appendChild(b);
+    } else {
+      const h = document.createElement("span");
+      h.className = "hint";
+      h.textContent = "Загружены все найденные группы.";
+      p.appendChild(h);
+    }
+    box.appendChild(p);
   }
 }
 
@@ -2616,8 +2811,16 @@ function init() {
       updateButtons();
     }
   });
-  $("file-export").onclick = () => { window.location = "/api/export?kind=file"; };
-  $("dir-export").onclick = () => { window.location = "/api/export?kind=dir"; };
+  $("file-export").onclick = () => {
+    const j = state.jobs.file;
+    window.location = j.searchId ? "/api/export?search_id=" + encodeURIComponent(j.searchId)
+                                 : "/api/export?kind=file";
+  };
+  $("dir-export").onclick = () => {
+    const j = state.jobs.dir;
+    window.location = j.searchId ? "/api/export?search_id=" + encodeURIComponent(j.searchId)
+                                 : "/api/export?kind=dir";
+  };
   $("file-scan").onclick = () => {
     const job = state.jobs.file;
     if (job.paused &&
