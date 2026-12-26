@@ -378,6 +378,7 @@ async function reconnect(kind, info, attempt) {
       // продолжаем переподключаться к задаче на сервере
       const n = attempt || 0;
       job.active = true;
+      resetProgress(kind);
       showProgress(kind, true, "связь с сервером потеряна — переподключаюсь…");
       lockUI();
       setTimeout(() => reconnect(kind, info, n + 1),
@@ -405,8 +406,8 @@ async function reconnect(kind, info, attempt) {
   updateSlot(kind);
   lockUI();
   if (job.paused) {
+    resetProgress(kind);
     showProgress(kind, true, "Пауза: прогресс сохранён. «Продолжить» — с этого места.");
-    $(kind + "-progress").querySelector(".bar").hidden = true;
   } else {
     poll(kind);
   }
@@ -440,9 +441,8 @@ function renderDraft(kind, info) {
       job.stopping = false;
       job.phase = "hash";
       renderDraft(kind, null);
+      resetProgress(kind);
       showProgress(kind, true, "продолжаю…");
-      $(kind + "-progress").querySelector(".bar").hidden = false;
-      setBar(kind, null);
       updateScanButton(kind);
       lockUI();
       poll(kind);
@@ -636,35 +636,238 @@ function initTabs() {
 // Прогресс, слот кнопок, блокировки
 // ---------------------------------------------------------------------------
 
-function showProgress(kind, on, text) {
-  $(kind + "-progress").hidden = !on;
-  if (text !== undefined) $(kind + "-ptext").textContent = text;
+const PHASE_TITLES = {
+  prepare: "Подготовка",
+  probe: "Оценка объёма",
+  walk: "Обход файлов и каталогов",
+  aggregate: "Агрегация подписей",
+  finalize: "Завершение обновления индекса",
+  query: "Поиск по индексу",
+  groups: "Построение групп дубликатов",
+  hash: "Хэширование",
+  full_hash: "Полный SHA-256",
+  verify: "Сверка актуальности",
+  disk_check: "Проверка путей и состава на диске",
+  plan: "Сборка плана",
+  move: "Перемещение в корзину",
+  read: "Чтение файла и SHA-256",
+  indexes: "Построение индексов поиска",
+};
+const UNIT_NAMES = {
+  objects: "объектов", dirs: "каталогов", files: "файлов", bytes: "байт",
+  modes: "режимов", steps: "шагов", groups: "групп", items: "элементов",
+};
+
+function fmtNum(n) {
+  const v = Number(n || 0);
+  if (!isFinite(v)) return "0";
+  return Math.round(v).toLocaleString("ru-RU");
 }
 
-function progressText(t) {
-  if (t.total) {
-    const done = t.hashed || 0;
-    const pct = Math.round(done * 100 / t.total);
-    return `хэширование: ${done} из ${t.total} (${pct}%)` +
-           (t.message ? " · " + t.message : "");
-  }
-  const phase = t.phase === "hash" ? "хэширование" :
-                t.phase === "query" ? "поиск" : "обход";
-  if (t.phase === "query") return t.message || "поиск по индексу…";
-  return `${phase}: просмотрено ${t.files_seen} записей, каталогов ${t.dirs_seen}` +
-         (t.message ? " · " + t.message : "");
+function fmtDuration(sec) {
+  if (sec === null || sec === undefined || !isFinite(sec) || sec < 0) return "";
+  let s = Math.round(sec);
+  if (s < 60) return s + " с";
+  const m = Math.floor(s / 60); s = s % 60;
+  if (m < 60) return m + " мин" + (s ? " " + s + " с" : "");
+  const h = Math.floor(m / 60); const mm = m % 60;
+  return h + " ч" + (mm ? " " + mm + " мин" : "");
 }
 
-// Полоса прогресса: в фазе хэширования — процент «X из Y», иначе — бегунок
-function setBar(kind, t) {
-  const fill = $(kind + "-progress").querySelector(".bar-fill");
-  if (t && t.total) {
-    const pct = Math.min(100, Math.round((t.hashed || 0) * 100 / t.total));
-    fill.classList.remove("indet");
-    fill.style.width = pct + "%";
+function fmtRate(rate, unit) {
+  if (rate === null || rate === undefined || !(rate > 0)) return "";
+  if (unit === "bytes") return fmtSize(rate) + "/с";
+  const v = rate < 10 ? Math.round(rate * 10) / 10 : Math.round(rate);
+  const name = UNIT_NAMES[unit] || "ед.";
+  return String(v).replace(".", ",") + " " + name + "/с";
+}
+
+function inferClientProgress(t) {
+  // Резерв для старых/неинструментированных задач: только честные поля.
+  const p = {
+    phase: t.phase || "", unit: "items", done: 0, total: null,
+    known: false, estimated: false, estimate_source: null,
+    estimate_revised: false, percent: null, files_done: t.files_seen || 0,
+    dirs_done: t.dirs_seen || 0, current_path: t.message || "",
+    message: t.message || "", elapsed_sec: null, rate: null,
+    rate_unit: null, eta_sec: null,
+  };
+  if (t.full_total_bytes !== undefined && t.full_total_bytes !== null) {
+    p.unit = "bytes"; p.total = t.full_total_bytes;
+    p.done = t.full_done_bytes || 0;
+  } else if (t.total_bytes !== undefined && t.total_bytes !== null) {
+    p.unit = "bytes"; p.total = t.total_bytes;
+    p.done = t.done_bytes || 0;
+  } else if (t.total !== undefined && t.total !== null && t.total !== 0) {
+    p.unit = (t.phase === "hash" || t.phase === "verify") ? "files" :
+             (t.phase === "indexes" ? "steps" : "items");
+    p.total = t.total; p.done = t.hashed || 0;
+  } else if (t.phase === "walk" || t.phase === "probe") {
+    p.unit = "objects"; p.done = p.files_done + p.dirs_done;
   } else {
-    fill.classList.add("indet");
-    fill.style.width = "";
+    return p;
+  }
+  p.known = p.total !== null; p.estimate_source = "exact";
+  if (p.total > 0) {
+    let pct = p.done * 100 / p.total;
+    if (t.state !== "done") pct = Math.min(99, pct);
+    p.percent = Math.round(pct * 10) / 10;
+  } else if (p.total === 0) {
+    p.percent = t.state === "done" ? 100 : 0;
+  }
+  return p;
+}
+
+function setProgressText(kind, text) {
+  const el = $(kind + "-ptext");
+  if (!el) return;
+  el.textContent = text || "";
+  el.title = text || "";
+}
+
+function resetProgress(kind) {
+  const box = $(kind + "-progress");
+  if (!box) return;
+  const title = $(kind + "-ptitle");
+  const pct = $(kind + "-ppct");
+  const meta = $(kind + "-pmeta");
+  if (title) title.textContent = "";
+  if (pct) pct.textContent = "";
+  if (meta) meta.innerHTML = "";
+  const bar = box.querySelector(".bar");
+  const fill = box.querySelector(".bar-fill");
+  if (bar) bar.hidden = true;
+  if (fill) { fill.classList.remove("indet"); fill.style.width = ""; }
+  setProgressText(kind, "");
+}
+
+function showProgress(kind, on, text) {
+  const box = $(kind + "-progress");
+  if (!box) return;
+  if (!on) { box.hidden = true; return; }
+  if (box.hidden) { box.hidden = false; resetProgress(kind); }
+  if (text !== undefined) setProgressText(kind, text);
+}
+
+function hideProgressBar(kind) {
+  const box = $(kind + "-progress");
+  if (!box) return;
+  const bar = box.querySelector(".bar");
+  if (bar) bar.hidden = true;
+  const pct = $(kind + "-ppct");
+  if (pct) pct.textContent = "";
+}
+
+// Единая отрисовка прогресса задачи: фаза, честный процент (или "≈" для
+// оценки), реальные счётчики, текущий путь, время/скорость/ETA (если
+// надёжны). Бегущей полоски нет: при неизвестном объёме полоса скрыта,
+// но счётчики и время продолжают обновляться.
+function renderTaskProgress(kind, t, opts) {
+  opts = opts || {};
+  const box = $(kind + "-progress");
+  if (!box) return;
+  const p = (t && t.progress) ? t.progress : inferClientProgress(t || {});
+  box.hidden = false;
+  const titleEl = $(kind + "-ptitle");
+  const pctEl = $(kind + "-ppct");
+  const metaEl = $(kind + "-pmeta");
+  const bar = box.querySelector(".bar");
+  const fill = box.querySelector(".bar-fill");
+  let title = PHASE_TITLES[p.phase] || p.phase || "Выполняется";
+  if (p.phase === "groups" && p.phase_index) {
+    title = PHASE_TITLES.groups;
+  }
+  if (p.phase_index && p.phase_count) {
+    title += ` (${p.phase_index} из ${p.phase_count})`;
+  }
+  if (titleEl) titleEl.textContent = title;
+  const hasTotal = p.known && p.total !== null && p.total !== undefined;
+  const hasPct = hasTotal && p.percent !== null &&
+                 p.percent !== undefined && Number(p.total) > 0;
+  if (pctEl) {
+    pctEl.textContent = hasPct
+      ? (p.estimated ? "≈ " : "") + Math.round(Number(p.percent)) + "%"
+      : "";
+  }
+  if (bar && fill) {
+    if (hasPct) {
+      bar.hidden = false;
+      fill.classList.remove("indet");
+      const w = Math.max(0, Math.min(100, Number(p.percent)));
+      fill.style.width = w + "%";
+    } else {
+      bar.hidden = true;
+      fill.classList.remove("indet");
+      fill.style.width = "";
+    }
+  }
+  const parts = [];
+  if (p.unit === "bytes") {
+    let s = "прочитано: " + fmtSize(Number(p.done || 0));
+    if (hasTotal) s += " из " + fmtSize(Number(p.total));
+    parts.push(s);
+  } else if (p.unit === "modes") {
+    if (hasTotal) {
+      parts.push(`режимов: ${Math.floor(Number(p.done || 0))} из ${fmtNum(p.total)}`);
+    }
+  } else if (p.unit === "dirs") {
+    let s = "пройдено каталогов: " + fmtNum(p.done);
+    if (hasTotal) s += " из " + (p.estimated ? "≈ " : "") + fmtNum(p.total);
+    parts.push(s);
+  } else if (p.unit === "files" || p.unit === "groups" ||
+             p.unit === "steps" || p.unit === "items") {
+    const name = UNIT_NAMES[p.unit] || "элементов";
+    if (hasTotal) {
+      parts.push(`пройдено: ${fmtNum(p.done)} из ${p.estimated ? "≈ " : ""}${fmtNum(p.total)} ${name}`);
+    } else if (Number(p.done || 0) > 0) {
+      parts.push(`пройдено: ${fmtNum(p.done)} ${name}`);
+    }
+  } else if (p.unit === "objects") {
+    if (p.phase === "walk" || p.phase === "probe" || p.phase === "finalize") {
+      let s = `пройдено: ${fmtNum(p.dirs_done)} каталогов · ${fmtNum(p.files_done)} файлов`;
+      if (hasTotal) s += ` из ${p.estimated ? "≈ " : ""}${fmtNum(p.total)} объектов`;
+      parts.push(s);
+    } else {
+      let s = `обработано объектов: ${fmtNum(p.done)}`;
+      if (hasTotal) s += ` из ${fmtNum(p.total)}`;
+      parts.push(s);
+    }
+  } else if (Number(p.done || 0) > 0 || hasTotal) {
+    let s = "пройдено: " + fmtNum(p.done);
+    if (hasTotal) s += " из " + fmtNum(p.total);
+    parts.push(s);
+  }
+  if (!hasTotal && !["prepare", "finalize", "plan", "query", "search"].includes(p.phase)
+      && !(p.unit === "objects" && (p.phase === "walk" || p.phase === "probe"))) {
+    parts.push("объём заранее неизвестен");
+  }
+  if (p.estimated) {
+    if (p.estimate_source === "prev_index") parts.push("объём по прошлому индексу");
+    else if (p.estimate_source === "sample") parts.push("объём — грубая оценка");
+  }
+  if (p.estimate_revised) parts.push("оценка уточнена");
+  if (p.elapsed_sec !== null && p.elapsed_sec !== undefined) {
+    let s = "прошло " + fmtDuration(p.elapsed_sec);
+    const rs = fmtRate(p.rate, p.unit);
+    if (rs) s += " · скорость " + rs;
+    if (p.eta_sec !== null && p.eta_sec !== undefined) {
+      s += " · осталось ≈ " + fmtDuration(p.eta_sec);
+    }
+    parts.push(s);
+  }
+  if (metaEl) {
+    metaEl.innerHTML = "";
+    for (const part of parts) {
+      const sp = document.createElement("span");
+      sp.textContent = part;
+      metaEl.appendChild(sp);
+    }
+  }
+  if (opts.textOverride) {
+    setProgressText(kind, opts.textOverride);
+  } else {
+    const text = p.current_path || p.message || opts.defaultText || "";
+    setProgressText(kind, text);
   }
 }
 
@@ -756,7 +959,7 @@ async function waitSimpleTask(tid, statusCb) {
     try { t = await api("/api/task/" + tid); }
     catch (e) {
       if (isTransientApiError(e)) {
-        if (statusCb) statusCb("связь потеряна — повторяю…");
+        if (statusCb) statusCb(null, "связь потеряна — повторяю…");
         await new Promise((r) => setTimeout(r, delay));
         delay = Math.min(delay * 1.5, 3000);
         continue;
@@ -764,10 +967,7 @@ async function waitSimpleTask(tid, statusCb) {
       throw e;
     }
     if (t.state !== "running") return t;
-    if (statusCb) {
-      const msg = t.message || t.phase || "выполняется…";
-      statusCb(msg + (t.dirs_seen ? `; каталогов ${t.dirs_seen}` : ""));
-    }
+    if (statusCb) statusCb(t, null);
     await new Promise((r) => setTimeout(r, 350));
   }
 }
@@ -800,19 +1000,23 @@ async function startScanV4(kind, params) {
   renderDraft(kind, null);
   updateScanButton(kind);
   lockUI();
+  resetProgress(kind);
   showProgress(kind, true, "подготовка поиска…");
-  setBar(kind, null);
   updateSlot(kind);
   try {
     if (!state.groupsReady) {
       showProgress(kind, true, "построение подготовленных групп дубликатов…");
       const gt = await api("/api/groups/build", "POST", {});
-      const done = await waitSimpleTask(gt.id, (m) => showProgress(kind, true, m));
+      const done = await waitSimpleTask(gt.id, (task, netText) => {
+        if (netText) setProgressText(kind, netText);
+        else if (task) renderTaskProgress(kind, task);
+      });
       if (done.state !== "done") {
         throw new Error(done.error || "построение групп не завершено");
       }
       state.groupsReady = true;
     }
+    resetProgress(kind);
     showProgress(kind, true, "поиск по индексу…");
     const s = await api("/api/search", "POST", params);
     job.searchId = s.search_id;
@@ -823,14 +1027,16 @@ async function startScanV4(kind, params) {
     });
     job.active = false;
     job.scanResult = res;
-    showProgress(kind, false); setBar(kind, null);
+    showProgress(kind, false);
+    resetProgress(kind);
     updateScanButton(kind); lockUI(); updateButtons();
     renderResults(kind);
     loadSearchTotals(kind);
   } catch (e) {
     job.active = false;
     job.searchId = null;
-    showProgress(kind, false); setBar(kind, null);
+    showProgress(kind, false);
+    resetProgress(kind);
     updateScanButton(kind); lockUI();
     renderError(kind, e.message || String(e));
   }
@@ -945,8 +1151,8 @@ async function startScan(kind) {
   renderDraft(kind, null);  // новый поиск сбрасывает черновик вкладки
   updateScanButton(kind);
   lockUI();
+  resetProgress(kind);
   showProgress(kind, true, "запуск…");
-  setBar(kind, null);
   updateSlot(kind);
   try {
     const t = await api("/api/scan", "POST", params);
@@ -955,6 +1161,7 @@ async function startScan(kind) {
   } catch (e) {
     job.active = false;
     showProgress(kind, false);
+    resetProgress(kind);
     updateScanButton(kind);
     lockUI();
     renderError(kind, e.message);
@@ -978,8 +1185,8 @@ async function refreshIndex(kind) {
   job.active = true;
   updateScanButton(kind);
   lockUI();
+  resetProgress(kind);
   showProgress(kind, true, "обновление индекса…");
-  setBar(kind, null);
   updateSlot(kind);
   try {
     const t = await api("/api/scan", "POST", params);
@@ -989,6 +1196,7 @@ async function refreshIndex(kind) {
     job.active = false;
     job.refreshOnly = false;  // не запущено — пометку обновления не держим
     showProgress(kind, false);
+    resetProgress(kind);
     updateScanButton(kind);
     lockUI();
     renderError(kind, e.message);
@@ -1005,15 +1213,16 @@ async function checkRelevance(kind) {
     const vj = { active: true, taskId: null, timer: null, stopping: false };
     job.verifyJob = vj;
     lockUI(); updateButtons();
+    resetProgress(kind);
     showProgress(kind, true, "запуск сверки всего результата поиска…");
-    setBar(kind, null); updateSlot(kind);
+    updateSlot(kind);
     try {
       const t = await api("/api/search/" + job.searchId + "/verify", "POST", {});
       vj.taskId = t.id;
       pollVerify(kind, vj);
     } catch (e) {
       job.verifyJob = null; vj.active = false;
-      showProgress(kind, false); setBar(kind, null);
+      showProgress(kind, false); resetProgress(kind);
       lockUI(); updateButtons(); updateSlot(kind);
       renderRelevanceError(kind, "Не удалось начать проверку: " + e.message);
     }
@@ -1033,8 +1242,8 @@ async function checkRelevance(kind) {
   const vj = { active: true, taskId: null, timer: null, stopping: false };
   job.verifyJob = vj;
   lockUI(); updateButtons();
+  resetProgress(kind);
   showProgress(kind, true, "запуск сверки актуальности…");
-  setBar(kind, null);
   updateSlot(kind);
   try {
     const t = await api("/api/index/verify", "POST",
@@ -1045,7 +1254,7 @@ async function checkRelevance(kind) {
   } catch (e) {
     job.verifyJob = null;
     vj.active = false;
-    showProgress(kind, false); setBar(kind, null);
+    showProgress(kind, false); resetProgress(kind);
     lockUI(); updateButtons(); updateSlot(kind);
     renderRelevanceError(kind, "Не удалось начать проверку: " + e.message);
   }
@@ -1057,7 +1266,7 @@ function finishVerifyUI(kind, vj) {
   const job = state.jobs[kind];
   if (job.verifyJob === vj) job.verifyJob = null;
   showProgress(kind, false);
-  setBar(kind, null);
+  resetProgress(kind);
   lockUI(); updateButtons(); updateSlot(kind);
 }
 
@@ -1076,8 +1285,7 @@ function pollVerify(kind, vj) {
   pollTask(vj, {
     interval: 700,
     onNet: () => {
-      if (!vj.stopping) showProgress(kind, true,
-        "связь с сервером потеряна — повторяю запрос…");
+      if (!vj.stopping) setProgressText(kind, "связь с сервером потеряна — повторяю запрос…");
     },
     onGone: (e) => {
       finishVerifyUI(kind, vj);
@@ -1085,14 +1293,10 @@ function pollVerify(kind, vj) {
     },
     onTask: (t) => {
       if (t.state === "running") {
-        const total = t.total || 0;
-        const done = t.hashed || 0;
-        const pct = total ? Math.round(done * 100 / total) : null;
-        const text = "сверка актуальности: " +
-          (total ? `${done} из ${total} (${pct}%)` : "проверка…") +
-          (t.message ? " · " + t.message : "");
-        if (!vj.stopping) showProgress(kind, true, text);
-        setBar(kind, t);
+        renderTaskProgress(kind, t, {
+          textOverride: vj.stopping
+            ? "останавливаю проверку актуальности…" : null,
+        });
         return false;
       }
       finishVerifyUI(kind, vj);
@@ -1132,6 +1336,7 @@ async function reconnectVerify(kind, info, attempt) {
       const n = attempt || 0;
       const job = state.jobs[kind];
       job.verifyJob = { active: true, taskId: info.id, timer: null, stopping: false };
+      resetProgress(kind);
       showProgress(kind, true, "связь с сервером потеряна — переподключаюсь…");
       lockUI(); updateButtons(); updateSlot(kind);
       setTimeout(() => reconnectVerify(kind, info, n + 1),
@@ -1163,6 +1368,7 @@ async function reconnectVerify(kind, info, attempt) {
   const vj = { active: true, taskId: t.id, timer: null, stopping: false };
   state.jobs[kind].verifyJob = vj;
   lockUI(); updateButtons();
+  resetProgress(kind);
   showProgress(kind, true, "сверка актуальности…");
   updateSlot(kind);
   pollVerify(kind, vj);
@@ -1308,7 +1514,7 @@ async function pauseTask(kind) {
   if (!id) return;
   job.stopping = true;
   updateSlot(kind);
-  showProgress(kind, true, "останавливаю хэширование… текущий файл будет досчитан");
+  setProgressText(kind, "останавливаю хэширование… текущий файл будет досчитан");
   try {
     await api("/api/task/" + id + "/pause", "POST");
   } catch (e) {
@@ -1325,14 +1531,15 @@ async function resumeTask(kind) {
   job.stopping = false;
   updateScanButton(kind);
   updateSlot(kind);
+  resetProgress(kind);
   showProgress(kind, true, "продолжаю…");
-  $(kind + "-progress").querySelector(".bar").hidden = false;
   try {
     await api("/api/task/" + id + "/resume", "POST");
     poll(kind);
   } catch (e) {
     job.active = false;
     showProgress(kind, false);
+    resetProgress(kind);
     updateScanButton(kind);
     lockUI();
     renderError(kind, "Продолжение: " + e.message);
@@ -1345,8 +1552,7 @@ function poll(kind) {
     interval: 700,
     onNet: () => {
       // связь пропала: задача на сервере продолжается, UI не разблокируем
-      if (!job.stopping) showProgress(kind, true,
-        "связь с сервером потеряна — повторяю запрос…");
+      if (!job.stopping) setProgressText(kind, "связь с сервером потеряна — повторяю запрос…");
     },
     onGone: (e) => {
       job.active = false;
@@ -1354,6 +1560,7 @@ function poll(kind) {
       job.stopping = false;
       job.phase = "";
       showProgress(kind, false);
+      resetProgress(kind);
       updateScanButton(kind);
       lockUI();
       renderError(kind, e.message);
@@ -1361,9 +1568,10 @@ function poll(kind) {
     onTask: (t) => {
       if (t.state === "running") {
         job.phase = t.phase;
-        // на «Останавливаю…» не затираем сообщение об отмене прогрессом
-        if (!job.stopping) showProgress(kind, true, progressText(t));
-        setBar(kind, t);
+        renderTaskProgress(kind, t, {
+          textOverride: job.stopping
+            ? "останавливаю… текущий каталог будет досмотрен" : null,
+        });
         updateSlot(kind);
         return false;
       }
@@ -1371,9 +1579,9 @@ function poll(kind) {
         job.paused = true;
         job.stopping = false;
         job.phase = "";
+        resetProgress(kind);
         showProgress(kind, true,
           "Пауза: хэширование остановлено, прогресс сохранён. «Продолжить» — с этого места.");
-        $(kind + "-progress").querySelector(".bar").hidden = true;
         updateScanButton(kind);
         updateSlot(kind);
         return true;
@@ -1383,6 +1591,7 @@ function poll(kind) {
       job.stopping = false;
       job.phase = "";
       showProgress(kind, false);
+      resetProgress(kind);
       updateScanButton(kind);
       lockUI();
       if (t.state === "cancelled") {
@@ -1422,7 +1631,7 @@ async function cancelTask(kind) {
     const vj = job.verifyJob;
     vj.stopping = true;
     updateSlot(kind);
-    showProgress(kind, true, "останавливаю проверку актуальности…");
+    setProgressText(kind, "останавливаю проверку актуальности…");
     try {
       await api("/api/task/" + vj.taskId + "/cancel", "POST", {});
     } catch (e) {
@@ -1435,7 +1644,7 @@ async function cancelTask(kind) {
   if (!id) return;
   job.stopping = true;
   updateSlot(kind);
-  showProgress(kind, true, "останавливаю… текущий каталог будет досмотрен");
+  setProgressText(kind, "останавливаю… текущий каталог будет досмотрен");
   try {
     await api("/api/task/" + id, "POST");
   } catch (e) {
@@ -1702,6 +1911,8 @@ function finishIndexBuildUI() {
   const ij = state.indexJob;
   if (ij) { ij.active = false; ij.timer = null; }
   state.indexJob = null;
+  showProgress("dbm", false);
+  resetProgress("dbm");
   setIndexStopVisible(false, false);
   lockUI(); updateButtons();
 }
@@ -1713,7 +1924,7 @@ function pollIndexBuild() {
   pollTask(ij, {
     interval: 700,
     onNet: () => {
-      if (!ij.stopping) box.textContent = "связь с сервером потеряна — повторяю запрос…";
+      if (!ij.stopping) setProgressText("dbm", "связь с сервером потеряна — повторяю запрос…");
     },
     onGone: (e) => {
       finishIndexBuildUI();
@@ -1721,10 +1932,10 @@ function pollIndexBuild() {
     },
     onTask: (t) => {
       if (t.state === "running") {
-        const total = t.total || 0;
-        const done = t.hashed || 0;
-        const msg = t.message || "построение индексов поиска…";
-        box.textContent = msg + (total ? ` · готово ${done} из ${total}` : "");
+        box.textContent = "";
+        renderTaskProgress("dbm", t, {
+          textOverride: ij.stopping ? "останавливаю построение индексов…" : null,
+        });
         setIndexStopVisible(true, ij.stopping);
         return false;
       }
@@ -1755,8 +1966,7 @@ async function reconnectBuildIndexes(info, attempt) {
     if (isTransientApiError(e)) {
       const n = attempt || 0;
       state.indexJob = { active: true, taskId: info.id, timer: null, stopping: false };
-      const box = $("db-maint-status");
-      if (box) box.textContent = "связь с сервером потеряна — переподключаюсь к построению индексов…";
+      showProgress("dbm", true, "связь с сервером потеряна — переподключаюсь к построению индексов…");
       lockUI(); updateButtons();
       setTimeout(() => reconnectBuildIndexes(info, n + 1),
                  Math.min(700 * Math.pow(1.5, Math.min(n, 5)), 5000));
@@ -1766,8 +1976,8 @@ async function reconnectBuildIndexes(info, attempt) {
   if (t.state === "running") {
     state.indexJob = { active: true, taskId: t.id, timer: null, stopping: false };
     lockUI(); updateButtons();
-    const box = $("db-maint-status");
-    if (box) box.textContent = t.message || "построение индексов поиска…";
+    resetProgress("dbm");
+    renderTaskProgress("dbm", t);
     setIndexStopVisible(true, false);
     pollIndexBuild();
   } else {
@@ -1783,7 +1993,9 @@ async function buildSearchIndexes() {
   const box = $("db-maint-status");
   state.indexJob = { active: true, taskId: null, timer: null, stopping: false };
   lockUI(); updateButtons();
-  box.textContent = "Запуск построения индексов поиска…";
+  box.textContent = "";
+  resetProgress("dbm");
+  showProgress("dbm", true, "Запуск построения индексов поиска…");
   try {
     const t = await api("/api/db/build-indexes", "POST", {});
     state.indexJob.taskId = t.id;
@@ -1792,6 +2004,8 @@ async function buildSearchIndexes() {
   } catch (e) {
     state.indexJob = null;
     setIndexStopVisible(false, false);
+    showProgress("dbm", false);
+    resetProgress("dbm");
     box.textContent = "Не удалось начать построение индексов: " + e.message;
     lockUI(); updateButtons();
   }
@@ -1802,8 +2016,7 @@ async function stopIndexBuild() {
   if (!ij || !ij.active || !ij.taskId || ij.stopping) return;
   ij.stopping = true;
   setIndexStopVisible(true, true);
-  const box = $("db-maint-status");
-  if (box) box.textContent = "останавливаю построение индексов…";
+  setProgressText("dbm", "останавливаю построение индексов…");
   try {
     await api("/api/task/" + ij.taskId + "/cancel", "POST", {});
   } catch (e) {
@@ -1868,6 +2081,8 @@ function finishIndexRefreshUI() {
   const rj = state.refreshJob;
   if (rj) { rj.active = false; rj.timer = null; }
   state.refreshJob = null;
+  showProgress("index", false);
+  resetProgress("index");
   setIndexRefreshStop(false, false);
   lockUI(); updateButtons();
 }
@@ -1878,12 +2093,14 @@ function pollIndexRefresh() {
   const box = $("index-job-status");
   pollTask(rj, {
     interval: 700,
-    onNet: () => { if (!rj.stopping) box.textContent = "связь с сервером потеряна — повторяю запрос…"; },
+    onNet: () => { if (!rj.stopping) setProgressText("index", "связь с сервером потеряна — повторяю запрос…"); },
     onGone: (e) => { finishIndexRefreshUI(); box.textContent = "Обновление индекса: " + e.message; },
     onTask: (t) => {
       if (t.state === "running") {
-        const msg = t.message || t.phase || "обновление индекса…";
-        box.textContent = `${msg}; файлов ${t.files_seen || 0}, каталогов ${t.dirs_seen || 0}`;
+        box.textContent = "";
+        renderTaskProgress("index", t, {
+          textOverride: rj.stopping ? "останавливаю обновление индекса…" : null,
+        });
         setIndexRefreshStop(true, rj.stopping);
         return false;
       }
@@ -1926,7 +2143,9 @@ async function reconnectIndexRefresh(info, attempt) {
     state.refreshJob = { active: true, taskId: t.id, timer: null, stopping: false };
     lockUI(); updateButtons();
     const box = $("index-job-status");
-    if (box) box.textContent = t.message || t.phase || "обновление индекса…";
+    if (box) box.textContent = "";
+    resetProgress("index");
+    renderTaskProgress("index", t);
     setIndexRefreshStop(true, false);
     pollIndexRefresh();
   }
@@ -1948,7 +2167,9 @@ async function startIndexRefresh(scope, payload) {
   }
   state.refreshJob = { active: true, taskId: null, timer: null, stopping: false };
   lockUI(); updateButtons();
-  box.textContent = "Запуск обновления индекса…";
+  box.textContent = "";
+  resetProgress("index");
+  showProgress("index", true, "Запуск обновления индекса…");
   try {
     const body = Object.assign({ scope: scope }, payload || {});
     const t = await api("/api/index/refresh", "POST", body);
@@ -1958,6 +2179,8 @@ async function startIndexRefresh(scope, payload) {
   } catch (e) {
     state.refreshJob = null;
     setIndexRefreshStop(false, false);
+    showProgress("index", false);
+    resetProgress("index");
     box.textContent = "Не удалось начать обновление: " + e.message;
     lockUI(); updateButtons();
   }
@@ -1968,8 +2191,7 @@ async function stopIndexRefresh() {
   if (!rj || !rj.active || !rj.taskId || rj.stopping) return;
   rj.stopping = true;
   setIndexRefreshStop(true, true);
-  const box = $("index-job-status");
-  if (box) box.textContent = "останавливаю обновление индекса…";
+  setProgressText("index", "останавливаю обновление индекса…");
   try {
     await api("/api/task/" + rj.taskId + "/cancel", "POST", {});
   } catch (e) {
@@ -2058,16 +2280,12 @@ function setBenchSlot(text, disabled, onclick) {
   b.onclick = onclick || null;
 }
 
-function setBenchProgress(on, text, pct) {
-  $("bench-progress").hidden = !on;
-  if (text !== undefined) $("bench-ptext").textContent = text || "";
-  const fill = $("bench-bar");
-  if (pct === null || pct === undefined) {
-    fill.classList.add("indet");
-    fill.style.width = "";
+function setBenchProgress(on, text) {
+  if (on) {
+    showProgress("bench", true, text);
   } else {
-    fill.classList.remove("indet");
-    fill.style.width = Math.max(0, Math.min(100, pct)) + "%";
+    showProgress("bench", false);
+    resetProgress("bench");
   }
 }
 
@@ -2189,8 +2407,7 @@ function pollBench() {
   pollTask(job, {
     interval: 500,
     onNet: () => {
-      if (!job.stopping) setBenchProgress(true,
-        "связь с сервером потеряна — повторяю запрос…", null);
+      if (!job.stopping) setProgressText("bench", "связь с сервером потеряна — повторяю запрос…");
     },
     onGone: (e) => {
       job.active = false; job.stopping = false;
@@ -2199,16 +2416,9 @@ function pollBench() {
     },
     onTask: (t) => {
       if (t.state === "running") {
-        const total = t.total_bytes || 0;
-        const done = t.done_bytes || 0;
-        const pct = total > 0 ? Math.round(done * 100 / total) : null;
-        const speed = (t.speed_mbps !== undefined && t.speed_mbps !== null)
-          ? " · " + Number(t.speed_mbps).toFixed(1) + " МиБ/с" : "";
-        const text = total > 0
-          ? `чтение: ${fmtSize(done)} из ${fmtSize(total)} (${pct}%)${speed}` +
-            (t.message ? " · " + t.message : "")
-          : "чтение файла…";
-        if (!job.stopping) setBenchProgress(true, text, pct);
+        renderTaskProgress("bench", t, {
+          textOverride: job.stopping ? "останавливаю чтение…" : null,
+        });
         return false;
       }
       job.active = false; job.stopping = false;
@@ -2248,7 +2458,8 @@ async function startBenchHash(path) {
   job.taskId = null;
   $("bench-result").textContent = "";
   lockUI(); updateButtons();
-  setBenchProgress(true, "запуск чтения…", null);
+  resetProgress("bench");
+  setBenchProgress(true, "запуск чтения…");
   setBenchSlot("Остановить", false, cancelBench);
   try {
     const t = await api("/api/bench/hash", "POST", { path: path });
@@ -2279,16 +2490,12 @@ function initBench() {
 // Вкладка «Удаление»: загрузка XLSX, проверка, перемещение в корзину
 // ---------------------------------------------------------------------------
 
-function setMoveProgress(on, text, pct) {
-  $("move-progress").hidden = !on;
-  if (text !== undefined) $("move-ptext").textContent = text || "";
-  const fill = $("move-progress").querySelector(".bar-fill");
-  if (pct === null || pct === undefined) {
-    fill.classList.add("indet");
-    fill.style.width = "";
+function setMoveProgress(on, text) {
+  if (on) {
+    showProgress("move", true, text);
   } else {
-    fill.classList.remove("indet");
-    fill.style.width = Math.max(0, Math.min(100, pct)) + "%";
+    showProgress("move", false);
+    resetProgress("move");
   }
 }
 
@@ -2562,7 +2769,8 @@ async function startMoveCheck() {
   renderMoveReport(null);
   lockUI();
   updateButtons();
-  setMoveProgress(true, "запуск проверки…", null);
+  resetProgress("move");
+  setMoveProgress(true, "запуск проверки…");
   setMoveSlot("Остановить", false, cancelMoveTask);
   try {
     const t = await api("/api/move/check", "POST", { upload_id: job.uploadId, hash_mb: mb });
@@ -2582,8 +2790,7 @@ function pollMoveCheck() {
   pollTask(job, {
     interval: 700,
     onNet: () => {
-      if (!job.stopping) setMoveProgress(true,
-        "связь с сервером потеряна — повторяю запрос…", null);
+      if (!job.stopping) setProgressText("move", "связь с сервером потеряна — повторяю запрос…");
     },
     onGone: (e) => {
       job.active = false; job.stopping = false;
@@ -2592,22 +2799,9 @@ function pollMoveCheck() {
     },
     onTask: (t) => {
       if (t.state === "running") {
-        let text = "проверка файла…";
-        let pct = null;
-        if (t.full_total_bytes) {
-          const done = t.full_done_bytes || 0;
-          pct = Math.round(done * 100 / t.full_total_bytes);
-          text = `полный SHA-256: ${fmtSize(done)} из ${fmtSize(t.full_total_bytes)} (${pct}%)` +
-                 (t.message ? " · " + t.message : "");
-        } else if (t.total) {
-          const done = t.hashed || 0;
-          pct = Math.round(done * 100 / t.total);
-          text = `проверка хэшей: ${done} из ${t.total} (${pct}%)` +
-                 (t.message ? " · " + t.message : "");
-        } else if (t.message) {
-          text = "проверка: " + t.message;
-        }
-        if (!job.stopping) setMoveProgress(true, text, pct);
+        renderTaskProgress("move", t, {
+          textOverride: job.stopping ? "останавливаю проверку…" : null,
+        });
         return false;
       }
       job.active = false; job.stopping = false;
@@ -2634,6 +2828,7 @@ async function cancelMoveTask() {
   if (!job.active || !job.taskId) return;
   job.stopping = true;
   setMoveSlot("Останавливаю…", true, null);
+  setProgressText("move", "останавливаю операцию…");
   try {
     await api("/api/task/" + job.taskId + "/cancel", "POST", {});
   } catch (e) {
@@ -2695,7 +2890,8 @@ async function executeMove() {
   job.active = true;
   job.stopping = false;
   lockUI(); updateButtons();
-  setMoveProgress(true, "перемещение в корзину…", null);
+  resetProgress("move");
+  setMoveProgress(true, "перемещение в корзину…");
   try {
     const t = await api("/api/move/execute", "POST", { check_id: cr.check_id });
     job.taskId = t.id;
@@ -2714,8 +2910,8 @@ function pollMoveExec() {
     interval: 700,
     onNet: () => {
       // перемещение на сервере продолжается — не сбрасываем состояние
-      setMoveProgress(true,
-        "связь с сервером потеряна — повторяю запрос… (перемещение продолжается на сервере)", null);
+      setProgressText("move",
+        "связь с сервером потеряна — повторяю запрос… (перемещение продолжается на сервере)");
     },
     onGone: (e) => {
       job.active = false; setMoveProgress(false);
@@ -2724,7 +2920,9 @@ function pollMoveExec() {
     },
     onTask: (t) => {
       if (t.state === "running") {
-        setMoveProgress(true, "перемещение в корзину…", null);
+        renderTaskProgress("move", t, {
+          textOverride: job.stopping ? "останавливаю перемещение…" : null,
+        });
         return false;
       }
       job.active = false;

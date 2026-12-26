@@ -4,6 +4,7 @@ move_engine.py
 testdata.py
 v4_store.py
 v4_migrate.py
+progress.py
 acceptance_checklist.md
 static/app.js
 static/index.html

@@ -78,7 +78,9 @@
       </div>
       <div class="hint" id="file-fresh" hidden></div>
       <div class="progress" id="file-progress" hidden>
-        <div class="bar"><div class="bar-fill indet"></div></div>
+        <div class="phead"><span class="ptitle" id="file-ptitle"></span><span class="ppct" id="file-ppct"></span></div>
+        <div class="bar"><div class="bar-fill"></div></div>
+        <div class="pmeta" id="file-pmeta"></div>
         <div class="ptext"><span id="file-ptext"></span>
           <button class="btn small" id="file-slot">Остановить</button></div>
       </div>
@@ -111,7 +113,9 @@
       <div class="hint" id="dir-ignore-hint">Имя корня не участвует в сравнении: в группу попадают папки с одинаковым вложенным составом (с галочкой «Учитывать дату» — имя+тип+дата вложенных элементов, без неё — имя+тип+размер). Группы — кандидаты: равенство содержимого подтверждает выборочная проверка содержимого (общая галочка «Выборочная проверка содержимого файлов» выше).</div>
       <div class="hint" id="dir-fresh" hidden></div>
       <div class="progress" id="dir-progress" hidden>
-        <div class="bar"><div class="bar-fill indet"></div></div>
+        <div class="phead"><span class="ptitle" id="dir-ptitle"></span><span class="ppct" id="dir-ppct"></span></div>
+        <div class="bar"><div class="bar-fill"></div></div>
+        <div class="pmeta" id="dir-pmeta"></div>
         <div class="ptext"><span id="dir-ptext"></span>
           <button class="btn small" id="dir-slot">Остановить</button></div>
       </div>
@@ -132,7 +136,9 @@
       </div>
       <div class="hint">Программа ничего не удаляет безвозвратно: помеченные файлы и каталоги атомарно перемещаются в корзину <code>&lt;корень источника&gt;/!DEDUP-RECYCLE-BIN/&lt;партия&gt;/&lt;путь&gt;</code>. Место на диске освободится только после ручной очистки корзины через File Station или иным способом.</div>
       <div class="progress" id="move-progress" hidden>
-        <div class="bar"><div class="bar-fill indet"></div></div>
+        <div class="phead"><span class="ptitle" id="move-ptitle"></span><span class="ppct" id="move-ppct"></span></div>
+        <div class="bar"><div class="bar-fill"></div></div>
+        <div class="pmeta" id="move-pmeta"></div>
         <div class="ptext"><span id="move-ptext"></span>
           <button class="btn small" id="move-slot">Остановить</button></div>
       </div>
@@ -194,6 +200,12 @@
         <button class="btn" id="btn-index-all">Обновить всё</button>
         <button class="btn small" id="btn-index-stop" hidden>Остановить</button>
       </div>
+      <div class="progress" id="index-progress" hidden>
+        <div class="phead"><span class="ptitle" id="index-ptitle"></span><span class="ppct" id="index-ppct"></span></div>
+        <div class="bar"><div class="bar-fill"></div></div>
+        <div class="pmeta" id="index-pmeta"></div>
+        <div class="ptext"><span id="index-ptext"></span></div>
+      </div>
       <div class="hint" id="index-job-status"></div>
 
       <h2 style="margin-top:22px">Обслуживание индекса в базе данных</h2>
@@ -206,6 +218,12 @@
         <button class="btn" id="btn-db-check" title="Явная проверка целостности базы (PRAGMA quick_check); на большой базе может занять время">Проверить целостность базы</button>
         <button class="btn" id="btn-db-wal" title="Слить WAL в основной файл и усечь его (wal_checkpoint TRUNCATE); обычно не требуется">Сжать WAL</button>
         <button class="btn" id="btn-db-recount" title="Явно пересчитать счётчики файлов/каталогов по индексу (COUNT); обычно не требуется">Пересчитать счётчики</button>
+      </div>
+      <div class="progress" id="dbm-progress" hidden>
+        <div class="phead"><span class="ptitle" id="dbm-ptitle"></span><span class="ppct" id="dbm-ppct"></span></div>
+        <div class="bar"><div class="bar-fill"></div></div>
+        <div class="pmeta" id="dbm-pmeta"></div>
+        <div class="ptext"><span id="dbm-ptext"></span></div>
       </div>
       <div class="hint" id="db-maint-status"></div>
       <div class="hint">Индексы поиска строятся один раз после обновления на уже накопленной базе; для новой пустой базы они создаются сразу. После построения SQLite поддерживает их автоматически при обходе и изменении индекса. Построение может занять время и место в базе; файлы и папки на Synology не изменяются.</div>
@@ -224,7 +242,9 @@
         <button class="btn" id="btn-bench">Выбрать файл и измерить</button>
       </div>
       <div class="progress" id="bench-progress" hidden>
-        <div class="bar"><div class="bar-fill" id="bench-bar"></div></div>
+        <div class="phead"><span class="ptitle" id="bench-ptitle"></span><span class="ppct" id="bench-ppct"></span></div>
+        <div class="bar"><div class="bar-fill"></div></div>
+        <div class="pmeta" id="bench-pmeta"></div>
         <div class="ptext"><span id="bench-ptext"></span>
           <button class="btn small" id="bench-slot">Остановить</button></div>
       </div>

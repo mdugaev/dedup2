@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -63,6 +63,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 import move_engine  # noqa: E402
+import progress as progress_mod  # noqa: E402
 import testdata  # noqa: E402
 import xlsx_io  # noqa: E402
 
@@ -136,7 +137,7 @@ def rss_mb():
 # staging → проверить (compile+import) → бэкап кода в prev → swap → execv.
 GH_RAW = "https://raw.githubusercontent.com/mdugaev/dedup2/main/app/"
 DEFAULT_FILES = ("server.py", "xlsx_io.py", "move_engine.py", "testdata.py",
-                 "v4_store.py", "v4_migrate.py",
+                 "v4_store.py", "v4_migrate.py", "progress.py",
                  "acceptance_checklist.md",
                  "static/app.js", "static/index.html", "static/style.css")
 HB_INTERVAL = 60        # хартбит журнала: строка не реже раза в минуту
@@ -2100,6 +2101,25 @@ def _walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
     if count_sources is None and isinstance(st, dict):
         count_sources = st.get("_count_sources")
     last_hb = time.time()
+    last_prog_emit = 0.0
+
+    def emit_walk_progress(force=False):
+        nonlocal last_prog_emit
+        if (not isinstance(st, dict) or st.get("_prog") is None
+                or st.get("phase") != "walk"):
+            return
+        now_m = time.monotonic()
+        if not force and (now_m - last_prog_emit) < 0.2:
+            return
+        last_prog_emit = now_m
+        progress_mod.update(
+            st, phase="walk", unit="objects",
+            done=st.get("dirs_seen", 0) + st.get("files_seen", 0),
+            total=st.get("_walk_total"),
+            files_done=st.get("files_seen", 0),
+            dirs_done=st.get("dirs_seen", 0),
+            message=st.get("message") or "")
+
     src_count = None
     if count_sources is not None:
         STORE.set_source_counts({s: None for s in count_sources})
@@ -2121,6 +2141,7 @@ def _walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
                 if _path_in_root(d, _s):
                     src_count[_s][1] += 1
         st["message"] = d
+        emit_walk_progress()
         if (st["dirs_seen"] & 65535) == 0:
             log("обход: раскрытие %d каталогов, %d записей, RSS %s МБ"
                 % (st["dirs_seen"], st["files_seen"], rss_mb()))
@@ -2149,6 +2170,7 @@ def _walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
                         _wal_checkpoint_step(st)
                         st["message"] = ("%s — обработано записей: %d"
                                          % (d, entries_seen))
+                        emit_walk_progress()
                         if time.time() - last_hb >= HB_INTERVAL:
                             last_hb = time.time()
                             log("хартбит: раскрытие — %d каталогов, %d записей, "
@@ -2232,9 +2254,16 @@ def _walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
             # раскрываем детей только после успешного чтения каталога
             for k in kids:
                 stack.append((k, False))
+    emit_walk_progress(force=True)
     log("обход: раскрытие завершено — %d каталогов, %d записей; начинается "
         "агрегация подписей" % (len(postorder), st["files_seen"]))
     n_post = len(postorder)
+    if (isinstance(st, dict) and st.get("_prog") is not None
+            and st.get("phase") == "walk"):
+        progress_mod.start(
+            st, "aggregate", "dirs", total=n_post, source="exact",
+            message="агрегация подписей: 0 из %d каталогов" % n_post,
+            done=0, legacy_phase="walk")
     run_live = 0  # живые байты прогонов в RAM (для журнала памяти, P3)
     for i, d in enumerate(postorder):  # дети раньше родителей (postorder правильный)
         if cancel.is_set():
@@ -2242,6 +2271,11 @@ def _walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
         if (i & 1023) == 0:
             _wal_checkpoint_step(st)
             st["message"] = "агрегация подписей: %d из %d каталогов" % (i, n_post)
+            if (isinstance(st, dict) and st.get("_prog") is not None
+                    and st.get("phase") == "walk"):
+                progress_mod.update(
+                    st, phase="aggregate", unit="dirs", done=i,
+                    total=n_post, message=st["message"], legacy_phase="walk")
         kids = children[d]
         if not dread[d]:
             # H4: запись и агрегаты недоступного каталога не трогаем;
@@ -2329,6 +2363,11 @@ def _walk_index(sources, excludes, st, cancel, local=False, count_sources=None):
         STORE.set_source_counts({s: (v[0], v[1]) for s, v in src_count.items()})
     if not local or count_sources is not None:
         _wal_checkpoint_step(st, force=True)
+    if (isinstance(st, dict) and st.get("_prog") is not None
+            and st.get("phase") == "walk"):
+        progress_mod.update(
+            st, phase="aggregate", unit="dirs", done=n_post, total=n_post,
+            message="агрегация подписей завершена", legacy_phase="walk")
     log("обход: готов — %d каталогов, %d записей, непрочитано %d, RSS %s МБ"
         % (len(postorder), st["files_seen"], len(inaccessible), rss_mb()))
     return inaccessible
@@ -2755,6 +2794,11 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
     done = _clean_ckpt_done(resume.get("done"), kind) if scheme_ok else {}
     errors = _clean_ckpt_map(resume.get("errors")) if scheme_ok else {}
     st["hashed"] = sum(1 for p in done if p in all_paths)
+    track = isinstance(st, dict) and st.get("_prog") is not None
+    if track:
+        progress_mod.start(st, "hash", "files", total=st["total"],
+                           source="exact", message="хэширование…",
+                           done=st["hashed"], legacy_phase="hash")
     if kind == "file":
         ensure = ensure_file_hash
     else:
@@ -2786,8 +2830,15 @@ def hash_groups(kind, cands, mb, st, cancel, resume=None, excluded=None):
                 errors.pop(path, None)
                 if path in all_paths:
                     st["hashed"] += 1
+                    if track:
+                        progress_mod.update(
+                            st, done=st["hashed"], total=st.get("total"),
+                            message=path)
             else:
                 h = h[0]
+                if track:
+                    progress_mod.update(st, done=st["hashed"],
+                                        total=st.get("total"), message=path)
             by_hash.setdefault(h, []).append(m)
         gerr = [{"path": p, "error": errors[p]}
                 for p in (m[0] for m in members) if p in errors]
@@ -2992,12 +3043,49 @@ def _is_v4():
 
 def _v4_index_task(t):
     job_kind = t.get("job_kind")
-    progress = lambda info: (
-        t.__setitem__("phase", info.get("phase", "walk")),
-        t.__setitem__("files_seen", info.get("files_seen", 0)),
-        t.__setitem__("dirs_seen", info.get("dirs_seen", 0)),
-        t.__setitem__("message", info.get("message", "")),
-    )
+
+    def progress(info):
+        phase = info.get("phase", "walk")
+        files_seen = info.get("files_seen", 0)
+        dirs_seen = info.get("dirs_seen", 0)
+        msg = info.get("message", "")
+        t["files_seen"] = files_seen
+        t["dirs_seen"] = dirs_seen
+        if phase in ("probe", "walk"):
+            unit = info.get("unit") or ("dirs" if phase == "probe" else "objects")
+            done = info.get("done")
+            if done is None:
+                done = (dirs_seen if phase == "probe"
+                        else files_seen + dirs_seen)
+            total = info.get("total")
+            est = info.get("estimated")
+            src = info.get("estimate_source")
+            if total is not None:
+                if est is None:
+                    est = src in ("prev_index", "sample")
+                t["total"] = total
+            if t.get("_prog", {}).get("phase") != phase:
+                progress_mod.start(
+                    t, phase, unit, total=total, estimated=est, source=src,
+                    message=msg, done=done, files_done=files_seen,
+                    dirs_done=dirs_seen,
+                    phase_index=info.get("phase_index"),
+                    phase_count=info.get("phase_count"))
+            else:
+                progress_mod.update(
+                    t, phase=phase, unit=unit, done=done, total=total,
+                    estimated=est if est is not None else progress_mod._UNSET,
+                    source=src if total is not None else progress_mod._UNSET,
+                    message=msg, files_done=files_seen, dirs_done=dirs_seen,
+                    phase_index=info.get("phase_index", progress_mod._UNSET),
+                    phase_count=info.get("phase_count", progress_mod._UNSET))
+        else:
+            progress_mod.update(
+                t, phase="finalize", unit="objects",
+                done=info.get("done", files_seen + dirs_seen),
+                total=None, estimated=False, source=None,
+                message=msg, files_done=files_seen, dirs_done=dirs_seen)
+
     opts = {
         "kind": job_kind,
         "source_id": t.get("source_id"),
@@ -3012,18 +3100,27 @@ def _v4_index_task(t):
         opts.pop("path", None)
     elif job_kind == "UPDATE_SUBTREE":
         opts.pop("source_id", None)
+    progress_mod.start(t, "prepare", "items",
+                       message="подготовка обновления индекса…")
     res = STORE.run_index_job(**opts)
     if res.get("state") == "cancelled":
         raise Cancelled()
+    progress_mod.finish(t)
     return res
 
 
 def _v4_groups_task(t):
     def progress(info):
-        t["phase"] = info.get("phase", "groups")
-        t["message"] = info.get("message", "")
-        t["total"] = info.get("total", 0)
-        t["hashed"] = info.get("done", 0)
+        total = info.get("total") or 0
+        done = info.get("done", 0)
+        msg = info.get("message", "")
+        t["total"] = total
+        t["hashed"] = done
+        progress_mod.update(
+            t, phase="groups", unit="modes", done=done, total=total,
+            estimated=False, source="exact", message=msg)
+    progress_mod.start(t, "groups", "modes", total=None, source=None,
+                       message="построение групп дубликатов…")
     try:
         res = STORE.build_search_groups(progress=progress,
                                         cancel=lambda: bool(t["cancel"].is_set()))
@@ -3033,6 +3130,7 @@ def _v4_groups_task(t):
         raise
     if t["cancel"].is_set():
         raise Cancelled()
+    progress_mod.finish(t)
     return res
 
 
@@ -3058,6 +3156,19 @@ def _v4_verify_search_task(t):
     freed = 0
     cursor = None
     chunk = []
+    paths_done = 0
+    groups_done = 0
+    progress_mod.start(t, "verify", "objects", total=None, source=None,
+                       message="сверка результата поиска…")
+
+    def on_item(path):
+        nonlocal paths_done
+        paths_done += 1
+        progress_mod.update(
+            t, phase="verify", unit="objects", done=paths_done,
+            files_done=paths_done if tab == "file" else 0,
+            dirs_done=paths_done if tab == "dir" else 0,
+            message=path)
 
     def group_paths(g):
         arr = (g.get("all_files") if tab == "file" and g.get("all_files")
@@ -3079,10 +3190,21 @@ def _v4_verify_search_task(t):
 
     def flush():
         nonlocal report_seq, result_seq, result_groups_count
-        nonlocal files_total, dirs_total, wasted, freed
+        nonlocal files_total, dirs_total, wasted, freed, groups_done
         if not chunk:
             return
-        rep = verify_index(tab, list(chunk), mb, use_date=use_date, task=t)
+        n_chunk = len(chunk)
+        sub_task = {"cancel": t["cancel"], "phase": "verify",
+                    "total": 0, "hashed": 0, "files_seen": 0,
+                    "dirs_seen": 0, "message": ""}
+        sub_task["_on_item"] = on_item
+        rep = verify_index(tab, list(chunk), mb, use_date=use_date,
+                           task=sub_task)
+        groups_done += n_chunk
+        progress_mod.update(
+            t, phase="verify", unit="objects", done=paths_done,
+            message="проверено групп: %d, объектов: %d"
+                    % (groups_done, paths_done))
         chunk.clear()
         for rg in rep.get("groups") or []:
             STORE.verified_append(sid, "report", report_seq, rg)
@@ -3146,6 +3268,10 @@ def _v4_verify_search_task(t):
            "index_generation": STORE.index_generation()}
     _store_verify_result(tab, rep)
     V4_VERIFIED[sid] = rep
+    progress_mod.update(t, done=paths_done,
+                        message="сверка завершена: групп %d, объектов %d"
+                                % (groups_done, paths_done))
+    progress_mod.finish(t)
     return rep
 
 
@@ -3157,8 +3283,8 @@ def _v4_scan_task(t):
     use_hash = bool(params.get("use_hash"))
     ignore_names = bool(params.get("ignore_names"))
     hash_mb = int(params.get("hash_mb", 1))
-    t["phase"] = "query"
-    t["message"] = "группировка дубликатов…"
+    progress_mod.start(t, "query", "groups", total=None, source=None,
+                       message="группировка дубликатов…")
     if kind == "file":
         cands = STORE.search_file_groups(min_bytes, use_date,
                                          cancel=t["cancel"])
@@ -3184,6 +3310,7 @@ def _v4_scan_task(t):
         raise Cancelled()
     _mark_incomplete(kind, res, use_hash, cancel=t["cancel"])
     res["index_generation"] = STORE.index_generation()
+    progress_mod.finish(t)
     return res
 
 
@@ -3202,7 +3329,19 @@ def scan_task(t):
     indexed = STORE.index_stats()
     if params.get("walk"):
         ws = params.get("walk_sources") or sources
-        t["phase"] = "walk"
+        midpoint = None
+        try:
+            if STORE.index_stats_known() and (indexed["files"] + indexed["dirs"]) > 0:
+                midpoint = indexed["files"] + indexed["dirs"]
+        except Exception:
+            midpoint = None
+        t["_walk_total"] = midpoint
+        progress_mod.start(
+            t, "walk", "objects", total=midpoint,
+            source="prev_index" if midpoint else None,
+            estimated=bool(midpoint),
+            message="обход источников…", files_done=0, dirs_done=0,
+            legacy_phase="walk")
         # H3: признак незавершённого обхода коммитится ДО его начала —
         # при гибели процесса посреди обхода индекс будет считаться
         # неполным при следующем запуске (снимается после успеха)
@@ -3226,8 +3365,10 @@ def scan_task(t):
         STORE.set_meta("walked_excludes", sorted(excludes))
         STORE.set_meta("last_walk", now)
         STORE.set_meta("walk_incomplete", 0)
-        t["phase"] = "query"
-        t["message"] = "подсчёт активного индекса…"
+        progress_mod.update(t, phase="query", unit="groups", total=None,
+                            source=None, estimated=False,
+                            message="подсчёт активного индекса…",
+                            legacy_phase="query")
         if t["cancel"].is_set():
             raise Cancelled()
         indexed = STORE.index_stats()
@@ -3235,8 +3376,9 @@ def scan_task(t):
         inaccessible = []
     if t["cancel"].is_set():
         raise Cancelled()
-    t["phase"] = "query"
-    t["message"] = "группировка дубликатов…"
+    progress_mod.start(t, "query", "groups", total=None, source=None,
+                       message="группировка дубликатов…",
+                       legacy_phase="query")
     if kind == "file":
         cands = query_file_groups(min_bytes, use_date, excludes,
                                   sources=sources, cancel=t["cancel"])
@@ -3260,6 +3402,7 @@ def scan_task(t):
         raise Cancelled()
     _mark_incomplete(kind, res, use_hash, cancel=t["cancel"])
     res["index_generation"] = STORE.index_generation()
+    progress_mod.finish(t)
     return res
 
 
@@ -3471,6 +3614,10 @@ def _verify_index(tab, groups, mb, use_date=False, task=None):
         task["phase"] = "verify"
         task["total"] = sum(len(g.get("paths") or []) for g in groups)
         task["hashed"] = 0
+        if task.get("_prog") is not None:
+            progress_mod.start(task, "verify", "files", total=task["total"],
+                               source="exact",
+                               message="сверка актуальности…")
     else:
         st = {"files_seen": 0, "dirs_seen": 0, "message": ""}
         cancel = threading.Event()
@@ -3506,6 +3653,13 @@ def _verify_index(tab, groups, mb, use_date=False, task=None):
             if task is not None:
                 task["message"] = p
                 task["hashed"] = task.get("hashed", 0) + 1
+                if task.get("_prog") is not None:
+                    progress_mod.update(
+                        task, phase="verify", unit="files",
+                        done=task["hashed"], total=task.get("total"),
+                        message=p)
+            if task is not None and callable(task.get("_on_item")):
+                task["_on_item"](p)
             entry = {"path": p}
             if not covered(p):
                 # индекс хранит строки и отключённых источников, но сверка
@@ -3961,10 +4115,14 @@ def _move_exec_task(t):
     except move_engine.MoveCancelled:
         raise Cancelled()
     moved = result.get("moved") or []
+    progress_mod.start(t, "finalize", "steps", total=None, source=None,
+                       message="обновление индекса после перемещения…",
+                       legacy_phase="move")
     if not _refresh_index_after_moves(moved):
         result["index_refresh_error"] = (
             "не удалось обновить индекс после перемещения; партия оставлена "
             "незавершённой и будет восстановлена при следующем запуске")
+        progress_mod.finish(t)
         return result
     if result.get("plan_saved"):
         try:
@@ -3974,6 +4132,7 @@ def _move_exec_task(t):
         except Exception as e:
             log("ВНИМАНИЕ: не удалось сохранить состояние партии: %s" % e)
             result["run_finish_error"] = str(e)
+    progress_mod.finish(t)
     return result
 
 
@@ -3995,6 +4154,8 @@ def _bench_hash_task(t):
     t["speed_mbps"] = 0.0
     t["phase"] = "bench"
     t["message"] = os.path.basename(path)
+    progress_mod.start(t, "read", "bytes", total=total, source="exact",
+                       message=os.path.basename(path))
     started = time.monotonic()
     h = hashlib.sha256()
     read = 0
@@ -4012,6 +4173,9 @@ def _bench_hash_task(t):
                 t["done_bytes"] = read
                 t["elapsed_sec"] = elapsed
                 t["speed_mbps"] = read / elapsed / ONE_MB
+                progress_mod.update(t, phase="read", unit="bytes",
+                                    done=read, total=total,
+                                    message=os.path.basename(path))
     except Cancelled:
         raise
     except OSError as e:
@@ -4035,6 +4199,9 @@ def _bench_hash_task(t):
     log("диагностика SHA-256: %s, %d байт, %.3f с, %.2f МиБ/с%s"
         % (path, read, elapsed, speed,
            " (файл изменился во время чтения)" if changed else ""))
+    progress_mod.update(t, phase="read", unit="bytes", done=read,
+                        total=total, message=os.path.basename(path))
+    progress_mod.finish(t)
     return result
 
 
@@ -4076,9 +4243,12 @@ def create_task(kind, verify_of=None):
 
 
 def public_task(t):
-    return {k: v for k, v in t.items()
-            if k not in ("cancel", "pause", "fn", "resume", "upload", "plan",
-                         "sources", "excludes")}
+    out = {k: v for k, v in t.items()
+           if k not in ("cancel", "pause", "fn", "resume", "upload", "plan",
+                        "sources", "excludes")
+           and not str(k).startswith("_")}
+    out["progress"] = progress_mod.snapshot(t, t.get("state"))
+    return out
 
 
 def _busy_without_update_locked():
@@ -4176,6 +4346,7 @@ def _worker(fn, task):
                                  task.get("files_seen", 0), task.get("dirs_seen", 0),
                                  rss_mb(), traceback.format_exc()))
     finally:
+        progress_mod.finish(task)
         task["finished"] = time.time()
         # P2-01: тяжёлые входные данные задачи (XLSX, план, группы сверки)
         # не удерживаем в истории завершённых задач — после fn() они не нужны.
@@ -4235,13 +4406,25 @@ def _build_indexes_task(t):
     """Явная задача построения поисковых SQL-индексов (кнопка в
     обслуживании). Прогресс — по числу индексов; отмена прерывает текущий
     CREATE INDEX, уже построенные индексы остаются."""
+    started = {"v": False}
+
     def progress(done, total, msg):
         t["phase"] = "indexes"
         t["hashed"] = done
         t["total"] = total
         if msg:
             t["message"] = msg
-    return STORE.build_search_indexes(progress=progress, cancel=t["cancel"])
+        if not started["v"]:
+            started["v"] = True
+            progress_mod.start(t, "indexes", "steps", total=total,
+                               source="exact", message=msg or "",
+                               done=done)
+        else:
+            progress_mod.update(t, phase="indexes", unit="steps", done=done,
+                                total=total, message=msg or "")
+    res = STORE.build_search_indexes(progress=progress, cancel=t["cancel"])
+    progress_mod.finish(t)
+    return res
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4917,7 +5100,8 @@ class Handler(BaseHTTPRequestHandler):
                             "total": t.get("total", 0),
                             "hashed": t.get("hashed", 0),
                             "full_total_bytes": t.get("full_total_bytes"),
-                            "full_done_bytes": t.get("full_done_bytes")})
+                            "full_done_bytes": t.get("full_done_bytes"),
+                            "progress": progress_mod.snapshot(t, "running")})
         # короткое read-only чтение состояния (не ждёт тяжёлых SQL писателя)
         bundle = STORE.state_bundle()
         stats = bundle["stats"]

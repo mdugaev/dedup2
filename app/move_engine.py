@@ -16,6 +16,7 @@ import secrets
 import stat
 import time
 
+import progress as progress_mod
 import xlsx_io
 
 SERVICE_BIN = "!DEDUP-RECYCLE-BIN"
@@ -665,7 +666,11 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
                                  "можно переместить после подтверждения.")
         else:
             report["summary"] = "Проверка выполнена корректно."
+        progress_mod.finish(task)
         return report, plan
+
+    progress_mod.start(task, "prepare", "steps", total=None, source=None,
+                       message="разбор XLSX и снимка экспорта…")
 
     # ---- разбор XLSX ----
     parsed = xlsx_io.extract_marks(upload.get("bytes") or b"")
@@ -842,9 +847,17 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     kept_by_group = {gid: [r for r in groups[gid]
                            if r["row_id"] not in marked_ids] for gid in affected}
     original_fps = {gid: {} for gid in affected}
+    disk_total = sum(len(kept_by_group[gid]) for gid in affected) + len(marked_rows)
+    disk_done = 0
+    progress_mod.start(task, "disk_check", "objects", total=disk_total,
+                       source="exact",
+                       message="проверка путей и состава на диске…")
     for gid in affected:
         for row in kept_by_group[gid]:
             p = row["path"]
+            disk_done += 1
+            progress_mod.update(task, phase="disk_check", unit="objects",
+                                done=disk_done, total=disk_total, message=p)
             src, perr = _static_path_error(p, sources, excluded)
             if perr:
                 _err(errors, "original_path", "непомеченный оригинал: " + perr,
@@ -891,6 +904,9 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     target_phys = []
     for row in marked_rows:
         p = row["path"]
+        disk_done += 1
+        progress_mod.update(task, phase="disk_check", unit="objects",
+                            done=disk_done, total=disk_total, message=p)
         src, perr = _static_path_error(p, sources, excluded)
         if perr:
             _err(errors, "target_path", perr, row_id=row["row_id"], path=p)
@@ -1071,6 +1087,10 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
     task["hashed"] = 0
     task["files_seen"] = 0
     task["dirs_seen"] = 0
+    progress_mod.start(task, "hash", "objects", total=len(participants),
+                       source="exact", done=0,
+                       message="проверка выборочных хэшей…",
+                       legacy_phase="hash")
     hash_by_group = {}
 
     def cancel_check():
@@ -1081,6 +1101,9 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         if cancel_check():
             raise MoveCancelled()
         task["message"] = p
+        progress_mod.update(task, phase="hash", unit="objects",
+                            done=task["hashed"], total=task["total"],
+                            message=p, legacy_phase="hash")
         try:
             if kind == "file":
                 h = fresh_file_hash(p, prefix, cancel_check)
@@ -1100,6 +1123,9 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
             task["files_seen"] += 1
         else:
             task["dirs_seen"] += 1
+        progress_mod.update(task, phase="hash", unit="objects",
+                            done=task["hashed"], total=task["total"],
+                            message=p, legacy_phase="hash")
 
     if errors:
         return finish(True)
@@ -1133,11 +1159,19 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         int((rows_by_path.get(p) or {}).get("size") or 0) for p in full_work)
     task["full_done_bytes"] = 0
     task["phase"] = "hash"
+    full_total = task["full_total_bytes"]
+    progress_mod.start(task, "full_hash", "bytes", total=full_total,
+                       source="exact", done=0,
+                       message="полный SHA-256 помеченных и сохраняемых копий…",
+                       legacy_phase="hash")
     full_cache = {}
 
     def progress_full(delta, path):
         task["full_done_bytes"] = task.get("full_done_bytes", 0) + delta
         task["message"] = path
+        progress_mod.update(task, phase="full_hash", unit="bytes",
+                            done=task["full_done_bytes"], total=full_total,
+                            message=path, legacy_phase="hash")
 
     def get_full_hash(p):
         if p in full_cache:
@@ -1145,6 +1179,9 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         if cancel_check():
             raise MoveCancelled()
         task["message"] = p
+        progress_mod.update(task, phase="full_hash", unit="bytes",
+                            done=task.get("full_done_bytes", 0),
+                            total=full_total, message=p, legacy_phase="hash")
         if kind == "file":
             h = full_file_hash(p, cancel_check, progress_full)
         else:
@@ -1208,6 +1245,8 @@ def check_move(task, store, upload, hash_mb, sources, excludes, excluded,
         return finish(True)
 
     # ---- сборка плана ----
+    progress_mod.start(task, "plan", "steps", total=None, source=None,
+                       message="сборка плана перемещения…")
     for tinfo in target_infos:
         row = tinfo["row"]
         gid = row.get("group_id")
@@ -1524,6 +1563,9 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
               "failed": [], "batch_errors": [], "log_errors": [],
               "started": now, "finished": None, "cancelled": False,
               "plan_saved": False}
+    progress_mod.start(task, "prepare", "steps", total=None, source=None,
+                       message="подготовка корзины и партии…",
+                       legacy_phase="move")
     # План и batch_id должны быть долговечны ДО первого rename — иначе после
     # сбоя нечего восстанавливать. Ошибка сохранения — блокирующая: ничего
     # не перемещаем и не создаём корзину/партию.
@@ -1583,10 +1625,16 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
 
     notes = {}
     cancelled = False
+    move_total = len(targets)
+    progress_mod.start(task, "move", "objects", total=move_total,
+                       source="exact", done=0,
+                       message="перемещение в корзину…", legacy_phase="move")
     # Состав каждого сохраняемого оригинала-каталога перепроверяется перед
     # КАЖДЫМ перемещением: файл внутри оригинала мог измениться между
     # переносами, не меняя mtime корня каталога. Кэшировать это нельзя.
-    for t in targets:
+    last_move_idx = 0
+    for idx, t in enumerate(targets):
+        last_move_idx = idx
         if cancel_check():
             # P1-02: отмена прекращает новые перемещения; уже выполненные
             # фиксируются в !DEDUP.txt, журнале/истории и индексе
@@ -1595,6 +1643,9 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
             break
         src = t["path"]
         kind = t["kind"]
+        progress_mod.update(task, phase="move", unit="objects", done=idx,
+                            total=move_total, message=src,
+                            legacy_phase="move")
         info = source_info.get(t["source"]) or {}
         if not info.get("ok"):
             # по источнику была общая ошибка партии — отдельные попытки не пишем
@@ -1772,6 +1823,13 @@ def execute_moves(task, store, plan, log_fn=None, now=None,
         result["moved"].append({"path": src, "dest": dest, "kind": kind,
                                 "originals": originals, "warnings": warnings})
 
+    progress_mod.update(
+        task, phase="move", unit="objects",
+        done=last_move_idx if cancelled else move_total,
+        total=move_total,
+        message=("перемещение остановлено" if cancelled
+                 else "обновление служебных заметок…"),
+        legacy_phase="move")
     # обновить !DEDUP.txt в каждой затронутой папке
     for note_dir, entries in notes.items():
         try:

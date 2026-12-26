@@ -26,7 +26,7 @@ import sqlite3
 import struct
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import move_engine  # служебные имена/корзина
 
@@ -39,6 +39,22 @@ BATCH_ROWS_DEFAULT = 2000
 BATCH_SECONDS_DEFAULT = 1.0
 WAL_SOFT_LIMIT = 256 * 1024 * 1024
 WAL_HARD_LIMIT = 1024 * 1024 * 1024
+
+# Пробный BFS для оценки объёма нового источника: только scandir, без
+# записи в БД. Ограничен временем и числом каталогов, чтобы не тормозить
+# старт первичной индексации.
+PROBE_MAX_SECONDS = 1.5
+PROBE_MAX_DIRS = 2000
+PROGRESS_EMIT_INTERVAL = 0.2  # не чаще 5 раз/с: не тормозим обход SQL-записями
+
+MODE_LABELS = {
+    MODE_F1: "файлы: имя и размер",
+    MODE_F2: "файлы: имя, размер и дата",
+    MODE_D1: "каталоги: имя и размер",
+    MODE_D2: "каталоги: имя, размер и содержимое",
+    MODE_D3: "каталоги: размер и структура",
+    MODE_D4: "каталоги: размер и содержимое с датой",
+}
 
 
 class V4Error(Exception):
@@ -770,6 +786,21 @@ class V4Store:
                   "enter", None)]
         files_seen = 0
         dirs_seen = 0
+        last_emit = 0.0
+
+        def emit_progress(path, force=False):
+            nonlocal last_emit
+            if not progress:
+                return
+            now_m = time.monotonic()
+            if not force and (now_m - last_emit) < PROGRESS_EMIT_INTERVAL:
+                return
+            last_emit = now_m
+            progress({"phase": "walk", "unit": "objects",
+                      "done": dirs_seen + files_seen,
+                      "files_seen": files_seen, "dirs_seen": dirs_seen,
+                      "message": path})
+
         while stack:
             if cancel is not None and cancel():
                 self._commit()
@@ -804,10 +835,15 @@ class V4Store:
                         (_sig([], False), _sig([], True), SIGNATURE_VERSION,
                          time.time(), did))
                     self._maybe_commit(cancel)
+                    emit_progress(path)
                     continue
                 stack.append((path, parent_id, name, "exit", did))
                 child_dirs = []
+                entries_seen = 0
                 for ent in entries:
+                    entries_seen += 1
+                    if (entries_seen & 127) == 0:
+                        emit_progress(path)
                     if move_engine.is_service_name(ent.name):
                         continue
                     try:
@@ -826,17 +862,97 @@ class V4Store:
                 for cpath, cparent, cname in reversed(child_dirs):
                     stack.append((cpath, cparent, cname, "enter", None))
                 self._maybe_commit(cancel)
-                if progress:
-                    progress({"phase": "walk", "files_seen": files_seen,
-                              "dirs_seen": dirs_seen, "message": path})
+                emit_progress(path)
             else:
                 self._recompute_raw_dir(did, gen=gen, now=time.time())
                 self._maybe_commit(cancel)
-                if progress and (dirs_seen % 256 == 0):
-                    progress({"phase": "walk", "files_seen": files_seen,
-                              "dirs_seen": dirs_seen, "message": path})
+                emit_progress(path)
         self._commit()
+        emit_progress(start_path, force=True)
         return files_seen, dirs_seen
+
+    def _probe_volume(self, start_path, progress=None, cancel=None):
+        """Короткий BFS-пробник для грубой оценки объёма нового источника.
+
+        Не пишет в БД и не считает подписи. Если успевает обойти дерево
+        целиком — оценка точная (complete=True). Иначе возвращает грубую
+        оценку числа объектов; во время основного обхода она уточняется.
+        """
+        t0 = time.monotonic()
+        q = deque([(start_path, 0)])
+        scanned = 0
+        files = 0
+        edges = 0
+        last_emit = 0.0
+        while q and scanned < PROBE_MAX_DIRS \
+                and (time.monotonic() - t0) < PROBE_MAX_SECONDS:
+            if cancel is not None and cancel():
+                raise IndexCancelled()
+            path, _depth = q.popleft()
+            try:
+                self.counters["fs_scandir"] += 1
+                with os.scandir(path) as it:
+                    entries = list(it)
+            except OSError:
+                scanned += 1
+                continue
+            scanned += 1
+            for ent in entries:
+                if move_engine.is_service_name(ent.name):
+                    continue
+                try:
+                    if ent.is_symlink():
+                        continue
+                    if ent.is_dir(follow_symlinks=False):
+                        q.append((ent.path, _depth + 1))
+                        edges += 1
+                    elif ent.is_file(follow_symlinks=False):
+                        files += 1
+                except OSError:
+                    continue
+            if progress:
+                now_m = time.monotonic()
+                if now_m - last_emit >= PROGRESS_EMIT_INTERVAL:
+                    last_emit = now_m
+                    progress({"phase": "probe", "unit": "dirs",
+                              "done": scanned, "files_seen": files,
+                              "dirs_seen": scanned, "message": path})
+        complete = not q
+        if complete:
+            total = scanned + files
+        else:
+            frontier = len(q)
+            observed = scanned + files
+            r = (edges / scanned) if scanned else 0.0
+            # грубая экстраполяция по ветвлению BFS-выборки; лучше
+            # переоценить, чем остановить полосу на 99% в самом начале
+            if r <= 0.75:
+                est_dirs = scanned / max(0.25, 1.0 - r)
+            else:
+                est_dirs = scanned + frontier * 4.0
+            est_dirs = max(est_dirs, float(scanned + frontier), 1.0)
+            avg_obj = observed / max(1, scanned)
+            total = int(round(est_dirs * avg_obj * 1.25))
+            total = max(total, observed, scanned + frontier)
+        return {"total": total, "complete": complete,
+                "scanned_dirs": scanned, "files": files,
+                "frontier": len(q)}
+
+    def _scope_prev_total(self, root_id, start_path, full_root):
+        if full_root:
+            r = self.conn.execute(
+                "SELECT raw_dirs, raw_files FROM dirs "
+                "WHERE root_id = ? AND parent_id IS NULL LIMIT 1",
+                (root_id,)).fetchone()
+        else:
+            r = self.conn.execute(
+                "SELECT raw_dirs, raw_files FROM dirs WHERE path = ?",
+                (normalize_path(start_path),)).fetchone()
+        if r:
+            total = int(r[0] or 0) + int(r[1] or 0)
+            if total > 0:
+                return total
+        return None
 
     def _cleanup_scope(self, root_id, start_path, gen):
         clause, args = _path_range_sql("path", start_path)
@@ -901,10 +1017,78 @@ class V4Store:
             (now, root_id))
         self._commit()
         try:
+            total = self._scope_prev_total(root_id, start_path, full_root)
+            if total is not None:
+                source = "prev_index"
+                estimated = True
+            else:
+                if progress:
+                    progress({"phase": "probe", "unit": "dirs", "done": 0,
+                              "files_seen": 0, "dirs_seen": 0,
+                              "message": start_path})
+                pr = self._probe_volume(start_path, progress=progress,
+                                        cancel=cancel)
+                total = pr["total"]
+                if pr["complete"]:
+                    source = "exact"
+                    estimated = False
+                else:
+                    source = "sample"
+                    estimated = True
+                if progress:
+                    progress({"phase": "probe", "unit": "objects",
+                              "done": pr["scanned_dirs"] + pr["files"],
+                              "files_seen": pr["files"],
+                              "dirs_seen": pr["scanned_dirs"],
+                              "total": total, "estimated": estimated,
+                              "estimate_source": source,
+                              "message": "оценка объёма: %d объектов%s"
+                                         % (total, "" if pr["complete"]
+                                            else " (грубо)")})
+            state = {"total": total, "source": source,
+                     "estimated": estimated}
+
+            def emit(info):
+                if not progress:
+                    return
+                info = dict(info)
+                if info.get("phase") == "walk":
+                    done = info.get("done", 0)
+                    cur = state["total"]
+                    if cur is not None:
+                        if state["source"] == "sample":
+                            if done >= cur * 0.9 and done > 0:
+                                state["total"] = int(max(cur * 2, done * 2))
+                                info["estimate_revised"] = True
+                        elif state["source"] == "prev_index":
+                            if done > cur:
+                                state["total"] = int(max(
+                                    cur * 1.5, done + max(cur // 2, 1024)))
+                                info["estimate_revised"] = True
+                        elif state["source"] == "exact" and done > cur:
+                            state["source"] = "sample"
+                            state["estimated"] = True
+                            state["total"] = int(max(cur * 2, done * 2))
+                            info["estimate_revised"] = True
+                    info["total"] = state["total"]
+                    info["estimated"] = state["source"] != "exact"
+                    info["estimate_source"] = state["source"]
+                progress(info)
+
             fseen, dseen = self._walk_scope(root_id, start_path, parent_id,
-                                            gen, progress=progress,
+                                            gen, progress=emit,
                                             cancel=cancel)
+            total_seen = fseen + dseen
+
+            def final_step(msg):
+                if progress:
+                    progress({"phase": "finalize", "unit": "objects",
+                              "done": total_seen, "files_seen": fseen,
+                              "dirs_seen": dseen, "message": msg})
+
+            final_step("очистка устаревших записей…")
             self._cleanup_scope(root_id, start_path, gen)
+            final_step("пересчёт подписей предков…")
             # локальный пересчёт предков выбранного поддерева
             start_row = self.conn.execute(
                 "SELECT id, parent_id FROM dirs WHERE path = ?",
@@ -916,13 +1100,16 @@ class V4Store:
                         self._maybe_commit(cancel)
             # активное представление зависит от исключений; пересчитываем
             # только предков исключений (без обхода ФС)
+            final_step("применение исключений…")
             self._recompute_overrides_locked()
+            final_step("обновление счётчиков…")
             self._update_root_counts(root_id, time.time())
             self._bump_data_generation()
             self._exec_count(
                 "UPDATE roots SET state='READY', updated_at=? WHERE id=?",
                 (time.time(), root_id))
             self._commit()
+            final_step("обновление индекса завершено")
             return {"files_seen": fseen, "dirs_seen": dseen,
                     "root_id": root_id, "scope": start_path,
                     "data_generation": self.data_generation(),
@@ -1064,18 +1251,31 @@ class V4Store:
                    for q in chosen):
                 continue
             chosen.append(p)
-        for p in chosen:
+        total_roots = len(chosen)
+        for ri, p in enumerate(chosen):
             if cancel is not None and cancel():
                 raise IndexCancelled()
             root_id = self._find_root_for_path(p)
             if root_id is None:
                 continue
+
+            def root_progress(info, _i=ri + 1, _n=total_roots, _p=p):
+                if progress:
+                    info = dict(info)
+                    info["root_index"] = _i
+                    info["root_count"] = _n
+                    info["root_path"] = _p
+                    info["phase_index"] = _i
+                    info["phase_count"] = _n
+                    progress(info)
+
             root = self._root_by_id(root_id)
             if root and normalize_path(root["path"]) == p:
-                res = self.index_root(root_id, progress=progress,
+                res = self.index_root(root_id, progress=root_progress,
                                       cancel=cancel)
             else:
-                res = self.update_subtree(p, progress=progress, cancel=cancel)
+                res = self.update_subtree(p, progress=root_progress,
+                                          cancel=cancel)
             results.append(res)
         return {"results": results, "data_generation": self.data_generation()}
 
@@ -1459,8 +1659,11 @@ class V4Store:
             for mi, m in enumerate(modes):
                 if cancel is not None and cancel():
                     raise IndexCancelled()
+                label = MODE_LABELS.get(m, "режим %d" % m)
                 if progress:
-                    progress({"phase": "groups", "message": "режим %d" % m,
+                    progress({"phase": "groups", "unit": "modes",
+                              "message": "%s — поиск групп (режим %d из %d)"
+                                         % (label, mi + 1, len(modes)),
                               "total": len(modes), "done": mi})
                 obj_type = "f" if m in (MODE_F1, MODE_F2) else "d"
                 self._exec_count(
@@ -1499,9 +1702,22 @@ class V4Store:
                             "SELECT raw_size, raw_dsig, COUNT(*) FROM dirs "
                             "WHERE raw_dsig IS NOT NULL GROUP BY raw_size, "
                             "raw_dsig HAVING COUNT(*) >= 2").fetchall()
-                for row in rows:
+                rows_total = max(1, len(rows))
+                last_sub_emit = 0.0
+                for row_i, row in enumerate(rows):
                     if cancel is not None and cancel():
                         raise IndexCancelled()
+                    if progress and (row_i & 127) == 0:
+                        now_m = time.monotonic()
+                        if now_m - last_sub_emit >= PROGRESS_EMIT_INTERVAL:
+                            last_sub_emit = now_m
+                            frac = min(0.99, row_i / rows_total)
+                            progress({
+                                "phase": "groups", "unit": "modes",
+                                "message": "%s: групп %d из %d (режим %d из %d)"
+                                           % (label, row_i, len(rows),
+                                              mi + 1, len(modes)),
+                                "total": len(modes), "done": mi + frac})
                     if m == MODE_F1:
                         size, name, cnt = row
                         key = self._file_key(m, size, name, 0)
@@ -1559,7 +1775,9 @@ class V4Store:
                             raise IndexCancelled()
                 self._commit()
                 if progress:
-                    progress({"phase": "groups", "message": "режим %d готов" % m,
+                    progress({"phase": "groups", "unit": "modes",
+                              "message": "%s — готово (режим %d из %d)"
+                                         % (label, mi + 1, len(modes)),
                               "total": len(modes), "done": mi + 1})
             self._set_meta("groups_ready", "1")
             self._set_meta("groups_built_data_generation",
