@@ -135,7 +135,7 @@ const state = {
   bench: { active: false, taskId: null, timer: null, stopping: false },
   benchPicker: { path: null },
   history: { events: [], limit: 500, timer: null },
-  dbBusy: false, dbInfo: null, indexJob: null,
+  dbBusy: false, dbInfo: null, indexJob: null, refreshJob: null,
 };
 
 function anyActive() {
@@ -143,7 +143,8 @@ function anyActive() {
              (state.jobs.dir.verifyJob && state.jobs.dir.verifyJob.active);
   return state.jobs.file.active || state.jobs.dir.active || state.move.active ||
          state.bench.active || vj || state.dbBusy ||
-         !!(state.indexJob && state.indexJob.active);
+         !!(state.indexJob && state.indexJob.active) ||
+         !!(state.refreshJob && state.refreshJob.active);
 }
 
 function hashField() {
@@ -222,6 +223,22 @@ async function loadState() {
   }
   if (st.tasks && st.tasks.indexes && st.tasks.indexes.state === "running") {
     await reconnectBuildIndexes(st.tasks.indexes);
+  }
+  if (st.v4 && $("index-source-select")) {
+    const sel = $("index-source-select");
+    const cur = sel.value;
+    const active = (st.v4.sources || []).filter((s) => s.active);
+    sel.innerHTML = "";
+    for (const s of active) {
+      const o = document.createElement("option");
+      o.value = String(s.id);
+      o.textContent = s.path;
+      sel.appendChild(o);
+    }
+    if (cur && active.some((s) => String(s.id) === cur)) sel.value = cur;
+  }
+  if (st.tasks && st.tasks.refresh && st.tasks.refresh.state === "running") {
+    await reconnectIndexRefresh(st.tasks.refresh);
   }
   if (st.tasks && st.tasks.hash && st.tasks.hash.state === "running" &&
       !state.bench.active) {
@@ -341,6 +358,9 @@ function updateButtons() {
                       state.dbInfo.indexes.ready);
   if ($("btn-db-indexes")) {
     $("btn-db-indexes").disabled = busy || idxReady;
+  }
+  for (const id of ["btn-index-source", "btn-index-subtree", "btn-index-all"]) {
+    if ($(id)) $(id).disabled = busy;
   }
 }
 
@@ -705,7 +725,8 @@ function lockUI() {
   }
   $("move-upload").disabled = locked;
   if ($("btn-bench")) $("btn-bench").disabled = locked;
-  for (const id of ["btn-db-indexes", "btn-db-check", "btn-db-wal", "btn-db-recount"]) {
+  for (const id of ["btn-db-indexes", "btn-db-check", "btn-db-wal", "btn-db-recount",
+                    "btn-index-source", "btn-index-subtree", "btn-index-all"]) {
     if ($(id)) $(id).disabled = locked;
   }
   updateButtons();
@@ -1585,6 +1606,128 @@ async function runDbMaintenance(kind) {
   }
 }
 
+function setIndexRefreshStop(on, stopping) {
+  const b = $("btn-index-stop");
+  if (!b) return;
+  b.hidden = !on;
+  b.disabled = !!stopping;
+  b.textContent = stopping ? "Останавливаю…" : "Остановить";
+}
+
+function finishIndexRefreshUI() {
+  const rj = state.refreshJob;
+  if (rj) { rj.active = false; rj.timer = null; }
+  state.refreshJob = null;
+  setIndexRefreshStop(false, false);
+  lockUI(); updateButtons();
+}
+
+function pollIndexRefresh() {
+  const rj = state.refreshJob;
+  if (!rj) return;
+  const box = $("index-job-status");
+  pollTask(rj, {
+    interval: 700,
+    onNet: () => { if (!rj.stopping) box.textContent = "связь с сервером потеряна — повторяю запрос…"; },
+    onGone: (e) => { finishIndexRefreshUI(); box.textContent = "Обновление индекса: " + e.message; },
+    onTask: (t) => {
+      if (t.state === "running") {
+        const msg = t.message || t.phase || "обновление индекса…";
+        box.textContent = `${msg}; файлов ${t.files_seen || 0}, каталогов ${t.dirs_seen || 0}`;
+        setIndexRefreshStop(true, rj.stopping);
+        return false;
+      }
+      finishIndexRefreshUI();
+      if (t.state === "done") box.textContent = "Обновление индекса завершено.";
+      else if (t.state === "cancelled") box.textContent = "Обновление индекса остановлено; индекс помечен неполным.";
+      else box.textContent = "Ошибка обновления индекса: " + (t.error || "неизвестная");
+      api("/api/state").then((st) => {
+        state.index = st.index || state.index;
+        renderFresh(); syncStaleFromIndex();
+        if (st.v4 && $("index-source-select")) {
+          const sel = $("index-source-select");
+          const cur = sel.value;
+          sel.innerHTML = "";
+          for (const s of (st.v4.sources || []).filter((x) => x.active)) {
+            const o = document.createElement("option");
+            o.value = String(s.id); o.textContent = s.path; sel.appendChild(o);
+          }
+          if (cur) sel.value = cur;
+        }
+      }).catch(() => {});
+      return true;
+    },
+  });
+}
+
+async function reconnectIndexRefresh(info, attempt) {
+  let t;
+  try { t = await api("/api/task/" + info.id); }
+  catch (e) {
+    if (isTransientApiError(e)) {
+      const n = attempt || 0;
+      state.refreshJob = { active: true, taskId: info.id, timer: null, stopping: false };
+      setTimeout(() => reconnectIndexRefresh(info, n + 1),
+                 Math.min(700 * Math.pow(1.5, Math.min(n, 5)), 5000));
+    }
+    return;
+  }
+  if (t.state === "running") {
+    state.refreshJob = { active: true, taskId: t.id, timer: null, stopping: false };
+    lockUI(); updateButtons();
+    const box = $("index-job-status");
+    if (box) box.textContent = t.message || t.phase || "обновление индекса…";
+    setIndexRefreshStop(true, false);
+    pollIndexRefresh();
+  }
+}
+
+async function startIndexRefresh(scope, payload) {
+  if (state.dbBusy || anyActive()) {
+    alert("Дождитесь завершения текущей задачи или операции");
+    return;
+  }
+  const box = $("index-job-status");
+  if (scope === "subtree" && !(payload && payload.path)) {
+    alert("Укажите путь папки для обновления");
+    return;
+  }
+  if (scope === "source" && !(payload && payload.source_id)) {
+    alert("Выберите источник");
+    return;
+  }
+  state.refreshJob = { active: true, taskId: null, timer: null, stopping: false };
+  lockUI(); updateButtons();
+  box.textContent = "Запуск обновления индекса…";
+  try {
+    const body = Object.assign({ scope: scope }, payload || {});
+    const t = await api("/api/index/refresh", "POST", body);
+    state.refreshJob.taskId = t.id;
+    setIndexRefreshStop(true, false);
+    pollIndexRefresh();
+  } catch (e) {
+    state.refreshJob = null;
+    setIndexRefreshStop(false, false);
+    box.textContent = "Не удалось начать обновление: " + e.message;
+    lockUI(); updateButtons();
+  }
+}
+
+async function stopIndexRefresh() {
+  const rj = state.refreshJob;
+  if (!rj || !rj.active || !rj.taskId || rj.stopping) return;
+  rj.stopping = true;
+  setIndexRefreshStop(true, true);
+  const box = $("index-job-status");
+  if (box) box.textContent = "останавливаю обновление индекса…";
+  try {
+    await api("/api/task/" + rj.taskId + "/cancel", "POST", {});
+  } catch (e) {
+    rj.stopping = false;
+    setIndexRefreshStop(true, false);
+  }
+}
+
 function initSettings() {
   if ($("btn-db-check")) {
     $("btn-db-check").onclick = () => runDbMaintenance("check");
@@ -1594,6 +1737,14 @@ function initSettings() {
   if ($("btn-db-indexes")) {
     $("btn-db-indexes").onclick = buildSearchIndexes;
     $("btn-db-indexes-stop").onclick = stopIndexBuild;
+  }
+  if ($("btn-index-source")) {
+    $("btn-index-source").onclick = () => startIndexRefresh(
+      "source", { source_id: parseInt($("index-source-select").value, 10) });
+    $("btn-index-subtree").onclick = () => startIndexRefresh(
+      "subtree", { path: $("index-subtree-path").value.trim() });
+    $("btn-index-all").onclick = () => startIndexRefresh("all", {});
+    $("btn-index-stop").onclick = stopIndexRefresh;
   }
   $("btn-update").onclick = async () => {
     const btn = $("btn-update");

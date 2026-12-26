@@ -182,6 +182,20 @@
         код лежит в <code>/config/app/prev</code>, вернуть его можно
         копированием файлов через File Station.</div>
 
+      <h2 style="margin-top:22px">Обновление индекса в базе</h2>
+      <div class="hint">Явный обход NAS: обновляется только выбранная папка (её поддерево), выбранный источник или все активные источники. Обычный поиск сам индекс не обходит.</div>
+      <div class="controls">
+        <label class="hint">Источник: <select id="index-source-select"></select></label>
+        <button class="btn" id="btn-index-source">Обновить источник</button>
+      </div>
+      <div class="controls">
+        <label class="hint">Папка: <input type="text" id="index-subtree-path" placeholder="/data/..."></label>
+        <button class="btn" id="btn-index-subtree">Обновить папку</button>
+        <button class="btn" id="btn-index-all">Обновить всё</button>
+        <button class="btn small" id="btn-index-stop" hidden>Остановить</button>
+      </div>
+      <div class="hint" id="index-job-status"></div>
+
       <h2 style="margin-top:22px">Обслуживание индекса в базе данных</h2>
       <div class="hint">Здесь обслуживается только база приложения (индекс и счётчики). Файлы и папки на Synology не удаляются и не изменяются. Операции выполняются только при отсутствии активных задач.</div>
       <div class="hint" id="db-info-line"></div>

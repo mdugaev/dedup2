@@ -134,6 +134,9 @@ class V4Store:
                  batch_seconds=BATCH_SECONDS_DEFAULT, log_fn=None):
         self.path = path
         self._path = None if path == ":memory:" else path
+        self.is_v4 = True
+        self.persistent = self._path is not None
+        self.db_check = None
         self._lock = threading.RLock()
         self.batch_rows = max(1, int(batch_rows))
         self.batch_seconds = float(batch_seconds)
@@ -1460,6 +1463,313 @@ class V4Store:
             self._recompute_overrides_locked()
             self._bump_data_generation()
             self._commit()
+
+    # ------------------------------------------------------------------
+    # совместимость с Handler/старыми helper-интерфейсами
+    # ------------------------------------------------------------------
+
+    def list(self, table):
+        if table == "sources":
+            return [s["path"] for s in self.list_sources(active_only=True)]
+        if table == "excludes":
+            return self.list_exclusions()
+        return []
+
+    def add(self, table, path):
+        if table == "sources":
+            self.add_source(path)
+            return True
+        if table == "excludes":
+            self.add_exclusion(path)
+            return True
+        return False
+
+    def remove(self, table, path):
+        if table == "sources":
+            try:
+                self.deactivate_source(path)
+                return True
+            except V4Error:
+                return False
+        if table == "excludes":
+            norm = normalize_path(path)
+            existed = bool(self.conn.execute(
+                "SELECT 1 FROM exclusions WHERE path = ?", (norm,)).fetchone())
+            self.remove_exclusion(norm)
+            return existed
+        return False
+
+    def clear_dir_hashes(self):
+        # v4: точечные override-обновления, глобальная эпоха не нужна
+        return None
+
+    def dir_cache_epoch(self):
+        return 0
+
+    def index_stats(self):
+        with self._lock:
+            roots = self.conn.execute(
+                "SELECT DISTINCT r.id, r.files_count, r.dirs_count FROM roots r "
+                "JOIN sources s ON s.root_id = r.id WHERE s.active = 1"
+            ).fetchall()
+        return {"files": sum(int(r[1] or 0) for r in roots),
+                "dirs": sum(int(r[2] or 0) for r in roots)}
+
+    def index_stats_known(self):
+        return True
+
+    def state_bundle(self):
+        with self._lock:
+            sources = [s["path"] for s in self.list_sources(active_only=True)]
+            excludes = self.list_exclusions()
+            settings = {}
+            for key, val in self.conn.execute(
+                    "SELECT key, value FROM settings").fetchall():
+                try:
+                    settings[key] = json.loads(val)
+                except (TypeError, ValueError):
+                    pass
+            drafts = {}
+            for tab in ("file", "dir"):
+                rec = self.get_paused(tab)
+                if rec:
+                    drafts[tab] = rec
+            roots = self.list_roots()
+            last_walk = max([r["last_scan_at"] or 0 for r in roots] or [0]) or None
+            walk_inc = any(r["state"] in ("BUILDING", "PARTIAL") for r in roots)
+            stats = self.index_stats()
+            gen = self.index_generation()
+        return {"sources": sources, "excludes": excludes,
+                "settings": settings, "drafts": drafts, "stats": stats,
+                "stats_known": True, "stats_pending": False,
+                "last_walk": last_walk, "walk_incomplete": walk_inc,
+                "generation": gen}
+
+    def get_dir(self, path):
+        norm = normalize_path(path)
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT id, root_id, parent_id, name, path, mtime_ns, "
+                "mtime_sec, raw_size, raw_files, read_ok, raw_nsig, raw_dsig "
+                "FROM dirs WHERE path = ?", (norm,)).fetchone()
+            if not r:
+                return None
+            did = r[0]
+            meta = []
+            for nm, sz, mt in self.conn.execute(
+                    "SELECT name, size, mtime_sec FROM files WHERE parent_id=? "
+                    "ORDER BY name", (did,)).fetchall():
+                meta.append([nm, "f", sz, mt or 0])
+            for nm, mt in self.conn.execute(
+                    "SELECT name, mtime_sec FROM dirs WHERE parent_id=? "
+                    "ORDER BY name", (did,)).fetchall():
+                meta.append([nm, "d", 0, mt or 0])
+            h = self.conn.execute(
+                "SELECT hash, hash_mb, hash_scheme FROM dir_hashes WHERE "
+                "dir_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (did,)).fetchone()
+        return {"id": did, "name": r[3], "path": r[4],
+                "mtime": r[6], "mtime_ns": r[5], "meta": meta,
+                "size": r[7], "count": r[8], "read_ok": r[9],
+                "dsig": r[11], "nsig": r[10],
+                "hash": h[0] if h else None, "hash_mb": h[1] if h else None,
+                "hash_scheme": h[2] if h else None}
+
+    def subtree_sig_index(self, path):
+        norm = normalize_path(path)
+        with self._lock:
+            root = self.conn.execute(
+                "SELECT id FROM dirs WHERE path = ?", (norm,)).fetchone()
+            if not root:
+                return None
+            base = norm.rstrip("/")
+            out = []
+            stack = [root[0]]
+            while stack:
+                did = stack.pop()
+                dr = self.conn.execute(
+                    "SELECT path, mtime_sec FROM dirs WHERE id = ?",
+                    (did,)).fetchone()
+                if not dr:
+                    continue
+                dpath = dr[0]
+                for pth, mt in self.conn.execute(
+                        "SELECT path, mtime_sec FROM dirs WHERE parent_id = ?",
+                        (did,)).fetchall():
+                    rel = pth[len(base) + 1:]
+                    out.append((rel, "d", 0, int(mt or 0), 0))
+                    ch = self.conn.execute(
+                        "SELECT id FROM dirs WHERE path = ?", (pth,)).fetchone()
+                    if ch:
+                        stack.append(ch[0])
+                for pth, size, mt_ns, ct_ns in self.conn.execute(
+                        "SELECT path, size, mtime_ns, ctime_ns FROM files "
+                        "WHERE parent_id = ?", (did,)).fetchall():
+                    rel = pth[len(base) + 1:]
+                    out.append((rel, "f", int(size or 0), mt_ns or 0,
+                                ct_ns or 0))
+            out.sort()
+        return out
+
+    def db_size(self):
+        if not self._path:
+            return 0
+        try:
+            return os.path.getsize(self._path)
+        except OSError:
+            return 0
+
+    def wal_size(self):
+        if not self._path:
+            return 0
+        try:
+            return os.path.getsize(self._path + "-wal")
+        except OSError:
+            return 0
+
+    def wal_checkpoint(self, mode="PASSIVE"):
+        mode = str(mode).upper()
+        if mode not in ("PASSIVE", "TRUNCATE"):
+            raise ValueError("недопустимый режим checkpoint")
+        with self._lock:
+            row = self.conn.execute(
+                "PRAGMA wal_checkpoint(%s)" % mode).fetchone()
+            self.conn.commit()
+        return {"busy": int(row[0]) if row else 0,
+                "log": int(row[1]) if row else 0,
+                "checkpointed": int(row[2]) if row else 0,
+                "wal_bytes": self.wal_size()}
+
+    def integrity_check(self, cancel=None):
+        with self._lock:
+            rows = self.conn.execute("PRAGMA quick_check").fetchall()
+        bad = [str(r[0]) for r in rows if r and str(r[0]).lower() != "ok"]
+        return ({"status": "corrupt", "detail": "; ".join(bad[:5])}
+                if bad else {"status": "ok"})
+
+    def search_indexes_status(self):
+        return {"ready": True, "present": [], "missing": [],
+                "total": 0}
+
+    def refresh_stats(self, sources=None, cancel=None):
+        # v4 считает активные счётчики по roots без полного COUNT
+        return self.index_stats()
+
+    def zero_stats(self):
+        with self._lock:
+            self._exec_count("UPDATE roots SET files_count=0, dirs_count=0")
+            self._commit()
+
+    def clear_index(self):
+        """Явная очистка физического индекса: источники/исключения/история
+        сохраняются, корни переводятся в NEW."""
+        with self._lock:
+            self._exec_count("DELETE FROM file_hashes")
+            self._exec_count("DELETE FROM dir_hashes")
+            self._exec_count("DELETE FROM search_members")
+            self._exec_count("DELETE FROM search_groups")
+            self._exec_count("DELETE FROM dir_overrides")
+            self._exec_count("DELETE FROM files")
+            self._exec_count("DELETE FROM dirs")
+            self._exec_count(
+                "UPDATE roots SET state='NEW', files_count=0, dirs_count=0, "
+                "last_scan_at=NULL, updated_at=?", (time.time(),))
+            self._bump_data_generation()
+            self._bump_scope_generation()
+            self._commit()
+
+    def invalidate_ancestors(self, path):
+        """Совместимость для hash/verify: пересчитать предков файла."""
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT parent_id FROM files WHERE path = ?",
+                (normalize_path(path),)).fetchone()
+            if not r or not r[0]:
+                return
+            cur = r[0]
+            while cur:
+                self._recompute_raw_dir(cur, gen=None, now=time.time())
+                pr = self.conn.execute(
+                    "SELECT parent_id FROM dirs WHERE id = ?", (cur,)).fetchone()
+                cur = pr[0] if pr else None
+            self._recompute_overrides_locked()
+            self._bump_data_generation()
+            self._commit()
+
+    def refresh_agg_chain(self, dirpath):
+        self.invalidate_ancestors(os.path.join(normalize_path(dirpath), "x"))
+
+    def set_file_hash(self, path, h, mb, now):
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT id, size, mtime_ns, ctime_ns, dev, ino FROM files "
+                "WHERE path = ?", (normalize_path(path),)).fetchone()
+            if not r:
+                return
+            self._exec_count(
+                "INSERT INTO file_hashes(file_id, hash_scheme, hash_mb, size, "
+                "mtime_ns, ctime_ns, dev, ino, hash, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_id, "
+                "hash_scheme, hash_mb) DO UPDATE SET size=excluded.size, "
+                "mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns, "
+                "dev=excluded.dev, ino=excluded.ino, hash=excluded.hash, "
+                "updated_at=excluded.updated_at",
+                (r[0], "sample3-v1", int(mb), r[1], r[2], r[3], r[4], r[5],
+                 h, now))
+            self._commit()
+
+    def fill_identity(self, path, ctime_ns, ino, dev):
+        with self._lock:
+            self._exec_count(
+                "UPDATE files SET ctime_ns=?, ino=?, dev=? WHERE path=?",
+                (ctime_ns, ino, dev, normalize_path(path)))
+            self._commit()
+
+    def set_dir_hash(self, path, h, mb, now):
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT id FROM dirs WHERE path = ?", (normalize_path(path),)
+            ).fetchone()
+            if not r:
+                return
+            self._exec_count(
+                "INSERT INTO dir_hashes(dir_id, hash_scheme, hash_mb, hash, "
+                "updated_at) VALUES (?,?,?,?,?) ON CONFLICT(dir_id, "
+                "hash_scheme, hash_mb) DO UPDATE SET hash=excluded.hash, "
+                "updated_at=excluded.updated_at",
+                (r[0], "sample3-v1", int(mb), h, now))
+            self.conn.commit()
+
+    def upsert_file(self, path, name, size, mtime, mtime_ns, now,
+                    ctime_ns=None, ino=None, dev=None):
+        norm = normalize_path(path)
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT id, parent_id, root_id FROM files WHERE path = ?",
+                (norm,)).fetchone()
+            if r:
+                self._exec_count(
+                    "UPDATE files SET name=?, size=?, mtime_ns=?, mtime_sec=?, "
+                    "ctime_ns=?, ino=?, dev=?, updated_at=? WHERE id=?",
+                    (name, size, mtime_ns, int(mtime), ctime_ns, ino, dev,
+                     now, r[0]))
+                self._exec_count(
+                    "DELETE FROM file_hashes WHERE file_id = ?", (r[0],))
+                self._commit()
+                return True
+        return False
+
+    def delete_file(self, path):
+        norm = normalize_path(path)
+        with self._lock:
+            self.apply_removed_paths([(norm, "file")])
+
+    def drop_path(self, path):
+        norm = normalize_path(path)
+        with self._lock:
+            isdir = self.conn.execute(
+                "SELECT 1 FROM dirs WHERE path = ?", (norm,)).fetchone()
+            self.apply_removed_paths([(norm, "dir" if isdir else "file")])
 
     # ------------------------------------------------------------------
     # состояние/диагностика

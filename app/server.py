@@ -43,7 +43,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "3.4.0"
+VERSION = "4.0.0"
 SCHEMA_VERSION = 5
 HASH_SCHEME = "sample3-v1"
 BOOT_ID = secrets.token_hex(8)      # уникален для каждого запуска процесса
@@ -136,6 +136,7 @@ def rss_mb():
 # staging → проверить (compile+import) → бэкап кода в prev → swap → execv.
 GH_RAW = "https://raw.githubusercontent.com/mdugaev/dedup2/main/app/"
 DEFAULT_FILES = ("server.py", "xlsx_io.py", "move_engine.py", "testdata.py",
+                 "v4_store.py", "v4_migrate.py",
                  "acceptance_checklist.md",
                  "static/app.js", "static/index.html", "static/style.css")
 HB_INTERVAL = 60        # хартбит журнала: строка не реже раза в минуту
@@ -2985,6 +2986,76 @@ def _walk_sources_for_scan(sources, excludes, explicit=False):
             if s not in known or per.get(s) != ex_sig]
 
 
+def _is_v4():
+    return bool(getattr(STORE, "is_v4", False))
+
+
+def _v4_index_task(t):
+    job_kind = t.get("job_kind")
+    progress = lambda info: (
+        t.__setitem__("phase", info.get("phase", "walk")),
+        t.__setitem__("files_seen", info.get("files_seen", 0)),
+        t.__setitem__("dirs_seen", info.get("dirs_seen", 0)),
+        t.__setitem__("message", info.get("message", "")),
+    )
+    opts = {
+        "kind": job_kind,
+        "source_id": t.get("source_id"),
+        "path": t.get("path"),
+        "progress": progress,
+        "cancel": lambda: bool(t["cancel"].is_set()),
+    }
+    if job_kind == "UPDATE_ALL":
+        opts.pop("source_id", None)
+        opts.pop("path", None)
+    elif job_kind == "UPDATE_SOURCE":
+        opts.pop("path", None)
+    elif job_kind == "UPDATE_SUBTREE":
+        opts.pop("source_id", None)
+    res = STORE.run_index_job(**opts)
+    if res.get("state") == "cancelled":
+        raise Cancelled()
+    return res
+
+
+def _v4_scan_task(t):
+    kind = t["kind"].split("_", 1)[1]
+    params = t.get("params") or {}
+    min_bytes = int(Decimal(str(params.get("min_size_mb", 0))) * ONE_MB)
+    use_date = bool(params.get("use_date"))
+    use_hash = bool(params.get("use_hash"))
+    ignore_names = bool(params.get("ignore_names"))
+    hash_mb = int(params.get("hash_mb", 1))
+    t["phase"] = "query"
+    t["message"] = "группировка дубликатов…"
+    if kind == "file":
+        cands = STORE.search_file_groups(min_bytes, use_date,
+                                         cancel=t["cancel"])
+    else:
+        cands = STORE.search_dir_groups(min_bytes, use_date,
+                                        ignore_names=ignore_names,
+                                        cancel=t["cancel"])
+    if t["cancel"].is_set():
+        raise Cancelled()
+    indexed = STORE.index_stats()
+    if use_hash:
+        excluded = make_excluder(STORE.list("excludes"))
+        hashed, errors = hash_groups(kind, cands, hash_mb, t, t["cancel"],
+                                     resume=t.get("resume"),
+                                     excluded=excluded)
+        if kind == "dir":
+            hashed = _dir_post_containment(hashed)
+        res = build_result(kind, cands, hashed, hash_mb, [], indexed,
+                           errors=errors)
+    else:
+        res = build_result(kind, cands, None, hash_mb, [], indexed)
+    if t["cancel"].is_set():
+        raise Cancelled()
+    _mark_incomplete(kind, res, use_hash, cancel=t["cancel"])
+    res["index_generation"] = STORE.index_generation()
+    return res
+
+
 def scan_task(t):
     """Задача вкладки: обход индекса (если нужно) → запрос групп → хэш (если нужно)."""
     kind = t["kind"].split("_", 1)[1]
@@ -3120,6 +3191,8 @@ def _subtree_sig_index(path):
     _subtree_sig_disk. H9: обход по индексирующему ключу parent_path
     (вместо префиксного сканирования всего индекса). None — записи
     каталога нет в индексе."""
+    if _is_v4():
+        return STORE.subtree_sig_index(path)
     if STORE.get_dir(path) is None:
         return None
     base = path.rstrip("/")
@@ -4285,6 +4358,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             return
 
+        if p in ("/api/sources", "/api/excludes") and _is_v4():
+            return self._v4_sources_excludes(method, p, qs)
+
+        if p == "/api/index/refresh" and method == "POST":
+            return self._v4_index_start()
+
+        if p == "/api/scan" and method == "POST":
+            if _is_v4():
+                return self._v4_scan_start()
+
+        if p == "/api/index/delete" and method == "POST" and _is_v4():
+            try:
+                with _sync_operation():
+                    STORE.clear_index()
+                    STORE.db_check = None
+                    with _TASKS_LOCK:
+                        TASKS.clear()
+                    with _LAST_LOCK:
+                        for k in LAST_RESULTS:
+                            LAST_RESULTS[k] = {"scan": None, "verify": None,
+                                               "params": None, "stale": False,
+                                               "generation": None}
+                    log("индекс в базе очищен (файлы на Synology не менялись)")
+            except BusyError as e:
+                return self._err(409, str(e))
+            return self._json(200, {"ok": True})
+
         if p in ("/api/sources", "/api/excludes"):
             try:
                 with _sync_operation():
@@ -4596,23 +4696,26 @@ class Handler(BaseHTTPRequestHandler):
             if k == "dir":
                 st["ignore_names"] = bool(sset.get("ignore_names"))
             settings[k] = st
-        return {"sources": bundle["sources"],
-                "excludes": bundle["excludes"],
-                "db_persistent": STORE.persistent,
-                "db_check": STORE.db_check,
-                "version": VERSION,
-                "boot_id": BOOT_ID,
-                "code_path": os.path.join(APP_DIR, "server.py"),
-                "code_mtime": APP_MTIME,
-                "settings": settings,
-                "exports_dir": move_engine.exports_dir(STORE),
-                "tasks": tasks, "drafts": bundle["drafts"],
-                "index": {"files": stats["files"], "dirs": stats["dirs"],
-                          "last_walk": bundle["last_walk"],
-                          "walk_incomplete": bundle["walk_incomplete"],
-                          "generation": bundle["generation"],
-                          "stats_known": bundle["stats_known"],
-                          "stats_pending": False}}
+        out = {"sources": bundle["sources"],
+               "excludes": bundle["excludes"],
+               "db_persistent": STORE.persistent,
+               "db_check": STORE.db_check,
+               "version": VERSION,
+               "boot_id": BOOT_ID,
+               "code_path": os.path.join(APP_DIR, "server.py"),
+               "code_mtime": APP_MTIME,
+               "settings": settings,
+               "exports_dir": move_engine.exports_dir(STORE),
+               "tasks": tasks, "drafts": bundle["drafts"],
+               "index": {"files": stats["files"], "dirs": stats["dirs"],
+                         "last_walk": bundle["last_walk"],
+                         "walk_incomplete": bundle["walk_incomplete"],
+                         "generation": bundle["generation"],
+                         "stats_known": bundle["stats_known"],
+                         "stats_pending": False}}
+        if _is_v4():
+            out["v4"] = STORE.state()
+        return out
 
     def _index_verify(self):
         body = self._read_json()
@@ -5149,6 +5252,192 @@ class Handler(BaseHTTPRequestHandler):
         log("создан тестовый набор для приёмки: %s" % target)
         return self._json(200, {"ok": True, "path": target, **res})
 
+    def _v4_spawn_index(self, job_kind, root_id=None, source_id=None,
+                        path=None):
+        with _TASKS_LOCK:
+            if _any_running_locked():
+                return None
+            task = _create_task_locked("index_refresh")
+            task["job_kind"] = job_kind
+            task["source_id"] = root_id if job_kind == "INIT" else source_id
+            task["path"] = path
+            task["fn"] = _v4_index_task
+        log("v4: запуск задания %s (%s)" % (job_kind, path or source_id or ""))
+        start_thread(_v4_index_task, task)
+        return task["id"]
+
+    def _v4_sources_excludes(self, method, p, qs):
+        if p == "/api/sources":
+            if method == "POST":
+                body = self._read_json()
+                if body is None:
+                    return self._err(400, "некорректный JSON")
+                try:
+                    norm = normalize_path(body.get("path"))
+                except ValueError as e:
+                    return self._err(400, str(e))
+                try:
+                    res = STORE.add_source(norm)
+                except Exception as e:
+                    return self._err(400, str(e))
+                task_id = None
+                if res.get("need_index"):
+                    task_id = self._v4_spawn_index("INIT", root_id=res["root_id"])
+                return self._json(200, {"ok": True, "path": norm,
+                                        "root_id": res["root_id"],
+                                        "task_id": task_id})
+            if method == "DELETE":
+                raw = qs.get("path", [None])[0]
+                if raw is None:
+                    return self._err(400, "не передан path")
+                try:
+                    norm = normalize_path(raw)
+                except ValueError as e:
+                    return self._err(400, str(e))
+                try:
+                    STORE.deactivate_source(norm)
+                except Exception as e:
+                    return self._err(404, str(e))
+                return self._json(200, {"ok": True, "removed": True})
+            return self._err(405, "метод не поддерживается")
+        # /api/excludes
+        if method == "POST":
+            body = self._read_json()
+            if body is None:
+                return self._err(400, "некорректный JSON")
+            try:
+                norm = normalize_path(body.get("path"))
+                STORE.add_exclusion(norm)
+            except Exception as e:
+                return self._err(400, str(e))
+            return self._json(200, {"ok": True, "path": norm})
+        if method == "DELETE":
+            raw = qs.get("path", [None])[0]
+            if raw is None:
+                return self._err(400, "не передан path")
+            try:
+                norm = normalize_path(raw)
+                STORE.remove_exclusion(norm)
+            except Exception as e:
+                return self._err(400, str(e))
+            return self._json(200, {"ok": True, "removed": True})
+        return self._err(405, "метод не поддерживается")
+
+    def _v4_index_start(self):
+        body = self._read_json()
+        if body is None:
+            return self._err(400, "некорректный JSON")
+        scope = body.get("scope")
+        if scope not in ("all", "source", "subtree"):
+            return self._err(400, "scope должен быть all, source или subtree")
+        job_kind = {"all": "UPDATE_ALL", "source": "UPDATE_SOURCE",
+                    "subtree": "UPDATE_SUBTREE"}[scope]
+        source_id = body.get("source_id")
+        path = body.get("path")
+        if scope == "source":
+            if source_id is None:
+                return self._err(400, "не передан source_id")
+            try:
+                source_id = int(source_id)
+            except (TypeError, ValueError):
+                return self._err(400, "некорректный source_id")
+        elif scope == "subtree":
+            if not path:
+                return self._err(400, "не передан path")
+            try:
+                path = normalize_path(path)
+            except ValueError as e:
+                return self._err(400, str(e))
+        with _TASKS_LOCK:
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется другая операция")
+            task = _create_task_locked("index_refresh")
+            task["job_kind"] = job_kind
+            task["source_id"] = source_id if scope == "source" else None
+            task["path"] = path if scope == "subtree" else None
+            task["fn"] = _v4_index_task
+        log("v4: запуск обновления индекса (%s)" % scope)
+        start_thread(_v4_index_task, task)
+        return self._json(200, {"id": task["id"]})
+
+    def _v4_scan_start(self):
+        body = self._read_json()
+        if body is None:
+            return self._err(400, "некорректный JSON")
+        kind = body.get("kind")
+        if kind not in ("file", "dir"):
+            return self._err(400, "kind должен быть file или dir")
+        with _TASKS_LOCK:
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется поиск или обновление — дождитесь завершения")
+        sources = STORE.list("sources")
+        if not sources:
+            return self._err(400, "добавьте хотя бы один источник (папку для поиска)")
+        try:
+            min_mb = float(body.get("min_size_mb", 0))
+        except (TypeError, ValueError):
+            return self._err(400, "минимальный размер должен быть числом")
+        if not math.isfinite(min_mb) or min_mb < 0:
+            return self._err(400, "минимальный размер должен быть числом ≥ 0")
+        use_date = bool(body.get("use_date"))
+        use_hash = bool(body.get("use_hash"))
+        ignore_names = bool(body.get("ignore_names"))
+        refresh_only = bool(body.get("refresh_only"))
+        try:
+            hash_mb = int(body.get("hash_mb", 1))
+        except (TypeError, ValueError, OverflowError):
+            return self._err(400, "размер выборочной проверки (N МБ) должен быть целым числом")
+        if hash_mb < 1:
+            return self._err(400, "размер выборочной проверки (N МБ) должен быть ≥ 1 МБ")
+        # старое «Обновить индекс в базе» из UI = явное обновление всего
+        # (или все активные источники); поиск сам никогда не обходит NAS
+        if refresh_only or body.get("walk"):
+            return self._v4_index_start_from_body({"scope": "all"})
+        params = {"min_size_mb": min_mb, "use_date": use_date,
+                  "use_hash": use_hash, "hash_mb": hash_mb,
+                  "ignore_names": ignore_names}
+        with _LAST_LOCK:
+            if not refresh_only:
+                LAST_RESULTS[kind] = {"scan": None, "verify": None,
+                                      "params": params, "stale": False,
+                                      "generation": None}
+        if not refresh_only:
+            tab_settings = {"min_size_mb": min_mb}
+            if kind == "dir":
+                tab_settings["ignore_names"] = ignore_names
+            STORE.save_setting(kind, tab_settings)
+            STORE.save_setting("shared", {"use_date": use_date,
+                                          "use_hash": use_hash,
+                                          "hash_mb": hash_mb})
+            STORE.delete_paused(kind)
+        with _TASKS_LOCK:
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется поиск или обновление — дождитесь завершения")
+            task = _create_task_locked("scan_" + kind)
+        task["params"] = params
+        task["refresh_only"] = refresh_only
+        task["fn"] = _v4_scan_task
+        start_thread(_v4_scan_task, task)
+        log("v4: запуск %s-поиска по индексу (без обхода NAS)" % kind)
+        return self._json(200, {"id": task["id"]})
+
+    def _v4_index_start_from_body(self, body):
+        # helper для refresh_only из старого UI
+        scope = body.get("scope", "all")
+        job_kind = {"all": "UPDATE_ALL", "source": "UPDATE_SOURCE",
+                    "subtree": "UPDATE_SUBTREE"}[scope]
+        with _TASKS_LOCK:
+            if _any_running_locked():
+                return self._err(409, "индекс в базе занят: выполняется другая операция")
+            task = _create_task_locked("index_refresh")
+            task["job_kind"] = job_kind
+            task["source_id"] = body.get("source_id")
+            task["path"] = body.get("path")
+            task["fn"] = _v4_index_task
+        log("v4: запуск обновления индекса (%s)" % scope)
+        start_thread(_v4_index_task, task)
+        return self._json(200, {"id": task["id"]})
+
     def _scan_start(self):
         body = self._read_json()
         if body is None:
@@ -5239,6 +5528,54 @@ class Handler(BaseHTTPRequestHandler):
 # точка входа
 # ---------------------------------------------------------------------------
 
+def _open_prod_store(db_path):
+    """Открыть v4; старую базу 3.4.0 один раз мигрировать с резервной
+    копией. При любой ошибке миграции остаётся работоспособная 3.4.0."""
+    try:
+        from v4_store import V4Store
+        from v4_migrate import migrate_v3_to_v4
+    except Exception as e:
+        log("ВНИМАНИЕ: модули v4 недоступны (%s) — запуск 3.4.0" % e)
+        return Store(db_path)
+    if not os.path.exists(db_path):
+        log("v4: создаю чистую базу %s" % db_path)
+        return V4Store(db_path)
+    try:
+        c = sqlite3.connect(db_path, timeout=30)
+        try:
+            has_meta = bool(c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                "name='schema_meta'").fetchone())
+            ver = None
+            if has_meta:
+                r = c.execute(
+                    "SELECT value FROM schema_meta WHERE key='schema_version'"
+                ).fetchone()
+                ver = r[0] if r else None
+        finally:
+            c.close()
+        if has_meta and ver:
+            log("v4: открываю существующую базу %s" % db_path)
+            return V4Store(db_path)
+        # старая база 3.4.0 -> backup + чистая v4
+        tmp = "%s.v4-new-%d" % (db_path, os.getpid())
+        backup = "%s.v3-backup-%s" % (db_path, time.strftime("%Y%m%d-%H%M%S"))
+        summary = migrate_v3_to_v4(db_path, tmp, backup_path=backup, log_fn=log)
+        os.replace(tmp, db_path)
+        for suf in ("-wal", "-shm"):
+            try:
+                os.unlink(db_path + suf)
+            except OSError:
+                pass
+        log("v4: миграция завершена; резервная копия 3.4.0: %s; "
+            "источников=%d, истории=%d"
+            % (summary["backup"], summary["sources"], summary["history"]))
+        return V4Store(db_path)
+    except Exception as e:
+        log("ВНИМАНИЕ: переход на v4 не выполнен (%s) — запуск 3.4.0" % e)
+        return Store(db_path)
+
+
 def main():
     global STORE
     drop_privileges()
@@ -5247,7 +5584,7 @@ def main():
     global LOG_PATH
     LOG_PATH = os.environ.get("LOG_PATH") or \
         os.path.join(os.path.dirname(db_path) or ".", "dedup.log")
-    STORE = Store(db_path)
+    STORE = _open_prod_store(db_path)
     try:
         recover_move_runs()
     except Exception as e:

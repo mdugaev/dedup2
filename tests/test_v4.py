@@ -449,3 +449,163 @@ class TestV4Migration(unittest.TestCase):
             self.assertEqual(roots[0]["path"], self.src)
         finally:
             st.close()
+
+
+class TestV4App(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import server
+        cls.server = server
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        import json
+        import urllib.request
+        import urllib.error
+        self.req = self._req
+        self.case = os.path.join(FIX, "app_" + self._testMethodName)
+        shutil.rmtree(self.case, ignore_errors=True)
+        os.makedirs(self.case, exist_ok=True)
+        self.src = os.path.join(self.case, "src")
+        os.makedirs(self.src, exist_ok=True)
+        self.server.STORE = v4_store.V4Store(os.path.join(self.case, "v4.db"))
+        with self.server._TASKS_LOCK:
+            self.server.TASKS.clear()
+
+    def tearDown(self):
+        try:
+            self.server.STORE.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.case, ignore_errors=True)
+
+    def _req(self, method, path, body=None, raw=False):
+        import json
+        import urllib.request
+        import urllib.error
+        data = None if body is None else json.dumps(body).encode()
+        r = urllib.request.Request(
+            self.base + path, data=data, method=method,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=60) as resp:
+                b = resp.read()
+                return resp.status, (b if raw else json.loads(b.decode()))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def wait_task(self, tid):
+        end = time.time() + 20
+        while time.time() < end:
+            code, t = self.req("GET", "/api/task/" + tid)
+            self.assertEqual(code, 200, t)
+            if t["state"] != "running":
+                return t
+            time.sleep(0.02)
+        self.fail("задача не завершилась")
+
+    def add_source(self, path=None):
+        code, r = self.req("POST", "/api/sources",
+                           {"path": path or self.src})
+        self.assertEqual(code, 200, r)
+        if r.get("task_id"):
+            t = self.wait_task(r["task_id"])
+            self.assertEqual(t["state"], "done", t.get("error"))
+        return r
+
+    def start_scan(self, kind="file", **kw):
+        body = {"kind": kind, "min_size_mb": kw.pop("min_size_mb", 0),
+                "use_date": kw.pop("use_date", False),
+                "use_hash": kw.pop("use_hash", False),
+                "hash_mb": kw.pop("hash_mb", 1)}
+        body.update(kw)
+        code, r = self.req("POST", "/api/scan", body)
+        self.assertEqual(code, 200, r)
+        return self.wait_task(r["id"])
+
+    def test_search_export_move_file_with_v4(self):
+        import xlsx_io
+        import move_engine
+        for d in ("a", "b"):
+            mk(os.path.join(self.src, d, "f.bin"), b"X" * 1000)
+        self.add_source()
+        task = self.start_scan("file", use_hash=True, hash_mb=1)
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 1)
+        code, raw = self.req("GET", "/api/export?kind=file", raw=True)
+        self.assertEqual(code, 200)
+        marks = xlsx_io.extract_marks(raw)
+        self.assertIsNone(marks.get("error"))
+        target = [r["path"] for r in marks["rows"]
+                  if r["path"].endswith("/b/f.bin")][0]
+        rows = [["1" if r["path"] == target else "", r["path"], "", "", "",
+                 r["row_id"]] for r in marks["rows"]]
+        data = xlsx_io.write_workbook(move_engine.export_headers("file", False),
+                                      rows)
+        import urllib.request
+        r = urllib.request.Request(
+            self.base + "/api/move/upload?filename=marked.xlsx", data=data,
+            method="POST", headers={"Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            up = __import__("json").loads(resp.read().decode())
+        code, t = self.req("POST", "/api/move/check",
+                           {"upload_id": up["upload_id"]})
+        self.assertEqual(code, 200, t)
+        ck = self.wait_task(t["id"])
+        self.assertEqual(ck["state"], "done", ck.get("error"))
+        rep = ck["result"]
+        self.assertTrue(rep["can_move"], rep)
+        code, t2 = self.req("POST", "/api/move/execute",
+                            {"check_id": rep["check_id"]})
+        self.assertEqual(code, 200, t2)
+        ex = self.wait_task(t2["id"])
+        self.assertEqual(ex["state"], "done", ex.get("error"))
+        self.assertEqual(len(ex["result"]["moved"]), 1)
+        self.assertIsNone(self.server.STORE.get_file(target))
+        self.assertFalse(os.path.exists(target))
+
+    def test_dir_search_hash_export_and_refresh_operations(self):
+        for d in ("a", "b"):
+            mk(os.path.join(self.src, d, "Album", "f.bin"), b"F" * 1000)
+            mk(os.path.join(self.src, d, "Album", "sub", "g.bin"), b"G" * 300)
+        self.add_source()
+        task = self.start_scan("dir", use_hash=True, hash_mb=1,
+                               ignore_names=True)
+        self.assertEqual(task["state"], "done", task.get("error"))
+        self.assertEqual(task["result"]["group_count"], 1)
+        code, raw = self.req("GET", "/api/export?kind=dir", raw=True)
+        self.assertEqual(code, 200)
+        # добавить файл и обновить только папку
+        extra = os.path.join(self.src, "a", "Album", "new.bin")
+        mk(extra, b"N" * 10)
+        code, r = self.req("POST", "/api/index/refresh",
+                           {"scope": "subtree",
+                            "path": os.path.join(self.src, "a", "Album")})
+        self.assertEqual(code, 200, r)
+        jt = self.wait_task(r["id"])
+        self.assertEqual(jt["state"], "done", jt.get("error"))
+        self.assertIsNotNone(self.server.STORE.get_file(extra))
+        # обновить источник и всё
+        for scope, extra_body in (("source", {"source_id": self.server.STORE.list_sources()[0]["id"]}),
+                                  ("all", {})):
+            body = {"scope": scope}
+            body.update(extra_body)
+            code, r = self.req("POST", "/api/index/refresh", body)
+            self.assertEqual(code, 200, r)
+            jt = self.wait_task(r["id"])
+            self.assertEqual(jt["state"], "done", jt.get("error"))
+        # источник/исключение через API v4
+        code, r = self.req("POST", "/api/excludes",
+                           {"path": os.path.join(self.src, "a", "Album", "new.bin")})
+        self.assertEqual(code, 200, r)
+        # поиск не запускает обход и учитывает исключение
+        task = self.start_scan("file", min_size_mb=0)
+        self.assertEqual(task["state"], "done", task.get("error"))
